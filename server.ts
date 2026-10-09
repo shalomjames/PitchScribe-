@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import multer from 'multer';
@@ -45,9 +46,20 @@ const PORT = 3000;
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ extended: true, limit: '60mb' }));
 
-// Multer in-memory storage for audio/video uploads (up to 250MB for video files)
+// Multer disk storage for audio/video uploads (up to 250MB for video files)
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, os.tmpdir());
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname);
+    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    cb(null, `upload-${uniqueSuffix}${ext}`);
+  },
+});
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage,
   limits: { fileSize: 250 * 1024 * 1024 },
 });
 
@@ -118,6 +130,16 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     return;
   }
 
+  const cleanupUploadedFile = async () => {
+    if (file.path) {
+      try {
+        await fs.promises.unlink(file.path);
+      } catch (_err: any) {
+        // Ignore if already removed or inaccessible
+      }
+    }
+  };
+
   const userId = res.locals.user.id;
 
   // Optional trim parameters from form body
@@ -129,7 +151,7 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   const isVideo = isVideoMedia(file.mimetype, file.originalname);
   const hasTrim = (trimStartSec !== undefined && trimStartSec > 0) || (trimEndSec !== undefined && trimEndSec > 0);
 
-  let processedBuffer = file.buffer;
+  let processedBuffer: Buffer;
   let processedName = file.originalname;
   let processedMime = file.mimetype;
 
@@ -137,7 +159,7 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   if (isVideo || hasTrim) {
     try {
       console.log(`[Server:Submit] Processing media on server with ffmpeg (isVideo=${isVideo}, trimStart=${trimStartSec ?? 'none'}, trimEnd=${trimEndSec ?? 'none'})...`);
-      const extracted = await extractAudioWithFfmpeg(file.buffer, file.originalname, {
+      const extracted = await extractAudioWithFfmpeg(file.path, file.originalname, {
         trimStartSec,
         trimEndSec,
       });
@@ -146,6 +168,7 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
       processedMime = extracted.mimetype;
       console.log(`[Server:Submit] ffmpeg converted media to mono WAV "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
     } catch (extractErr: any) {
+      await cleanupUploadedFile();
       console.error('[Server:Submit] ffmpeg audio extraction failed:', extractErr?.message);
       res.status(400).json({
         success: false,
@@ -153,7 +176,21 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
       });
       return;
     }
+  } else {
+    try {
+      processedBuffer = await fs.promises.readFile(file.path);
+    } catch (_readErr: any) {
+      await cleanupUploadedFile();
+      res.status(400).json({
+        success: false,
+        error: "We couldn't read the uploaded file from disk.",
+      });
+      return;
+    }
   }
+
+  // Temp file has been read/extracted; clean up the uploaded temp file from disk
+  await cleanupUploadedFile();
 
   // 1. Audio duration check
   let seconds: number;

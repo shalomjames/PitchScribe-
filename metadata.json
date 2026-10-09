@@ -1,0 +1,8 @@
+{
+  "name": "SolaMidi - Turn any song into MIDI",
+  "description": "Turn any audio recording or song into playable, multi-track MIDI scores with instrument separation and harmony detection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

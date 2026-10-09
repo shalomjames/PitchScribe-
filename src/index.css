@@ -1,0 +1,163 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: #09090b;
+    color: #ede8df;
+  }
+}
+
+/* Editorial Musical Typography */
+.font-editorial {
+  font-family: 'Cormorant Garamond', Georgia, serif;
+}
+
+.font-serif-heading {
+  font-family: 'Fraunces', Georgia, serif;
+}
+
+.font-tabular {
+  font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Charcoal Scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0d0d10;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272e;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* Restrained Warm Champagne Interactive Ranges */
+input[type="range"] {
+  accent-color: #c5a059;
+}
+
+/* Gentle Key & Note Soft Glow */
+.warm-key-glow {
+  box-shadow: 0 0 16px rgba(216, 186, 127, 0.25), inset 0 -4px 12px rgba(216, 186, 127, 0.3);
+}
+
+/* Landing Page Hero Heading Gradient */
+.hero-heading {
+  background: linear-gradient(180deg, #646973 0%, #BBCCD7 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Hero Falling Notes & Lit Keys 12s Loop Animation */
+@keyframes heroNoteFall {
+  0% {
+    transform: translateY(-110%);
+    opacity: 0;
+  }
+  2% {
+    opacity: 1;
+  }
+  20% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  21%, 100% {
+    opacity: 0;
+  }
+}
+
+@keyframes heroKeyLight {
+  0%, 19% {
+    opacity: 0;
+  }
+  20%, 26% {
+    opacity: 1;
+  }
+  27%, 100% {
+    opacity: 0;
+  }
+}
+
+/* Continuous News-Bar Ticker Auto-Scroll */
+@keyframes tickerScrollForward {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-33.333333%, 0, 0);
+  }
+}
+
+@keyframes tickerScrollReverse {
+  0% {
+    transform: translate3d(-33.333333%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.ticker-track-forward {
+  animation: tickerScrollForward 40s linear infinite;
+  will-change: transform;
+}
+
+.ticker-track-reverse {
+  animation: tickerScrollReverse 40s linear infinite;
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .ticker-track-forward:hover,
+  .ticker-track-reverse:hover {
+    animation-play-state: paused;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticker-track-forward,
+  .ticker-track-reverse {
+    animation: none !important;
+  }
+}
+
+/* Hero Keyboard Panel Short-Viewport Collision Prevention */
+@media (max-height: 740px) {
+  .hero-panel-responsive {
+    transform: scale(0.85);
+    transform-origin: bottom center;
+  }
+}
+
+@media (max-height: 640px) {
+  .hero-panel-responsive {
+    transform: scale(0.72);
+    transform-origin: bottom center;
+  }
+}
+
+/* Player Fits the Screen Rules */
+.player-canvas { height: clamp(220px, calc(100dvh - 420px), 560px); }
+@media (min-width: 640px) { .player-canvas { height: clamp(300px, calc(100dvh - 420px), 600px); } }
+@media (min-width: 1024px) { .player-canvas { height: 660px; } }
+@media (min-width: 1280px) { .player-canvas { height: 720px; } }
+@media (max-width: 639px) { .player-extra { display: none; } }
+@media (pointer: coarse) { .player-keyhint { display: none; } }
+@media (orientation: landscape) and (max-height: 520px) {
+  .app-header, .player-songinfo, .player-keyhint, .player-extra { display: none; }
+  .app-main { padding: 4px; gap: 4px; }
+  .player-statusbar { padding: 4px 10px; }
+  .player-canvas { height: clamp(110px, calc(100dvh - 190px), 400px); }
+  .player-keyboard { height: clamp(84px, 30dvh, 150px) !important; }
+}
+

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      // In AI Studio preview iframe, Vite HMR WebSocket connection is disabled / proxied.
+      if (typeof window !== 'undefined' && window.WebSocket) {
+        var NativeWebSocket = window.WebSocket;
+        window.WebSocket = function(url, protocols) {
+          if (protocols === 'vite-hmr' || (typeof url === 'string' && (url.includes('token=') || url.includes('vite-hmr')))) {
+            var dummy = new EventTarget();
+            dummy.readyState = 1;
+            dummy.OPEN = 1;
+            dummy.CLOSED = 3;
+            dummy.CLOSING = 2;
+            dummy.CONNECTING = 0;
+            dummy.send = function() {};
+            dummy.close = function() {};
+            return dummy;
+          }
+          return new NativeWebSocket(url, protocols);
+        };
+        window.WebSocket.prototype = NativeWebSocket.prototype;
+        window.WebSocket.OPEN = 1;
+        window.WebSocket.CLOSED = 3;
+        window.WebSocket.CLOSING = 2;
+        window.WebSocket.CONNECTING = 0;
+      }
+      window.addEventListener('unhandledrejection', function(event) {
+        var reason = event && event.reason;
+        var msg = (reason && (reason.message || String(reason))) || '';
+        var stack = (reason && reason.stack) || '';
+        if (
+          msg.includes('WebSocket closed without opened') ||
+          msg.includes('WebSocket') ||
+          stack.includes('@vite/client')
+        ) {
+          event.preventDefault();
+        }
+      });
+      window.addEventListener('error', function(event) {
+        var msg = (event && event.message) || '';
+        var filename = (event && event.filename) || '';
+        if (msg.includes('WebSocket') || filename.includes('@vite/client')) {
+          event.preventDefault();
+        }
+      });
+    </script>
+    <title>SolaMidi - Learn any song on keys by ear</title>
+    <meta name="description" content="Upload a recording, watch every note fall onto a keyboard, slow it down and play along." />
+    <meta property="og:title" content="SolaMidi - Learn any song on keys by ear" />
+    <meta property="og:description" content="Upload a recording, watch every note fall onto a keyboard, slow it down and play along." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Kanit:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;0,900;1,300;1,400;1,500;1,600;1,700;1,800;1,900&family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,400;1,500&family=Fraunces:ital,opsz,wght@0,9..144,300..600;1,9..144,300..600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  </head>
+  <body class="bg-[#09090b] text-[#ede8df] antialiased overflow-x-hidden selection:bg-[#c5a059]/20 selection:text-[#e8d5b0]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

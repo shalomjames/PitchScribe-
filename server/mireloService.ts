@@ -54,9 +54,9 @@ export function parsePitch(val: any): number | null {
 }
 
 export function getMireloConfig(): MireloConfig {
-  let apiKey = process.env.MIRELO_API_KEY?.trim();
-  if (!apiKey || apiKey.startsWith('sk-BCaK6NA')) {
-    apiKey = 'sk-jWfwXwclWvrGHv02DiAlwOOhCTnsFSnsS8cJVJAjwDU0q3FAIf57YZnDG3';
+  const apiKey = process.env.MIRELO_API_KEY?.trim() || undefined;
+  if (!apiKey) {
+    console.warn('[Mirelo:Config] Warning: MIRELO_API_KEY environment variable is missing or empty.');
   }
   const baseUrl = (process.env.MIRELO_BASE_URL || 'https://api.mirelo.ai').replace(/\/+$/, '');
   return { apiKey, baseUrl };

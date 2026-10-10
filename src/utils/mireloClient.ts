@@ -58,10 +58,6 @@ export async function submitAudioToMirelo(
   data?: NormalizedTranscription;
   audioDurationSeconds?: number;
 }> {
-  if (file.size > 30 * 1024 * 1024) {
-    options?.onStatusMessage?.('Large file detected — uploading securely via cloud storage.');
-  }
-
   const safeName = (file.name || 'audio.wav').replace(/[^\w.-]/g, '_');
   const fileType = file.type || 'application/octet-stream';
 

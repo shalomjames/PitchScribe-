@@ -520,7 +520,7 @@ async function uploadBufferToS3(
   }
 
   // Append file as Blob
-  const fileBlob = new Blob([new Uint8Array(fileBuffer)], {
+  const fileBlob = new Blob([fileBuffer as any], {
     type: fileMime || 'audio/wav',
   });
   formData.append('file', fileBlob, fileName || 'audio.wav');

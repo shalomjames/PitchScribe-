@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import cors, { CorsOptions } from 'cors';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -41,6 +42,45 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = 3000;
+
+// Allowed origins configuration
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:3000',
+];
+
+if (process.env.FRONTEND_URL) {
+  // Normalize by stripping trailing slash
+  allowedOrigins.push(process.env.FRONTEND_URL.replace(/\/+$/, ''));
+} else {
+  console.warn('[Server:CORS] FRONTEND_URL environment variable is not set. Only localhost origins are enabled.');
+}
+
+const corsOptions: CorsOptions = {
+  origin: (origin, callback) => {
+    // Allow server-to-server requests or requests with no origin (e.g. curl, mobile apps, local tools)
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    // Allow Google Cloud Run / AI Studio preview & dev domains
+    try {
+      const url = new URL(origin);
+      if (url.hostname.endsWith('.run.app') || url.hostname.endsWith('.aistudio.google.com') || url.hostname === 'localhost' || url.hostname === '127.0.0.1') {
+        return callback(null, true);
+      }
+    } catch (_) {}
+
+    return callback(null, false);
+  },
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  credentials: true,
+  allowedHeaders: ['Content-Type', 'Authorization'],
+};
+
+// Mount CORS middleware at the very top of the middleware chain
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Body parsers
 app.use(express.json({ limit: '60mb' }));
@@ -172,8 +212,59 @@ app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Respons
   }
 });
 
+// In-memory rate limiting map: tracks request timestamps per user for POST /api/transcribe/submit
+// Maximum 10 requests per user within a 60-second rolling window.
+const transcribeRateLimitMap = new Map<string, number[]>();
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 60 seconds
+const RATE_LIMIT_MAX_REQUESTS = 10;     // 10 requests
+
+function checkTranscribeRateLimit(userId: string): boolean {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+
+  // Retrieve existing timestamps and purge entries older than 60 seconds
+  const timestamps = (transcribeRateLimitMap.get(userId) || []).filter(t => t > windowStart);
+
+  if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
+    // Over the limit — persist the pruned timestamps back so memory doesn't leak
+    transcribeRateLimitMap.set(userId, timestamps);
+    return false; // rejected
+  }
+
+  // Record this request timestamp
+  timestamps.push(now);
+  transcribeRateLimitMap.set(userId, timestamps);
+  return true; // allowed
+}
+
+// Periodic cleanup every 5 minutes to remove users whose timestamps have all expired
+setInterval(() => {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+  for (const [userId, timestamps] of transcribeRateLimitMap.entries()) {
+    const valid = timestamps.filter(t => t > windowStart);
+    if (valid.length === 0) {
+      transcribeRateLimitMap.delete(userId);
+    } else {
+      transcribeRateLimitMap.set(userId, valid);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
 // 2. Asynchronous Job Submission Endpoint: Processes uploaded file from Supabase storage & creates Mirelo job, immediately returning jobId
 app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+
+  // Rate limit check: max 10 requests per user per 60-second rolling window
+  if (!checkTranscribeRateLimit(userId)) {
+    res.status(429).json({
+      success: false,
+      code: 'rate_limited',
+      error: 'Too many transcription requests. Please wait a moment before trying again.',
+    });
+    return;
+  }
+
   const { storagePath, originalFilename, mimeType, trimStart, trimEnd } = req.body || {};
 
   if (!storagePath || typeof storagePath !== 'string' || !originalFilename || typeof originalFilename !== 'string') {
@@ -230,7 +321,6 @@ app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Respon
       console.warn('[Server:Submit] Failed to remove storage file after download:', delErr?.message);
     });
 
-  const userId = res.locals.user.id;
   const rawMimeType = typeof mimeType === 'string' ? mimeType : '';
 
   // Optional trim parameters from JSON body

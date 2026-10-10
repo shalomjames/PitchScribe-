@@ -444,6 +444,7 @@ export default function App() {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [manualJobIdInput, setManualJobIdInput] = useState<string>('');
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
+  const [isTracksExpandedMobile, setIsTracksExpandedMobile] = useState(false);
   const [transcriptionHistory, setTranscriptionHistory] = useState<NormalizedTranscription[]>([]);
 
   // "Your MIDIs" Library State
@@ -2757,6 +2758,17 @@ export default function App() {
       return;
     }
 
+    const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024; // 30MB
+    if (transcribeFile.file.size > MAX_FILE_SIZE_BYTES) {
+      setIsTranscribing(false);
+      setTranscribeProgress(null);
+      setTranscribeError(
+        'This file is too large to upload (maximum 30MB). Please compress your file or use a shorter recording and try again.'
+      );
+      setTranscribeErrorCode('file_too_large');
+      return;
+    }
+
     setIsTranscribing(true);
     setTranscribeError(null);
     setTranscribeErrorCode(null);
@@ -3870,6 +3882,80 @@ export default function App() {
         {/* RIGHT ZONE: UNIFIED STUDIO INSPECTOR (Replaces separate dashboard cards) */}
         <div className="lg:col-span-4 bg-[#0e0e12] border border-white/[0.06] rounded-lg p-4 flex flex-col gap-5">
           
+          {/* INSTRUMENT TRACKS PANEL (when active song has tracks) */}
+          {activeSong?.tracks && activeSong.tracks.length > 0 && (
+            <div className="flex flex-col gap-3 pb-2 border-b border-white/[0.04]">
+              {/* Header with track counts & mobile collapse toggle */}
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs uppercase tracking-wider text-[#c5a059] font-sans font-medium">
+                    Instrument Tracks
+                  </h3>
+                  <span className="text-[11px] text-[#787369] font-sans">
+                    ({activeSong.tracks.filter(t => selectedTrackIds.includes(t.id)).length} of {activeSong.tracks.length} on)
+                  </span>
+                </div>
+
+                {/* Mobile toggle button (panel collapsed by default on small screens) */}
+                <button
+                  type="button"
+                  onClick={() => setIsTracksExpandedMobile(!isTracksExpandedMobile)}
+                  className="sm:hidden text-[11px] font-sans text-[#a8a398] hover:text-[#ede8df] px-2 py-0.5 rounded border border-white/[0.08] bg-[#141418] transition-colors cursor-pointer"
+                >
+                  {isTracksExpandedMobile ? 'Hide tracks' : 'Show tracks'}
+                </button>
+              </div>
+
+              {/* Tracks List (always visible on sm+, expandable on mobile) */}
+              <div className={`${isTracksExpandedMobile ? 'flex' : 'hidden sm:flex'} flex-col divide-y divide-white/[0.04] bg-[#0c0c0f] border border-white/[0.05] rounded-lg overflow-y-auto max-h-64`}>
+                {activeSong.tracks.map((trk) => {
+                  const isSelected = selectedTrackIds.includes(trk.id);
+                  const isRhythm = isRhythmTrack(trk);
+
+                  return (
+                    <button
+                      key={trk.id}
+                      type="button"
+                      onClick={() => handleToggleTrack(trk.id)}
+                      className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 min-h-[44px] text-left cursor-pointer transition-colors ${
+                        isSelected ? 'bg-[#14141a]/60 hover:bg-[#181822]' : 'bg-transparent hover:bg-white/[0.02]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${isSelected ? 'bg-[#c5a059]' : 'bg-[#3b3832]'}`} />
+                        <div className="flex flex-col min-w-0 flex-1">
+                          <span className={`text-xs font-sans font-medium truncate ${
+                            isSelected ? 'text-[#ede8df]' : 'text-[#787369]'
+                          }`}>
+                            {isRhythm ? 'Drums / Percussion' : formatTrackName(trk.name)}
+                          </span>
+                          {isRhythm && (
+                            <span className="text-[10px] text-[#787369] font-sans leading-tight">
+                              {isSelected ? 'Shown on the keyboard' : 'Hidden by default — toggle on to see drum notes'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="text-[11px] text-[#787369] font-sans font-tabular">
+                          {trk.notes.length} notes
+                        </span>
+                        <span className={`text-[11px] font-sans font-medium px-2 py-0.5 rounded border ${
+                          isSelected 
+                            ? 'bg-[#c5a059]/15 text-[#d8ba7f] border-[#c5a059]/30' 
+                            : 'bg-white/[0.02] text-[#6d6860] border-white/[0.05]'
+                        }`}>
+                          {isSelected ? 'On' : 'Off'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* COMPOSITION SELECTOR */}
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between border-b border-white/[0.04] pb-2">

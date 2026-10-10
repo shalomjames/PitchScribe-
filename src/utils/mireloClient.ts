@@ -35,6 +35,7 @@ export async function checkMireloServerConfig(): Promise<ServerConfigResponse> {
 export interface SubmitAudioOptions {
   trimStart?: number;
   trimEnd?: number;
+  onStatusMessage?: (message: string) => void;
 }
 
 export function isVideoFile(file: { name: string; type?: string }): boolean {
@@ -57,16 +58,63 @@ export async function submitAudioToMirelo(
   data?: NormalizedTranscription;
   audioDurationSeconds?: number;
 }> {
-  const formData = new FormData();
-  const safeName = (file.name || 'audio.wav').replace(/[^\w.-]/g, '_');
-  formData.append('audio', file, safeName);
+  if (file.size > 30 * 1024 * 1024) {
+    options?.onStatusMessage?.('Large file detected — uploading securely via cloud storage.');
+  }
 
-  if (typeof options?.trimStart === 'number' && options.trimStart >= 0) {
-    formData.append('trimStart', options.trimStart.toString());
+  const safeName = (file.name || 'audio.wav').replace(/[^\w.-]/g, '_');
+  const fileType = file.type || 'application/octet-stream';
+
+  // -------------------------------------------------------------
+  // Step 3.1: Get signed upload URL from server (ONE attempt, throw on error)
+  // -------------------------------------------------------------
+  const signedUrlRes = await authFetch(
+    `/api/upload/signed-url?filename=${encodeURIComponent(safeName)}&filetype=${encodeURIComponent(fileType)}`
+  );
+
+  if (!signedUrlRes.ok) {
+    const errText = await signedUrlRes.text();
+    let errMsg = `Failed to get upload authorization (${signedUrlRes.status})`;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.error) errMsg = parsed.error;
+    } catch (_) {
+      if (errText) errMsg = `${errMsg}: ${errText.slice(0, 100)}`;
+    }
+    throw new Error(errMsg);
   }
-  if (typeof options?.trimEnd === 'number' && options.trimEnd > 0) {
-    formData.append('trimEnd', options.trimEnd.toString());
+
+  const { signedUrl, storagePath } = await signedUrlRes.json();
+  if (!signedUrl || !storagePath) {
+    throw new Error('Server returned incomplete upload authorization details.');
   }
+
+  // -------------------------------------------------------------
+  // Step 3.2: PUT file directly to Supabase Storage (ONE attempt, throw on error)
+  // -------------------------------------------------------------
+  const uploadRes = await fetch(signedUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': fileType,
+    },
+    body: file,
+  });
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => '');
+    throw new Error(`Cloud upload failed (${uploadRes.status}): ${errText.slice(0, 150) || uploadRes.statusText}`);
+  }
+
+  // -------------------------------------------------------------
+  // Step 3.3: POST metadata to /api/transcribe/submit (retried up to 5 times)
+  // -------------------------------------------------------------
+  const submitPayload = {
+    storagePath,
+    originalFilename: safeName,
+    mimeType: fileType,
+    trimStart: typeof options?.trimStart === 'number' && options.trimStart >= 0 ? options.trimStart : undefined,
+    trimEnd: typeof options?.trimEnd === 'number' && options.trimEnd > 0 ? options.trimEnd : undefined,
+  };
 
   const maxSubmitAttempts = 5;
   let lastErr: any = null;
@@ -75,7 +123,10 @@ export async function submitAudioToMirelo(
     try {
       const res = await authFetch('/api/transcribe/submit', {
         method: 'POST',
-        body: formData,
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(submitPayload),
       });
 
       const rawText = await res.text();
@@ -126,7 +177,7 @@ export async function submitAudioToMirelo(
       };
     } catch (err: any) {
       lastErr = err;
-      if (attempt < maxSubmitAttempts && (err.message.includes('fetch') || err.message.includes('restarting') || err.message.includes('NetworkError') || err.message.includes('Failed to fetch'))) {
+      if (attempt < maxSubmitAttempts && (err.message?.includes('fetch') || err.message?.includes('restarting') || err.message?.includes('NetworkError') || err.message?.includes('Failed to fetch'))) {
         await new Promise(r => setTimeout(r, 1500));
         continue;
       }
@@ -319,11 +370,14 @@ export async function transcribeAudioWithMirelo(
 ): Promise<NormalizedTranscription> {
   const startTime = Date.now();
   const isVideo = isVideoFile(file);
+  const isLargeFile = file.size > 30 * 1024 * 1024;
 
   onProgress({
     stage: 'uploading',
     percent: 10,
-    message: isVideo ? 'Processing video...' : `Uploading "${file.name}" to Mirelo secure storage...`,
+    message: isLargeFile
+      ? 'Large file detected — uploading securely via cloud storage.'
+      : (isVideo ? 'Processing video...' : `Uploading "${file.name}" to Mirelo secure storage...`),
     elapsedSec: 0,
   });
 
@@ -334,7 +388,18 @@ export async function transcribeAudioWithMirelo(
 
   try {
     // Stage 1: Fast submission
-    const submitResult = await submitAudioToMirelo(file, options);
+    const submitResult = await submitAudioToMirelo(file, {
+      ...options,
+      onStatusMessage: (msg) => {
+        onProgress({
+          stage: 'uploading',
+          percent: 10,
+          message: msg,
+          elapsedSec: Math.round((Date.now() - startTime) / 1000),
+        });
+        options?.onStatusMessage?.(msg);
+      },
+    });
     const jobId = submitResult.jobId;
     const finalName = submitResult.fileName || file.name;
 

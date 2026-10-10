@@ -503,92 +503,59 @@ function buildS3MultipartBody(
   };
 }
 
-// Uploads file buffer directly to S3 Presigned POST URL via native HTTP/HTTPS socket with streaming backpressure
-function uploadBufferToS3(
+// Uploads file buffer directly to S3 Presigned POST URL using native fetch and FormData
+async function uploadBufferToS3(
   uploadUrl: string,
   fields: Record<string, string>,
   fileBuffer: Buffer,
   fileName: string,
   fileMime: string,
-  timeoutMs: number = 90000
+  timeoutMs: number = 120000
 ): Promise<{ status: number; text: string }> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const settleReject = (err: Error) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    };
-    const settleResolve = (val: { status: number; text: string }) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
-      }
-    };
+  const formData = new FormData();
 
-    try {
-      const { body, boundary } = buildS3MultipartBody(fields, fileBuffer, fileName, fileMime);
-      const parsed = new URL(uploadUrl);
-      const transport = parsed.protocol === 'http:' ? http : https;
+  // AWS S3 presigned POST requires fields in order before the file
+  for (const [key, value] of Object.entries(fields)) {
+    formData.append(key, value);
+  }
 
-      const req = transport.request({
-        method: 'POST',
-        hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === 'http:' ? 80 : 443),
-        path: parsed.pathname + parsed.search,
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': body.length,
-          'User-Agent': 'Mirelo-Audio-Client/1.0',
-          'Connection': 'keep-alive',
-        },
-        timeout: timeoutMs,
-      }, (res) => {
-        let respBody = '';
-        res.on('data', (chunk) => { respBody += chunk; });
-        res.on('end', () => {
-          const status = res.statusCode || 0;
-          if (status >= 200 && status < 300) {
-            settleResolve({ status, text: respBody });
-          } else {
-            const xmlMsgMatch = respBody.match(/<Message>(.*?)<\/Message>/i);
-            const xmlCodeMatch = respBody.match(/<Code>(.*?)<\/Code>/i);
-            const detail = xmlMsgMatch ? `${xmlCodeMatch ? xmlCodeMatch[1] + ': ' : ''}${xmlMsgMatch[1]}` : respBody.slice(0, 300);
-            settleReject(new Error(`S3 upload error (HTTP ${status}): ${detail}`));
-          }
-        });
-      });
-
-      req.on('timeout', () => {
-        req.destroy(new Error(`S3 socket timed out after ${Math.round(timeoutMs / 1000)}s`));
-      });
-      req.on('error', (err) => {
-        settleReject(new Error(`S3 network error: ${err.message}`));
-      });
-
-      // Stream the buffer in 64KB chunks respecting socket backpressure to prevent idle socket timeouts
-      const chunkSize = 64 * 1024;
-      let offset = 0;
-
-      const writeNextChunk = () => {
-        while (offset < body.length) {
-          const chunk = body.subarray(offset, Math.min(offset + chunkSize, body.length));
-          offset += chunk.length;
-          const canContinue = req.write(chunk);
-          if (!canContinue && offset < body.length) {
-            req.once('drain', writeNextChunk);
-            return;
-          }
-        }
-        req.end();
-      };
-
-      writeNextChunk();
-    } catch (buildErr: any) {
-      settleReject(new Error(`Failed to build upload payload: ${buildErr.message}`));
-    }
+  // Append file as Blob
+  const fileBlob = new Blob([new Uint8Array(fileBuffer)], {
+    type: fileMime || 'audio/wav',
   });
+  formData.append('file', fileBlob, fileName || 'audio.wav');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`S3 upload timed out after ${Math.round(timeoutMs / 1000)}s`));
+  }, timeoutMs);
+
+  try {
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal,
+    });
+
+    const respText = await res.text();
+    if (res.ok || res.status === 204) {
+      return { status: res.status, text: respText };
+    }
+
+    const xmlMsgMatch = respText.match(/<Message>(.*?)<\/Message>/i);
+    const xmlCodeMatch = respText.match(/<Code>(.*?)<\/Code>/i);
+    const detail = xmlMsgMatch
+      ? `${xmlCodeMatch ? xmlCodeMatch[1] + ': ' : ''}${xmlMsgMatch[1]}`
+      : respText.slice(0, 300);
+    throw new Error(`S3 upload error (HTTP ${res.status}): ${detail}`);
+  } catch (err: any) {
+    if (err.name === 'AbortError' || controller.signal.aborted) {
+      throw new Error(`S3 upload timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw new Error(`S3 network error: ${err.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

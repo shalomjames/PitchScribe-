@@ -19,7 +19,7 @@ import {
 } from './server/mireloService.js';
 import { NormalizedTranscription } from './src/types/transcription.js';
 import { createMIDIFileBuffer } from './src/utils/midiEncoder.js';
-import { requireUser } from './server/auth.js';
+import { requireUser, getSupabaseAdmin } from './server/auth.js';
 import {
   getAudioSeconds,
   costForSeconds,
@@ -118,48 +118,139 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
   }
 });
 
-// 2. Asynchronous Job Submission Endpoint: Uploads audio & creates Mirelo job, immediately returning jobId
-app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: Request, res: Response) => {
-  const file = req.file;
+// 1c. Direct Cloud Storage Signed URL Endpoint
+app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Response) => {
+  const { filename, filetype } = req.query;
 
-  if (!file) {
+  if (!filename || typeof filename !== 'string' || !filetype || typeof filetype !== 'string') {
     res.status(400).json({
       success: false,
-      error: 'No audio or video file provided in request. Please upload an audio or video file under field name "audio".',
+      error: 'Missing required query parameters: filename and filetype must be provided.',
     });
     return;
   }
 
-  const cleanupUploadedFile = async () => {
-    if (file.path) {
-      try {
-        await fs.promises.unlink(file.path);
-      } catch (_err: any) {
-        // Ignore if already removed or inaccessible
-      }
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({
+      success: false,
+      error: 'Supabase admin client unavailable.',
+    });
+    return;
+  }
+
+  const user = res.locals.user;
+  const userId = user?.id || 'anonymous';
+  const safeFilename = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `uploads/${userId}/${Date.now()}-${safeFilename}`;
+
+  try {
+    const { data, error } = await supabase.storage
+      .from('raw-uploads')
+      .createSignedUploadUrl(storagePath);
+
+    if (error || !data?.signedUrl) {
+      console.error('[Server:Upload] Failed to create signed upload URL:', error);
+      res.status(500).json({
+        success: false,
+        error: error?.message || 'Failed to generate signed upload URL.',
+      });
+      return;
     }
-  };
+
+    res.json({
+      success: true,
+      signedUrl: data.signedUrl,
+      storagePath,
+    });
+  } catch (err: any) {
+    console.error('[Server:Upload] Unexpected error generating signed URL:', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Unexpected server error creating upload URL.',
+    });
+  }
+});
+
+// 2. Asynchronous Job Submission Endpoint: Processes uploaded file from Supabase storage & creates Mirelo job, immediately returning jobId
+app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Response) => {
+  const { storagePath, originalFilename, mimeType, trimStart, trimEnd } = req.body || {};
+
+  if (!storagePath || typeof storagePath !== 'string' || !originalFilename || typeof originalFilename !== 'string') {
+    res.status(400).json({
+      success: false,
+      error: 'Missing required fields: storagePath and originalFilename must be provided.',
+    });
+    return;
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({
+      success: false,
+      error: 'Supabase admin client unavailable.',
+    });
+    return;
+  }
+
+  // 1. Download file from Supabase Storage and write to temp file on disk
+  const ext = path.extname(originalFilename) || '.tmp';
+  const tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+
+  try {
+    const { data: blob, error: downloadError } = await supabase.storage
+      .from('raw-uploads')
+      .download(storagePath);
+
+    if (downloadError || !blob) {
+      console.error('[Server:Submit] Failed to download file from Supabase storage:', downloadError);
+      res.status(400).json({
+        success: false,
+        error: 'Failed to retrieve uploaded file from storage. Please try uploading again.',
+      });
+      return;
+    }
+
+    const arrayBuffer = await blob.arrayBuffer();
+    await fs.promises.writeFile(tempFilePath, Buffer.from(arrayBuffer));
+  } catch (downloadErr: any) {
+    console.error('[Server:Submit] Error downloading/writing storage file to disk:', downloadErr?.message);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to prepare audio file on server.',
+    });
+    return;
+  }
+
+  // Immediately remove from Supabase Storage once written to disk (do not wait until after processing)
+  supabase.storage
+    .from('raw-uploads')
+    .remove([storagePath])
+    .catch((delErr) => {
+      console.warn('[Server:Submit] Failed to remove storage file after download:', delErr?.message);
+    });
 
   const userId = res.locals.user.id;
+  const rawMimeType = typeof mimeType === 'string' ? mimeType : '';
 
-  // Optional trim parameters from form body
-  const rawTrimStart = req.body.trimStart ? parseFloat(req.body.trimStart) : undefined;
-  const rawTrimEnd = req.body.trimEnd ? parseFloat(req.body.trimEnd) : undefined;
+  // Optional trim parameters from JSON body
+  const rawTrimStart = trimStart ? parseFloat(trimStart) : undefined;
+  const rawTrimEnd = trimEnd ? parseFloat(trimEnd) : undefined;
   const trimStartSec = typeof rawTrimStart === 'number' && !isNaN(rawTrimStart) && rawTrimStart >= 0 ? rawTrimStart : undefined;
   const trimEndSec = typeof rawTrimEnd === 'number' && !isNaN(rawTrimEnd) && rawTrimEnd > 0 ? rawTrimEnd : undefined;
 
-  const isVideo = isVideoMedia(file.mimetype, file.originalname);
+  const isVideo = isVideoMedia(rawMimeType, originalFilename);
   const hasTrim = (trimStartSec !== undefined && trimStartSec > 0) || (trimEndSec !== undefined && trimEndSec > 0);
 
   let processedBuffer: Buffer;
-  let processedName = file.originalname;
-  let processedMime = file.mimetype;
+  let processedName = originalFilename;
+  let processedMime = rawMimeType;
 
   // Server-side video audio extraction and/or trimming via ffmpeg
   if (isVideo || hasTrim) {
     try {
       console.log(`[Server:Submit] Processing media on server with ffmpeg (isVideo=${isVideo}, trimStart=${trimStartSec ?? 'none'}, trimEnd=${trimEndSec ?? 'none'})...`);
-      const extracted = await extractAudioWithFfmpeg(file.path, file.originalname, {
+      const extracted = await extractAudioWithFfmpeg(tempFilePath, originalFilename, {
         trimStartSec,
         trimEndSec,
       });
@@ -168,7 +259,7 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
       processedMime = extracted.mimetype;
       console.log(`[Server:Submit] ffmpeg converted media to mono WAV "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
     } catch (extractErr: any) {
-      await cleanupUploadedFile();
+      try { await fs.promises.unlink(tempFilePath); } catch (_) {}
       console.error('[Server:Submit] ffmpeg audio extraction failed:', extractErr?.message);
       res.status(400).json({
         success: false,
@@ -178,9 +269,9 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     }
   } else {
     try {
-      processedBuffer = await fs.promises.readFile(file.path);
+      processedBuffer = await fs.promises.readFile(tempFilePath);
     } catch (_readErr: any) {
-      await cleanupUploadedFile();
+      try { await fs.promises.unlink(tempFilePath); } catch (_) {}
       res.status(400).json({
         success: false,
         error: "We couldn't read the uploaded file from disk.",
@@ -189,8 +280,12 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     }
   }
 
-  // Temp file has been read/extracted; clean up the uploaded temp file from disk
-  await cleanupUploadedFile();
+  // Clean up the initial downloaded temp file from disk
+  try {
+    await fs.promises.unlink(tempFilePath);
+  } catch (_unlinkErr: any) {
+    // Ignore if already cleaned up
+  }
 
   // 1. Audio duration check
   let seconds: number;
@@ -266,14 +361,14 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   const internalJobId = started.jobId;
   const audioBuffer = processedBuffer;
   const fileName = processedName;
-  const mimeType = processedMime;
+  const audioMimeType = processedMime;
 
   (async () => {
     try {
       const jobResult = await submitMireloJob(
         audioBuffer,
         fileName,
-        mimeType
+        audioMimeType
       );
 
       await attachMireloJob(internalJobId, jobResult.jobId);

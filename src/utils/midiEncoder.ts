@@ -13,7 +13,7 @@ export interface EncodableTrack {
 export function createMIDIFileBuffer(
   notes: MIDINote[],
   bpm: number = 120,
-  title: string = 'SolaMidi Score',
+  title: string = 'PitchScribe Score',
   tracks?: EncodableTrack[]
 ): ArrayBuffer {
   if (tracks && tracks.length > 1) {
@@ -171,7 +171,7 @@ export function createMIDIFileBuffer(
 export function createMultiTrackMIDIFileBuffer(
   tracks: EncodableTrack[],
   bpm: number = 120,
-  title: string = 'SolaMidi Score'
+  title: string = 'PitchScribe Score'
 ): ArrayBuffer {
   const ppq = 480;
   const microSecondsPerQuarter = Math.round(60000000 / Math.max(30, bpm));

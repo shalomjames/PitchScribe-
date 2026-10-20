@@ -36,6 +36,23 @@ export interface SubmitAudioOptions {
   trimStart?: number;
   trimEnd?: number;
   onStatusMessage?: (message: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Cancels a transcription job on the server, immediately returning any reserved credits.
+ */
+export async function cancelTranscription(jobId: string): Promise<boolean> {
+  const cleanId = cleanJobId(jobId);
+  if (!cleanId) return false;
+  try {
+    const res = await authFetch(`/api/transcribe/cancel/${encodeURIComponent(cleanId)}`, {
+      method: 'POST',
+    });
+    return res.ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 export function isVideoFile(file: { name: string; type?: string }): boolean {
@@ -234,27 +251,31 @@ export async function pollMireloJobStatus(
   fileName: string,
   onProgress?: (p: TranscriptionProgress) => void,
   startTimeMs: number = Date.now(),
-  audioDurationSeconds?: number
+  audioDurationSeconds?: number,
+  signal?: AbortSignal
 ): Promise<NormalizedTranscription> {
   const jobId = cleanJobId(rawJobId);
   const pollIntervalMs = 2500;
-
-  let currentAudioSeconds = typeof audioDurationSeconds === 'number' && audioDurationSeconds > 0 ? audioDurationSeconds : 0;
-  const calculateMaxAttempts = (durationSec: number) => {
-    const minPollMinutes = 6;
-    const maxPollMinutes = 25; // stay safely under the 30-min stale-job sweep on the backend
-    const estimatedMinutes = Math.max(minPollMinutes, Math.min(maxPollMinutes, (durationSec / 60) * 1.5));
-    return Math.ceil((estimatedMinutes * 60 * 1000) / pollIntervalMs);
-  };
-
-  let maxAttempts = calculateMaxAttempts(currentAudioSeconds);
+  // Maximum polling timeout: 3 minutes (180 seconds)
+  const MAX_POLL_TIMEOUT_SEC = 180;
+  const maxAttempts = Math.ceil((MAX_POLL_TIMEOUT_SEC * 1000) / pollIntervalMs);
   let consecutiveErrors = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error('Transcription cancelled. Your credits have been returned.');
+    }
+
     const elapsedSec = Math.round((Date.now() - startTimeMs) / 1000);
 
+    if (elapsedSec >= MAX_POLL_TIMEOUT_SEC) {
+      break;
+    }
+
     try {
-      const res = await authFetch(`/api/transcribe/status/${encodeURIComponent(jobId)}?fileName=${encodeURIComponent(fileName)}`);
+      const res = await authFetch(`/api/transcribe/status/${encodeURIComponent(jobId)}?fileName=${encodeURIComponent(fileName)}`, {
+        signal,
+      });
       
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: ${res.statusText}`);
@@ -273,15 +294,8 @@ export async function pollMireloJobStatus(
       }
       consecutiveErrors = 0;
 
-      // Dynamically update maxAttempts if audio duration was returned from the server and previously unknown
-      const responseDuration = Number(json.audioDurationSeconds || json.audio_seconds);
-      if ((!currentAudioSeconds || currentAudioSeconds <= 0) && responseDuration > 0) {
-        currentAudioSeconds = responseDuration;
-        maxAttempts = calculateMaxAttempts(currentAudioSeconds);
-      }
-
       if (!json.success || json.status === 'failed') {
-        const errorMsg = json.error || 'Mirelo transcription failed';
+        const errorMsg = 'Something went wrong with your transcription. Your credits have been returned.';
         onProgress?.({
           stage: 'error',
           percent: 0,
@@ -289,7 +303,9 @@ export async function pollMireloJobStatus(
           jobId,
           elapsedSec,
         });
-        throw new Error(errorMsg);
+        const err: any = new Error(errorMsg);
+        err.isRefundedError = true;
+        throw err;
       }
 
       if (json.status === 'succeeded' && json.data) {
@@ -310,7 +326,7 @@ export async function pollMireloJobStatus(
       // In-progress status
       const percent = Math.max(15, Math.min(95, json.progress || (attempt * 2)));
       const stage = json.status === 'queued' ? 'submitting-job' : 'processing';
-      const message = json.message || `Mirelo AI analyzing instrument stems & harmony... (${elapsedSec}s)`;
+      const message = json.message || `Transcribing audio stems & harmony... (${elapsedSec}s)`;
 
       onProgress?.({
         stage,
@@ -322,21 +338,24 @@ export async function pollMireloJobStatus(
       });
 
     } catch (err: any) {
-      // Don't count explicit job failures as transient errors
-      if (err.message && err.message.includes('Mirelo transcription failed')) {
+      if (signal?.aborted || err.name === 'AbortError') {
+        throw new Error('Transcription cancelled. Your credits have been returned.');
+      }
+
+      if (err.isRefundedError || err.message === 'Something went wrong with your transcription. Your credits have been returned.') {
         throw err;
       }
 
       consecutiveErrors++;
-      console.warn(`[Mirelo:Poll] Network attempt ${attempt} warning for job ${jobId}: ${err.message}`);
+      console.warn(`[Transcription:Poll] Network attempt ${attempt} warning for job ${jobId}: ${err.message}`);
 
       if (consecutiveErrors >= 15) {
-        throw new Error(`Connection issue while checking job status: ${err.message}. You can resume tracking job "${jobId}".`);
+        const timeoutErr: any = new Error('Something went wrong with your transcription. Your credits have been returned.');
+        timeoutErr.isRefundedError = true;
+        throw timeoutErr;
       }
 
-      const retryMsg = err.message.includes('reloading') || err.message.includes('HTML')
-        ? `Server temporarily restarting... Reconnecting status monitor (${elapsedSec}s)`
-        : `Mirelo AI processing in background... Reconnecting status monitor (${elapsedSec}s)`;
+      const retryMsg = 'Checking transcription status...';
 
       onProgress?.({
         stage: 'processing',
@@ -347,10 +366,21 @@ export async function pollMireloJobStatus(
       });
     }
 
+    if (signal?.aborted) {
+      throw new Error('Transcription cancelled. Your credits have been returned.');
+    }
+
     await new Promise(r => setTimeout(r, pollIntervalMs));
   }
 
-  throw new Error("Still processing — longer songs can take a while. We'll keep checking.");
+  // Polling timed out after 3 minutes — ensure server marks job failed and refunds credits
+  try {
+    await authFetch(`/api/transcribe/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' });
+  } catch (_) {}
+
+  const timeoutErr: any = new Error('Something went wrong with your transcription. Your credits have been returned.');
+  timeoutErr.isRefundedError = true;
+  throw timeoutErr;
 }
 
 /**
@@ -420,7 +450,7 @@ export async function transcribeAudioWithMirelo(
     const durationSeconds = submitResult.audioDurationSeconds ?? clientDuration;
 
     // Stage 2: Poll status until complete with duration-scaled timeout
-    return await pollMireloJobStatus(jobId, finalName, onProgress, startTime, durationSeconds);
+    return await pollMireloJobStatus(jobId, finalName, onProgress, startTime, durationSeconds, options?.signal);
   } catch (err: any) {
     onProgress({
       stage: 'error',
@@ -438,17 +468,18 @@ export async function resumeMireloJob(
   jobId: string,
   fileName: string = 'Recovered Audio',
   onProgress: (p: TranscriptionProgress) => void,
-  audioDurationSeconds?: number
+  audioDurationSeconds?: number,
+  signal?: AbortSignal
 ): Promise<NormalizedTranscription> {
   onProgress({
     stage: 'processing',
     percent: 30,
-    message: `Reconnecting to existing Mirelo job ${jobId}...`,
+    message: `Reconnecting to existing job ${jobId}...`,
     jobId,
     elapsedSec: 0,
   });
 
-  return await pollMireloJobStatus(jobId, fileName, onProgress, Date.now(), audioDurationSeconds);
+  return await pollMireloJobStatus(jobId, fileName, onProgress, Date.now(), audioDurationSeconds, signal);
 }
 
 /**

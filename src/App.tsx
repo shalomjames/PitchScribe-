@@ -65,7 +65,8 @@ import {
   transcribeSampleAudio, 
   convertTranscriptionToSong,
   getPreferredTrackIds,
-  cleanJobId
+  cleanJobId,
+  cancelTranscription
 } from './utils/mireloClient';
 import { 
   createSyncVerificationSuite
@@ -431,6 +432,9 @@ export default function App() {
   const [transcribeProgress, setTranscribeProgress] = useState<TranscriptionProgress | null>(null);
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [transcribeErrorCode, setTranscribeErrorCode] = useState<string | null>(null);
+  const [transcribeNotice, setTranscribeNotice] = useState<string | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const transcribeAbortControllerRef = useRef<AbortController | null>(null);
   const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean }>({
     maxClipSeconds: 180,
     tier: 'starter',
@@ -2750,7 +2754,7 @@ export default function App() {
     }
 
     // Credits check first before any decoding, trimming, or server calls
-    const estimatedCredits = Math.ceil(selectedDuration);
+    const estimatedCredits = Math.ceil(selectedDuration * 1.25);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
       setTranscribeErrorCode('insufficient_credits');
@@ -2772,9 +2776,16 @@ export default function App() {
     setIsTranscribing(true);
     setTranscribeError(null);
     setTranscribeErrorCode(null);
+    setTranscribeNotice(null);
+
+    const abortController = new AbortController();
+    transcribeAbortControllerRef.current = abortController;
 
     const fileToUpload = transcribeFile.file;
-    const trimOptions = needsTrim ? { trimStart: trimStartSec, trimEnd: trimEndSec } : undefined;
+    const trimOptions = {
+      ...(needsTrim ? { trimStart: trimStartSec, trimEnd: trimEndSec } : {}),
+      signal: abortController.signal,
+    };
 
     if (isVideo) {
       addDiagnosticLog('info', `Video detected (${(fileToUpload.size / (1024 * 1024)).toFixed(1)} MB). Processing video and extracting audio on server${needsTrim ? ` (${formatSecondsToMSS(trimStartSec)} to ${formatSecondsToMSS(trimEndSec)})` : ''}...`);
@@ -2788,7 +2799,7 @@ export default function App() {
       addDiagnosticLog('info', `Trimming audio on server (${formatSecondsToMSS(trimStartSec)} to ${formatSecondsToMSS(trimEndSec)})...`);
     }
 
-    addDiagnosticLog('info', `Starting Mirelo Audio-to-MIDI Pro transcription for "${fileToUpload.name}"...`);
+    addDiagnosticLog('info', `Starting audio transcription for "${fileToUpload.name}"...`);
 
     let createdJobId = '';
 
@@ -2805,7 +2816,7 @@ export default function App() {
           setActiveJobId(cleanId);
           localStorage.setItem('mirelo_active_job_id', cleanId);
           localStorage.setItem('mirelo_active_job_name', fileName);
-          addDiagnosticLog('success', `Mirelo assigned Job ID: ${cleanId} (persisted for recovery)`);
+          addDiagnosticLog('success', `Assigned Job ID: ${cleanId}`);
         },
         trimOptions
       );
@@ -2823,13 +2834,28 @@ export default function App() {
       localStorage.removeItem('mirelo_active_job_id');
       setActiveJobId(null);
       applyCompletedTranscription(result, true, createdJobId);
+      fetchCreditBalance();
     } catch (err: any) {
       setTranscribeProgress(null);
+      fetchCreditBalance();
+
+      // Check if user cancelled
+      if (err.message && err.message.includes('cancelled')) {
+        setTranscribeNotice('Transcription cancelled. Your credits have been returned.');
+        return;
+      }
+
       let code: string | null = err.code || null;
-      let msg = err.message || 'Transcription failed';
+      let msg = err.message || 'Something went wrong with your transcription. Your credits have been returned.';
+
       if (err.code === 'insufficient_credits') {
-        code = 'insufficient_credits';
-        msg = err.message;
+        if (msg.includes('Mirelo') || msg.includes('402') || msg.includes('HTTP') || msg.includes('credit_shortfall')) {
+          code = null;
+          msg = 'Something went wrong with your transcription. Your credits have been returned.';
+        } else {
+          code = 'insufficient_credits';
+          msg = err.message;
+        }
       } else if (err.code === 'clip_too_long') {
         code = 'clip_too_long';
         setIsTrimmingActive(true);
@@ -2853,18 +2879,59 @@ export default function App() {
         code = 'unsupported_type';
         msg = err.message;
       } else if (msg.includes('did not match the expected pattern')) {
-        msg = 'Invalid character in audio filename or request structure. The filename has been sanitized. Please try uploading again.';
-      } else if (msg.includes('402') || msg.toLowerCase().includes('credit')) {
-        code = 'insufficient_credits';
-        msg = 'Transcription Credit Limit Exceeded: The audio file requires more processing credits than currently available. Please upload a shorter audio snippet, or click "Try Sample Recording" below.';
+        msg = 'Invalid character in audio filename. Please try uploading again.';
+      } else {
+        // Friendly error message for all transcription/polling failures:
+        msg = 'Something went wrong with your transcription. Your credits have been returned.';
       }
+
+      if (msg.includes('Mirelo') || msg.includes('402') || msg.includes('HTTP') || msg.includes('credit_shortfall')) {
+        code = null;
+        msg = 'Something went wrong with your transcription. Your credits have been returned.';
+      }
+
       setTranscribeErrorCode(code);
       setTranscribeError(msg);
       addDiagnosticLog('error', `Transcription error: ${msg}`);
     } finally {
       setIsTranscribing(false);
       setIsProcessingTrim(false);
+      transcribeAbortControllerRef.current = null;
     }
+  };
+
+  const handleCancelTranscription = async () => {
+    if (isCancelling) return;
+    setIsCancelling(true);
+
+    const targetJobId = activeJobId || transcribeProgress?.jobId;
+
+    // Abort the active client-side fetch / polling loop
+    if (transcribeAbortControllerRef.current) {
+      transcribeAbortControllerRef.current.abort();
+      transcribeAbortControllerRef.current = null;
+    }
+
+    // Call server to cancel job and refund credits
+    if (targetJobId) {
+      try {
+        await cancelTranscription(targetJobId);
+      } catch (_) {}
+    }
+
+    localStorage.removeItem('mirelo_active_job_id');
+    localStorage.removeItem('mirelo_active_job_name');
+    setActiveJobId(null);
+    setIsTranscribing(false);
+    setIsProcessingTrim(false);
+    setTranscribeProgress(null);
+    setTranscribeError(null);
+    setTranscribeErrorCode(null);
+    setIsCancelling(false);
+
+    // Return UI to upload state with confirmation message
+    setTranscribeNotice('Transcription cancelled. Your credits have been returned.');
+    fetchCreditBalance();
   };
 
   const handleResumeExistingJob = async (jobIdToUse?: string) => {
@@ -4718,10 +4785,10 @@ export default function App() {
                               <div className="flex items-center justify-between text-[11px] text-[#a8a398]">
                                 <span>Estimated credits:</span>
                                 <span className="font-mono text-[#c5a059] font-medium">
-                                  {Math.ceil(selectedLen)} credits
+                                  {Math.ceil(selectedLen * 1.25)} credits
                                 </span>
                               </div>
-                              <div className={`text-[11px] text-right font-mono ${creditBalance !== null && Math.ceil(selectedLen) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
+                              <div className={`text-[11px] text-right font-mono ${creditBalance !== null && Math.ceil(selectedLen * 1.25) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
                                 You have {creditBalance !== null ? creditBalance.toLocaleString() : 0} credits
                               </div>
 

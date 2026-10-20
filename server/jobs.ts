@@ -3,7 +3,7 @@ import { parseBuffer } from 'music-metadata';
 import { getSupabaseAdmin } from './auth.js';
 import { parseMIDIFile } from '../src/utils/midiParser.js';
 
-export const CREDITS_PER_SECOND = 1;
+export const CREDITS_PER_SECOND = 1.25;
 export const MAX_SECONDS = 900;
 
 export interface StartJobParams {

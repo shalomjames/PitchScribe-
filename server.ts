@@ -478,7 +478,7 @@ app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Respon
     } catch (err: any) {
       console.error(`[Server:BackgroundSubmitError] Failed to submit/attach Mirelo job for user ${userId} (job ${internalJobId}):`, err?.message);
       try {
-        await failJob(internalJobId, userId, 'Transcription could not be started.');
+        await failJob(internalJobId, userId, 'Something went wrong with your transcription. Your credits have been returned.');
       } catch (fErr: any) {
         console.error(`[Server:BackgroundFailJobError] failJob error for ${internalJobId}:`, fErr?.message);
       }
@@ -504,6 +504,15 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
   }
 
   if (job.status === 'failed') {
+    const isFriendly = job.error_message && 
+      !job.error_message.includes('Mirelo') && 
+      !job.error_message.includes('402') && 
+      !job.error_message.includes('HTTP') &&
+      !job.error_message.includes('credit_shortfall') &&
+      !job.error_message.includes('insufficient_credits');
+    const safeError = isFriendly 
+      ? job.error_message 
+      : "Something went wrong with your transcription. Your credits have been returned.";
     res.status(200).json({
       success: true,
       jobId,
@@ -512,7 +521,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       message: '',
       data: null,
       midiDebug: null,
-      error: job.error_message || "This transcription couldn't be completed. You won't be charged.",
+      error: safeError,
     });
     return;
   }
@@ -540,7 +549,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
 
     if (statusResult.status === 'failed') {
       try {
-        await failJob(job.id, userId, 'Transcription failed.');
+        await failJob(job.id, userId, 'Something went wrong with your transcription. Your credits have been returned.');
       } catch (fErr: any) {
         console.error(`[Server:Status] failJob error for ${job.id}:`, fErr?.message);
       }
@@ -552,7 +561,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
         message: statusResult.message || '',
         data: null,
         midiDebug: statusResult.midiDebug || null,
-        error: "We couldn't transcribe this audio. You won't be charged.",
+        error: "Something went wrong with your transcription. Your credits have been returned.",
       });
       return;
     }
@@ -600,7 +609,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
           message: '',
           data: null,
           midiDebug: statusResult.midiDebug || null,
-          error: "No notes could be found in this audio. You won't be charged.",
+          error: "Something went wrong with your transcription. Your credits have been returned.",
         });
         return;
       }
@@ -637,7 +646,38 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       success: false,
       jobId,
       status: 'failed',
-      error: "We couldn't check this transcription right now.",
+      error: "Something went wrong with your transcription. Your credits have been returned.",
+    });
+  }
+});
+
+// 3a. Cancel Transcription Endpoint: Immediately cancels a running job and refunds reserved credits
+app.post('/api/transcribe/cancel/:jobId', requireUser, async (req: Request, res: Response) => {
+  const jobId = cleanJobId(req.params.jobId);
+  if (!jobId) {
+    res.status(400).json({ success: false, error: 'Valid jobId parameter is required' });
+    return;
+  }
+
+  const userId = res.locals.user.id;
+  const job = await getOwnedJob(userId, jobId);
+  if (!job) {
+    res.status(404).json({ success: false, error: 'Transcription not found.' });
+    return;
+  }
+
+  try {
+    await failJob(job.id, userId, 'Transcription cancelled by user.');
+    res.json({
+      success: true,
+      jobId: job.id,
+      message: 'Transcription cancelled. Your credits have been returned.',
+    });
+  } catch (err: any) {
+    console.error(`[Server:CancelError] Failed to cancel job ${job.id}:`, err?.message);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to cancel transcription.',
     });
   }
 });

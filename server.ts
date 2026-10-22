@@ -977,8 +977,9 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[AuraMIDI] Server running on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
+  const port = process.env.PORT || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Server running on ${port}`);
     console.log('ffmpeg binary found:', Boolean(ffmpegPath && fs.existsSync(ffmpegPath as string)));
 
     // Initial sweep for stale jobs

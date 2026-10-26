@@ -81,6 +81,7 @@ import { OnboardingFlow } from './components/OnboardingFlow';
 import { ManagePlanScreen } from './components/ManagePlanScreen';
 import { LegalScreen, LegalDocSlug } from './components/LegalScreen';
 import { authFetch } from './lib/authFetch';
+import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 
 export interface LibraryMidiItem {
@@ -5260,7 +5261,7 @@ export default function App() {
                       <div className="flex items-center justify-between text-[11px] text-[#787369] font-mono pt-1">
                         <span>Raw Response Keys: [{activeTranscription.midiDebug.rawResponseKeys.join(', ')}]</span>
                         <a 
-                          href={`/api/transcribe/raw-response/${activeTranscription.midiDebug.jobId}`} 
+                          href={apiUrl(`/api/transcribe/raw-response/${activeTranscription.midiDebug.jobId}`)} 
                           target="_blank" 
                           rel="noopener noreferrer"
                           className="text-[#c5a059] hover:underline"

@@ -1,4 +1,7 @@
 import { supabase } from './supabase';
+import { apiUrl, API_URL } from '../config';
+
+export { API_URL, apiUrl };
 
 export async function authFetch(
   input: RequestInfo | URL,
@@ -13,7 +16,9 @@ export async function authFetch(
   const headers = new Headers(init?.headers);
   headers.set('Authorization', `Bearer ${session.access_token}`);
 
-  const response = await fetch(input, {
+  const resolvedInput = typeof input === 'string' ? apiUrl(input) : input;
+
+  const response = await fetch(resolvedInput, {
     ...init,
     headers,
   });

@@ -6,13 +6,14 @@ import {
 } from '../types/transcription';
 import { MIDINote, Song } from '../data/sampleSongs';
 import { authFetch } from '../lib/authFetch';
+import { apiUrl } from '../config';
 
 /**
  * Checks server configuration and whether MIRELO_API_KEY is configured.
  */
 export async function checkMireloServerConfig(): Promise<ServerConfigResponse> {
   try {
-    const res = await fetch('/api/transcribe/config');
+    const res = await fetch(apiUrl('/api/transcribe/config'));
     if (!res.ok) {
       return {
         hasApiKey: false,

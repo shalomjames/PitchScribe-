@@ -45,6 +45,7 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const allowedOrigins = [
   'http://localhost:5173',
   'http://localhost:3000',
+  'https://2223.fly.dev',
 ];
 
 if (process.env.FRONTEND_URL) {
@@ -61,10 +62,10 @@ const corsOptions: CorsOptions = {
     if (allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    // Allow Google Cloud Run / AI Studio preview & dev domains
+    // Allow Google Cloud Run / AI Studio preview, Fly.io, & dev domains
     try {
       const url = new URL(origin);
-      if (url.hostname.endsWith('.run.app') || url.hostname.endsWith('.aistudio.google.com') || url.hostname === 'localhost' || url.hostname === '127.0.0.1') {
+      if (url.hostname.endsWith('.run.app') || url.hostname.endsWith('.aistudio.google.com') || url.hostname.endsWith('.fly.dev') || url.hostname === 'localhost' || url.hostname === '127.0.0.1') {
         return callback(null, true);
       }
     } catch (_) {}
@@ -975,7 +976,7 @@ async function startServer() {
     });
   }
 
-  const port = process.env.PORT || 3000;
+  const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server running on ${port}`);
     console.log('ffmpeg binary found:', Boolean(ffmpegPath && fs.existsSync(ffmpegPath as string)));

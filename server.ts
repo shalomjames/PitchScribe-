@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import cors, { CorsOptions } from 'cors';
 import { createServer as createViteServer } from 'vite';
@@ -5,7 +6,6 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import multer from 'multer';
 import ffmpegPath from 'ffmpeg-static';
 import { 
@@ -34,8 +34,6 @@ import {
   formatLimitDuration,
 } from './server/jobs.js';
 import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
-
-dotenv.config({ override: true });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

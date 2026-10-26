@@ -75,6 +75,7 @@ import { createMIDIFileBuffer } from './utils/midiEncoder';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
 import { AuthScreen } from './components/AuthScreen';
+import { ResetPasswordScreen } from './components/ResetPasswordScreen';
 import LandingPage from './components/LandingPage';
 import { PricingScreen } from './components/PricingScreen';
 import { OnboardingFlow } from './components/OnboardingFlow';
@@ -379,8 +380,11 @@ export default function App() {
       }
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (isMounted) {
+        if (event === 'PASSWORD_RECOVERY') {
+          setIsResetPasswordRoute(true);
+        }
         setSession(session);
         setIsAuthLoading(false);
       }
@@ -467,7 +471,21 @@ export default function App() {
   const [isManagePlanOpen, setIsManagePlanOpen] = useState(false);
   const [isLegalOpen, setIsLegalOpen] = useState(false);
   const [legalSlug, setLegalSlug] = useState<LegalDocSlug>('terms');
-  const [authView, setAuthView] = useState<'landing' | 'login' | 'signup'>('landing');
+  const [authView, setAuthView] = useState<'landing' | 'login' | 'signup' | 'forgot'>('landing');
+  const [isResetPasswordRoute, setIsResetPasswordRoute] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const pathname = window.location.pathname;
+      const hash = window.location.hash;
+      const search = window.location.search;
+      return (
+        pathname === '/reset-password' ||
+        pathname.startsWith('/reset-password') ||
+        hash.includes('type=recovery') ||
+        search.includes('type=recovery')
+      );
+    }
+    return false;
+  });
   const showOnboarding = Boolean(
     session?.user &&
     !isCreditBalanceLoading &&
@@ -2488,6 +2506,20 @@ export default function App() {
     fetchUserLimits();
   }, [fetchUserLimits]);
 
+  // Handle return from checkout with ?checkout=success
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('checkout') === 'success') {
+        addDiagnosticLog('success', 'Payment confirmed! Checking your plan status and updating credits...');
+        fetchUserLimits();
+        fetchCreditBalance();
+        const cleanUrl = window.location.pathname + (params.get('debug') ? '?debug=1' : '');
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+    }
+  }, [fetchUserLimits, fetchCreditBalance]);
+
   // Re-fetch limits whenever Audio Transcription screen opens
   useEffect(() => {
     if (activeTab === 'transcriber') {
@@ -3067,6 +3099,20 @@ export default function App() {
       <div className="min-h-screen flex items-center justify-center bg-[#09090b]">
         <div className="w-6 h-6 border-2 border-[#c5a059] border-t-transparent rounded-full animate-spin" />
       </div>
+    );
+  }
+
+  if (isResetPasswordRoute) {
+    return (
+      <ResetPasswordScreen
+        onSuccess={() => {
+          setIsResetPasswordRoute(false);
+          setAuthView('login');
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, document.title, '/');
+          }
+        }}
+      />
     );
   }
 

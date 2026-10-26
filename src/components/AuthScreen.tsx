@@ -5,7 +5,7 @@ import { BRAND } from '../config/brand';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
 
 export interface AuthScreenProps {
-  initialMode?: 'login' | 'signup';
+  initialMode?: 'login' | 'signup' | 'forgot';
   onBack?: () => void;
 }
 
@@ -13,7 +13,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialMode = 'login',
   onBack,
 }) => {
-  const [mode, setMode] = useState<'login' | 'signup'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -87,6 +87,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    if (mode === 'forgot') {
+      setIsLoading(true);
+      try {
+        const redirectUrl =
+          typeof window !== 'undefined' && window.location.origin.includes('pitchscribe.art')
+            ? 'https://pitchscribe.art/reset-password'
+            : `${window.location.origin}/reset-password`;
+
+        const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+          redirectTo: redirectUrl,
+        });
+
+        if (error) {
+          setErrorMessage(getFriendlyErrorMessage(error.message));
+        } else {
+          setInfoMessage('Check your email for a reset link');
+        }
+      } catch {
+        setErrorMessage('Unable to connect right now. Please check your connection and try again.');
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
+
     if (!password) {
       setErrorMessage('Please enter your password.');
       return;
@@ -148,7 +173,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </span>
           </div>
           <p className="text-xs sm:text-sm text-[#8f8a80] font-sans mt-1">
-            {mode === 'login' ? 'Sign in to access your MIDI studio' : 'Create an account to get started'}
+            {mode === 'login'
+              ? 'Sign in to access your MIDI studio'
+              : mode === 'signup'
+              ? 'Create an account to get started'
+              : 'Enter your email to receive a password reset link'}
           </p>
         </div>
 
@@ -168,39 +197,57 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         {/* Card */}
         <div className="bg-[#0e0e12] border border-white/[0.08] rounded-2xl p-6 sm:p-8 shadow-2xl flex flex-col gap-5">
-          {/* Mode switch tabs */}
-          <div className="grid grid-cols-2 p-1 bg-[#141419] border border-white/[0.06] rounded-lg text-xs font-sans">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('login');
-                setErrorMessage(null);
-                setInfoMessage(null);
-              }}
-              className={`min-h-[38px] py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
-                mode === 'login'
-                  ? 'bg-[#22222a] text-[#f5f2ec] shadow-sm'
-                  : 'text-[#8f8a80] hover:text-[#ede8df]'
-              }`}
-            >
-              Log in
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('signup');
-                setErrorMessage(null);
-                setInfoMessage(null);
-              }}
-              className={`min-h-[38px] py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
-                mode === 'signup'
-                  ? 'bg-[#22222a] text-[#f5f2ec] shadow-sm'
-                  : 'text-[#8f8a80] hover:text-[#ede8df]'
-              }`}
-            >
-              Create account
-            </button>
-          </div>
+          {/* Mode switch tabs / Forgot mode return */}
+          {mode === 'forgot' ? (
+            <div className="flex items-center justify-between pb-1 border-b border-white/[0.06]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setErrorMessage(null);
+                  setInfoMessage(null);
+                }}
+                className="text-xs font-sans text-[#8f8a80] hover:text-[#f5f2ec] transition-colors cursor-pointer flex items-center gap-1.5 focus:outline-none"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 text-[#c5a059]" />
+                <span>Back to log in</span>
+              </button>
+              <span className="text-xs font-sans text-[#c5a059] font-medium">Reset Password</span>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 p-1 bg-[#141419] border border-white/[0.06] rounded-lg text-xs font-sans">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setErrorMessage(null);
+                  setInfoMessage(null);
+                }}
+                className={`min-h-[38px] py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                  mode === 'login'
+                    ? 'bg-[#22222a] text-[#f5f2ec] shadow-sm'
+                    : 'text-[#8f8a80] hover:text-[#ede8df]'
+                }`}
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('signup');
+                  setErrorMessage(null);
+                  setInfoMessage(null);
+                }}
+                className={`min-h-[38px] py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                  mode === 'signup'
+                    ? 'bg-[#22222a] text-[#f5f2ec] shadow-sm'
+                    : 'text-[#8f8a80] hover:text-[#ede8df]'
+                }`}
+              >
+                Create account
+              </button>
+            </div>
+          )}
 
           {/* Feedback messages */}
           {errorMessage && (
@@ -215,9 +262,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <CheckCircle2 className="w-4 h-4 text-[#c5a059] shrink-0 mt-0.5" />
               <div className="flex flex-col gap-1">
                 <span className="font-medium text-[#d8ba7f]">{infoMessage}</span>
-                <span className="text-[#a8a398] text-[11px]">
-                  Once confirmed, switch to &ldquo;Log in&rdquo; above to sign into your studio.
-                </span>
+                {mode === 'forgot' ? (
+                  <span className="text-[#a8a398] text-[11px]">
+                    Click the link in the email to set a new password. If you don't see it, check your spam folder.
+                  </span>
+                ) : (
+                  <span className="text-[#a8a398] text-[11px]">
+                    Once confirmed, switch to &ldquo;Log in&rdquo; above to sign into your studio.
+                  </span>
+                )}
               </div>
             </div>
           )}
@@ -243,44 +296,63 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             </div>
 
-            {/* Password */}
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-sans font-medium text-[#c9c4b9]">
-                  Password
-                </label>
-                <span className="text-[11px] text-[#787369] font-sans">
-                  At least 8 characters
-                </span>
+            {/* Password - only for login/signup */}
+            {mode !== 'forgot' && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-sans font-medium text-[#c9c4b9]">
+                    Password
+                  </label>
+                  <span className="text-[11px] text-[#787369] font-sans">
+                    At least 8 characters
+                  </span>
+                </div>
+                <div className="relative flex items-center">
+                  <Lock className="absolute left-3 w-4 h-4 text-[#787369] pointer-events-none" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                    required
+                    className="w-full min-h-[44px] pl-10 pr-11 py-2 bg-[#121217] border border-white/[0.08] focus:border-[#c5a059]/60 focus:ring-1 focus:ring-[#c5a059]/40 rounded-lg text-sm text-[#ede8df] placeholder-[#5c5850] outline-none transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 w-9 h-9 flex items-center justify-center text-[#787369] hover:text-[#c9c4b9] transition-colors cursor-pointer rounded-md focus:outline-none"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Forgot password link below password field */}
+                {mode === 'login' && (
+                  <div className="flex justify-end pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('forgot');
+                        setErrorMessage(null);
+                        setInfoMessage(null);
+                      }}
+                      className="text-xs font-sans text-[#c5a059] hover:text-[#d8ba7f] hover:underline cursor-pointer transition-colors"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="relative flex items-center">
-                <Lock className="absolute left-3 w-4 h-4 text-[#787369] pointer-events-none" />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                  required
-                  className="w-full min-h-[44px] pl-10 pr-11 py-2 bg-[#121217] border border-white/[0.08] focus:border-[#c5a059]/60 focus:ring-1 focus:ring-[#c5a059]/40 rounded-lg text-sm text-[#ede8df] placeholder-[#5c5850] outline-none transition-all"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-1 w-9 h-9 flex items-center justify-center text-[#787369] hover:text-[#c9c4b9] transition-colors cursor-pointer rounded-md focus:outline-none"
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-4 h-4" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
-            </div>
+            )}
 
             {/* Legal Agreement */}
-            {mode === 'signup' ? (
+            {mode === 'signup' && (
               <label className="flex items-start gap-3 min-h-[44px] cursor-pointer select-none py-1.5 text-xs font-sans text-[#c9c4b9]">
                 <input
                   type="checkbox"
@@ -320,7 +392,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </button>
                 </span>
               </label>
-            ) : (
+            )}
+
+            {mode === 'login' && (
               <p className="text-xs font-sans text-[#787369] text-center leading-relaxed py-1">
                 By logging in, you agree to our{' '}
                 <button
@@ -351,10 +425,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {isLoading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-[#0c0c0e]" />
-                  <span>{mode === 'login' ? 'Signing in…' : 'Creating account…'}</span>
+                  <span>
+                    {mode === 'login'
+                      ? 'Signing in…'
+                      : mode === 'signup'
+                      ? 'Creating account…'
+                      : 'Sending link…'}
+                  </span>
                 </>
               ) : (
-                <span>{mode === 'login' ? 'Log in' : 'Create account'}</span>
+                <span>
+                  {mode === 'login'
+                    ? 'Log in'
+                    : mode === 'signup'
+                    ? 'Create account'
+                    : 'Send Reset Link'}
+                </span>
               )}
             </button>
           </form>

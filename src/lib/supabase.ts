@@ -1,11 +1,15 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-const supabaseUrl: string = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey: string = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
+const rawSupabaseUrl: string = import.meta.env.VITE_SUPABASE_URL || '';
+const supabaseUrl: string = rawSupabaseUrl.replace(/\/+$/, '');
+const supabaseAnonKey: string =
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  '';
 
 if (!supabaseUrl || !supabaseAnonKey) {
   console.error(
-    '[Supabase] Missing environment variables: VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY. Authentication features require these to be defined.'
+    '[Supabase] Missing environment variables: VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY / VITE_SUPABASE_PUBLISHABLE_KEY. Authentication features require these to be defined.'
   );
 }
 

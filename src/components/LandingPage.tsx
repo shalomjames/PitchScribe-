@@ -725,7 +725,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
                 Pricing
               </h2>
               <p className="text-[#D7E2EA] font-normal text-sm sm:text-base leading-relaxed opacity-80">
-                1 credit = 1 second of audio.
+                1.25 credits = 1 second of audio.
               </p>
             </div>
           </FadeIn>

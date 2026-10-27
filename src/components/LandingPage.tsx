@@ -128,7 +128,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'What is a credit?',
-    a: 'One credit is one second of audio. Each plan also has a maximum length per song, shown on its card.',
+    a: '2 credits = 1 second of audio. Each plan also has a maximum length per song, shown on its card.',
   },
   {
     q: 'Can I cancel?',
@@ -725,7 +725,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
                 Pricing
               </h2>
               <p className="text-[#D7E2EA] font-normal text-sm sm:text-base leading-relaxed opacity-80">
-                1.25 credits = 1 second of audio.
+                2 credits = 1 second of audio.
               </p>
             </div>
           </FadeIn>

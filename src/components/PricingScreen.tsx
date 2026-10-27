@@ -405,7 +405,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
             {/* Note & Refresh Credits Controls Under the Cards */}
             <div className="flex flex-col items-center gap-2.5 pt-4 text-center">
               <p className="text-xs text-[#858076] font-sans leading-relaxed">
-                1.25 credits = 1 second of audio. Unused credits reset each month.
+                2 credits = 1 second of audio. Unused credits reset each month.
               </p>
               <p className="text-xs text-[#c9c4b9] font-sans leading-relaxed">
                 After you pay, come back here. Your credits appear within a minute.

@@ -1887,6 +1887,7 @@ export default function App() {
 
   const handleSongChange = (songId: string) => {
     setSelectedSongId(songId);
+    setTranspose(0);
     setIsPlaying(false);
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
@@ -2017,6 +2018,7 @@ export default function App() {
 
         setSongs(prev => [newSong, ...prev]);
         setSelectedSongId(newSong.id);
+        setTranspose(0);
         setUploadError(null);
         setCurrentTimeMs(0);
         setIsPlaying(false);
@@ -2201,6 +2203,7 @@ export default function App() {
     setTranscribeProgress(null);
     setSongs(prev => [newSong, ...prev.filter(s => s.id !== newSong.id)]);
     setSelectedSongId(newSong.id);
+    setTranspose(0);
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
     setIsPlaying(false);
@@ -2334,6 +2337,7 @@ export default function App() {
     const existingSong = songs.find(s => s.id === librarySongId);
     if (existingSong) {
       setSelectedSongId(existingSong.id);
+      setTranspose(0);
       if (existingSong.tracks && existingSong.tracks.length > 0) {
         setSelectedTrackIds(getDefaultTrackIds(existingSong.tracks));
       }
@@ -2385,6 +2389,7 @@ export default function App() {
 
       setSongs(prev => [newSong, ...prev.filter(s => s.id !== newSong.id)]);
       setSelectedSongId(newSong.id);
+      setTranspose(0);
       setCurrentTimeMs(0);
       currentTimeMsRef.current = 0;
       setIsPlaying(false);
@@ -2787,7 +2792,7 @@ export default function App() {
     }
 
     // Credits check first before any decoding, trimming, or server calls
-    const estimatedCredits = Math.ceil(selectedDuration * 1.25);
+    const estimatedCredits = Math.ceil(selectedDuration * 2.0);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
       setTranscribeErrorCode('insufficient_credits');
@@ -3344,7 +3349,7 @@ export default function App() {
                   <div>
                     <span className="text-[#6d6860] uppercase text-[10px] tracking-wider mr-1.5">Key</span>
                     <span className={transpose === 0 ? 'text-[#f5f2ec] font-medium' : 'text-[#c5a059] font-medium'}>
-                      {currentKeyDisplay}{transpose !== 0 ? ` (${transpose > 0 ? '+' : ''}${transpose} st)` : ''}
+                      {transpose === 0 ? '0 (Original)' : `${transpose > 0 ? '+' : ''}${transpose} st`}
                     </span>
                   </div>
                 </div>
@@ -3543,10 +3548,10 @@ export default function App() {
                         <div 
                           onClick={() => { if (transpose !== 0) handleTransposeSet(0); }}
                           className={`flex-1 min-w-0 flex flex-col items-center justify-center px-1 py-0.5 select-none ${transpose !== 0 ? 'cursor-pointer hover:bg-white/[0.02]' : ''}`}
-                          title={`Current Key: ${currentKeyDisplay} (${transpose === 0 ? 'Original pitch' : `${transpose > 0 ? '+' : ''}${transpose} st`})`}
+                          title={`Key Transposition: ${transpose === 0 ? '0 (Original)' : `${transpose > 0 ? '+' : ''}${transpose}`}`}
                         >
-                          <span className="font-editorial text-lg sm:text-xl font-semibold leading-tight text-[#f5f2ec] truncate">
-                            {currentKeyDisplay}
+                          <span className="font-editorial text-lg sm:text-xl font-semibold leading-tight text-[#f5f2ec] truncate font-tabular">
+                            {transpose === 0 ? '0' : `${transpose > 0 ? '+' : ''}${transpose}`}
                           </span>
                           <span className={`text-[10px] font-sans leading-none truncate ${transpose === 0 ? 'text-[#787369]' : 'text-[#c5a059] font-medium'}`}>
                             {transpose === 0 ? 'Original' : `${transpose > 0 ? '+' : ''}${transpose} st`}
@@ -4832,10 +4837,10 @@ export default function App() {
                               <div className="flex items-center justify-between text-[11px] text-[#a8a398]">
                                 <span>Estimated credits:</span>
                                 <span className="font-mono text-[#c5a059] font-medium">
-                                  {Math.ceil(selectedLen * 1.25)} credits
+                                  {Math.ceil(selectedLen * 2.0)} credits
                                 </span>
                               </div>
-                              <div className={`text-[11px] text-right font-mono ${creditBalance !== null && Math.ceil(selectedLen * 1.25) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
+                              <div className={`text-[11px] text-right font-mono ${creditBalance !== null && Math.ceil(selectedLen * 2.0) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
                                 You have {creditBalance !== null ? creditBalance.toLocaleString() : 0} credits
                               </div>
 

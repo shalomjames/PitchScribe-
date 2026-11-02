@@ -487,12 +487,16 @@ function buildS3MultipartBody(
   const boundary = `----MireloFormBoundary${Date.now().toString(36)}${Math.random().toString(36).substring(2)}`;
   const parts: Buffer[] = [];
 
+  // In AWS S3 Presigned POST, all fields MUST precede the file part
   for (const [key, value] of Object.entries(fields)) {
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`));
   }
 
+  const effectiveMime = fields['Content-Type'] || fileMime || 'audio/wav';
+  const cleanFileName = (fileName || 'audio.wav').replace(/["\r\n]/g, '_');
+
   parts.push(Buffer.from(
-    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: ${fileMime || 'audio/wav'}\r\n\r\n`
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${cleanFileName}"\r\nContent-Type: ${effectiveMime}\r\n\r\n`
   ));
   parts.push(fileBuffer);
   parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
@@ -503,7 +507,7 @@ function buildS3MultipartBody(
   };
 }
 
-// Uploads file buffer directly to S3 Presigned POST URL using native fetch and FormData
+// Uploads file buffer directly to S3 Presigned URL using rock-solid native Node https/http request with exact Content-Length
 async function uploadBufferToS3(
   uploadUrl: string,
   fields: Record<string, string>,
@@ -512,50 +516,78 @@ async function uploadBufferToS3(
   fileMime: string,
   timeoutMs: number = 120000
 ): Promise<{ status: number; text: string }> {
-  const formData = new FormData();
+  const isPostWithFields = fields && Object.keys(fields).length > 0;
 
-  // AWS S3 presigned POST requires fields in order before the file
-  for (const [key, value] of Object.entries(fields)) {
-    formData.append(key, value);
+  let requestBody: Buffer;
+  let contentType: string;
+  let method: string;
+
+  if (isPostWithFields) {
+    const { body, boundary } = buildS3MultipartBody(fields, fileBuffer, fileName, fileMime);
+    requestBody = body;
+    contentType = `multipart/form-data; boundary=${boundary}`;
+    method = 'POST';
+  } else {
+    requestBody = fileBuffer;
+    contentType = fileMime || 'audio/wav';
+    method = 'PUT';
   }
 
-  // Append file as Blob
-  const fileBlob = new Blob([fileBuffer as any], {
-    type: fileMime || 'audio/wav',
-  });
-  formData.append('file', fileBlob, fileName || 'audio.wav');
+  const contentLength = requestBody.length;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`S3 upload timed out after ${Math.round(timeoutMs / 1000)}s`));
-  }, timeoutMs);
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(uploadUrl);
+    } catch (e: any) {
+      return reject(new Error(`Invalid S3 upload URL: ${e?.message || uploadUrl}`));
+    }
 
-  try {
-    const res = await fetch(uploadUrl, {
-      method: 'POST',
-      body: formData,
-      signal: controller.signal,
+    const transport = parsedUrl.protocol === 'http:' ? http : https;
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': contentLength.toString(),
+          'Connection': 'keep-alive',
+        },
+        family: 4, // Prevent IPv6 network drops in cloud containers
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          const respText = Buffer.concat(chunks).toString('utf-8');
+          const status = res.statusCode || 0;
+          if (status >= 200 && status < 300) {
+            resolve({ status, text: respText });
+          } else {
+            const xmlMsgMatch = respText.match(/<Message>(.*?)<\/Message>/i);
+            const xmlCodeMatch = respText.match(/<Code>(.*?)<\/Code>/i);
+            const detail = xmlMsgMatch
+              ? `${xmlCodeMatch ? xmlCodeMatch[1] + ': ' : ''}${xmlMsgMatch[1]}`
+              : respText.slice(0, 300);
+            reject(new Error(`S3 upload error (HTTP ${status}): ${detail}`));
+          }
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`S3 upload timed out after ${Math.round(timeoutMs / 1000)}s`));
     });
 
-    const respText = await res.text();
-    if (res.ok || res.status === 204) {
-      return { status: res.status, text: respText };
-    }
+    req.on('error', (err: any) => {
+      const codeStr = err.code ? `[${err.code}] ` : '';
+      reject(new Error(`S3 network error: ${codeStr}${err.message}`));
+    });
 
-    const xmlMsgMatch = respText.match(/<Message>(.*?)<\/Message>/i);
-    const xmlCodeMatch = respText.match(/<Code>(.*?)<\/Code>/i);
-    const detail = xmlMsgMatch
-      ? `${xmlCodeMatch ? xmlCodeMatch[1] + ': ' : ''}${xmlMsgMatch[1]}`
-      : respText.slice(0, 300);
-    throw new Error(`S3 upload error (HTTP ${res.status}): ${detail}`);
-  } catch (err: any) {
-    if (err.name === 'AbortError' || controller.signal.aborted) {
-      throw new Error(`S3 upload timed out after ${Math.round(timeoutMs / 1000)}s`);
-    }
-    throw new Error(`S3 network error: ${err.message}`);
-  } finally {
-    clearTimeout(timer);
-  }
+    req.write(requestBody);
+    req.end();
+  });
 }
 
 /**

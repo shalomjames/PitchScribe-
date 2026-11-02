@@ -2800,13 +2800,18 @@ export default function App() {
       return;
     }
 
-    const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024; // 30MB
-    if (transcribeFile.file.size > MAX_FILE_SIZE_BYTES) {
+    if (isVideoFile(transcribeFile.file) && transcribeFile.file.size > 250 * 1024 * 1024) {
       setIsTranscribing(false);
       setTranscribeProgress(null);
-      setTranscribeError(
-        'This file is too large to upload (maximum 30MB). Please compress your file or use a shorter recording and try again.'
-      );
+      setTranscribeError('This video is too large to upload (maximum 250MB). Please trim it and try again.');
+      setTranscribeErrorCode('file_too_large');
+      return;
+    }
+
+    if (!isVideoFile(transcribeFile.file) && transcribeFile.file.size > 100 * 1024 * 1024) {
+      setIsTranscribing(false);
+      setTranscribeProgress(null);
+      setTranscribeError('This audio file is too large to upload (maximum 100MB). Please use a shorter clip and try again.');
       setTranscribeErrorCode('file_too_large');
       return;
     }

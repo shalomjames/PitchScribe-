@@ -397,7 +397,7 @@ export async function transcribeAudioWithMirelo(
 ): Promise<NormalizedTranscription> {
   const startTime = Date.now();
   const isVideo = isVideoFile(file);
-  const isLargeFile = file.size > 30 * 1024 * 1024;
+  const isLargeFile = file.size > 100 * 1024 * 1024;
 
   onProgress({
     stage: 'uploading',

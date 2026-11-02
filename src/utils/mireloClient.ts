@@ -112,6 +112,17 @@ export async function submitAudioToMirelo(
       throw new Error('Server returned incomplete upload authorization details.');
     }
 
+    // Diagnostic: confirm the signed URL points to Supabase, not Fly.io
+    try {
+      const urlHost = new URL(signedUrl).hostname;
+      console.log(`[Upload] Signed URL host: ${urlHost} (expected *.supabase.co)`);
+      if (!urlHost.includes('supabase.co')) {
+        console.error(`[Upload] ⚠️ Signed URL host "${urlHost}" does not appear to be Supabase — upload will likely be routed through Fly.io and timeout!`);
+      }
+    } catch (_) {
+      console.error('[Upload] Could not parse signed URL:', signedUrl?.slice(0, 80));
+    }
+
     // Step 2: PUT file directly to Supabase Storage (ONE attempt, throw on error)
     const uploadAbortController = new AbortController();
     let uploadTimedOut = false;
@@ -136,6 +147,7 @@ export async function submitAudioToMirelo(
         method: 'PUT',
         headers: {
           'Content-Type': fileType,
+          'x-upsert': 'true',
         },
         body: file,
         signal: uploadAbortController.signal,

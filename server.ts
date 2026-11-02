@@ -198,10 +198,37 @@ app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Respons
     }
 
     let uploadSignedUrl = data.signedUrl;
+
+    // Guard: if Supabase returns a relative URL (can happen if SUPABASE_URL is misconfigured),
+    // attempt to resolve it — but fail explicitly rather than silently serving a broken URL.
     if (uploadSignedUrl.startsWith('/')) {
       const baseUrl = process.env.SUPABASE_URL?.replace(/\/+$/, '') || '';
+      if (!baseUrl) {
+        console.error('[Server:Upload] SUPABASE_URL is not set — cannot resolve relative signed URL');
+        res.status(500).json({
+          success: false,
+          error: 'Server storage is misconfigured (missing SUPABASE_URL). Please contact support.',
+        });
+        return;
+      }
       uploadSignedUrl = `${baseUrl}${uploadSignedUrl}`;
     }
+
+    // Safety check: the signed URL must point to Supabase, not back through this server.
+    const actualHost = (() => { try { return new URL(uploadSignedUrl).hostname; } catch { return ''; } })();
+
+    if (!actualHost || !actualHost.includes('supabase.co')) {
+      console.error(
+        `[Server:Upload] Signed URL has unexpected host "${actualHost}" (expected *.supabase.co). Raw URL: ${uploadSignedUrl.slice(0, 120)}`
+      );
+      res.status(500).json({
+        success: false,
+        error: 'Storage configuration error: signed URL does not point to Supabase. Please contact support.',
+      });
+      return;
+    }
+
+    console.log(`[Server:Upload] Issuing signed upload URL for "${storagePath}" → host: ${actualHost}`);
 
     res.json({
       success: true,

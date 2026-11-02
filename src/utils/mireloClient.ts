@@ -7,6 +7,14 @@ import {
 import { MIDINote, Song } from '../data/sampleSongs';
 import { authFetch } from '../lib/authFetch';
 import { apiUrl } from '../config';
+import { supabase } from '../lib/supabase';
+import * as tus from 'tus-js-client';
+
+async function getAuthToken(): Promise<string> {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session?.access_token) throw new Error('Not authenticated — please sign in again.');
+  return session.access_token;
+}
 
 /**
  * Checks server configuration and whether MIRELO_API_KEY is configured.
@@ -85,89 +93,45 @@ export async function submitAudioToMirelo(
   let submitHeaders: Record<string, string> | undefined;
 
   if (isLarge) {
-    // -------------------------------------------------------------
-    // Large files (> 30MB): Upload directly to Supabase Storage first
-    // -------------------------------------------------------------
     options?.onStatusMessage?.('Large file detected — uploading directly to cloud storage...');
 
-    // Step 1: Get signed upload URL from server (ONE attempt, throw on error)
-    const signedUrlRes = await authFetch(
-      `/api/upload/signed-url?filename=${encodeURIComponent(safeName)}&filetype=${encodeURIComponent(fileType)}`
-    );
+    // Generate a unique storage path (no signed URL needed for TUS)
+    const timestamp = Date.now();
+    const storagePath = `uploads/${timestamp}-${safeName}`;
 
-    if (!signedUrlRes.ok) {
-      const errText = await signedUrlRes.text();
-      let errMsg = `Failed to get upload authorization (${signedUrlRes.status})`;
-      try {
-        const parsed = JSON.parse(errText);
-        if (parsed.error) errMsg = parsed.error;
-      } catch (_) {
-        if (errText) errMsg = `${errMsg}: ${errText.slice(0, 100)}`;
-      }
-      throw new Error(errMsg);
-    }
+    // TUS upload directly to Supabase Storage (no file size limit)
+    const authToken = await getAuthToken();
+    const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
 
-    const { signedUrl, storagePath } = await signedUrlRes.json();
-    if (!signedUrl || !storagePath) {
-      throw new Error('Server returned incomplete upload authorization details.');
-    }
-
-    // Diagnostic: confirm the signed URL points to Supabase, not Fly.io
-    try {
-      const urlHost = new URL(signedUrl).hostname;
-      console.log(`[Upload] Signed URL host: ${urlHost} (expected *.supabase.co)`);
-      if (!urlHost.includes('supabase.co')) {
-        console.error(`[Upload] ⚠️ Signed URL host "${urlHost}" does not appear to be Supabase — upload will likely be routed through Fly.io and timeout!`);
-      }
-    } catch (_) {
-      console.error('[Upload] Could not parse signed URL:', signedUrl?.slice(0, 80));
-    }
-
-    // Step 2: PUT file directly to Supabase Storage (ONE attempt, throw on error)
-    const uploadAbortController = new AbortController();
-    let uploadTimedOut = false;
-    const uploadTimeoutId = setTimeout(() => {
-      uploadTimedOut = true;
-      uploadAbortController.abort();
-    }, 300_000);
-
-    const onExternalAbort = () => uploadAbortController.abort();
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        clearTimeout(uploadTimeoutId);
-        uploadAbortController.abort();
-      } else {
-        options.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-
-    let uploadRes: Response;
-    try {
-      uploadRes = await fetch(signedUrl, {
-        method: 'PUT',
+    await new Promise<void>((resolve, reject) => {
+      const upload = new tus.Upload(file, {
+        endpoint: `${supabaseUrl}/storage/v1/upload/resumable`,
+        retryDelays: [0, 3000, 5000, 10000, 20000],
         headers: {
-          'Content-Type': fileType,
+          authorization: `Bearer ${authToken}`,
           'x-upsert': 'true',
         },
-        body: file,
-        signal: uploadAbortController.signal,
+        metadata: {
+          bucketName: 'raw-uploads',
+          objectName: storagePath,
+          contentType: fileType,
+          cacheControl: '3600',
+        },
+        chunkSize: 6 * 1024 * 1024, // 6MB chunks
+        onError(error) {
+          reject(new Error(`Cloud upload failed: ${error.message}`));
+        },
+        onSuccess() {
+          resolve();
+        },
       });
-    } catch (err: any) {
-      if (uploadTimedOut) {
-        throw new Error('Upload timed out — please check your connection and try a smaller file.');
-      }
-      throw err;
-    } finally {
-      clearTimeout(uploadTimeoutId);
-      if (options?.signal) {
-        options.signal.removeEventListener('abort', onExternalAbort);
-      }
-    }
 
-    if (!uploadRes.ok) {
-      const errText = await uploadRes.text().catch(() => '');
-      throw new Error(`Cloud upload failed (${uploadRes.status}): ${errText.slice(0, 150) || uploadRes.statusText}`);
-    }
+      if (options?.signal) {
+        options.signal.addEventListener('abort', () => upload.abort(), { once: true });
+      }
+
+      upload.start();
+    });
 
     // Step 3: Prepare JSON payload with storagePath to notify /api/transcribe/submit
     submitBody = JSON.stringify({

@@ -28,6 +28,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tone": "^15.1.22",
+    "tus-js-client": "^4.3.1",
     "vite": "^8.3.0"
   },
   "trustedDependencies": [

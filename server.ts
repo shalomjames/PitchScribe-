@@ -19,8 +19,24 @@ import {
   cleanJobId
 } from './server/mireloService.js';
 import { NormalizedTranscription } from './src/types/transcription.js';
-import { createMIDIFileBuffer } from './src/utils/midiEncoder.js';
 import { requireUser, getSupabaseAdmin } from './server/auth.js';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+function getR2Client(): S3Client | null {
+  const accountId = process.env.R2_ACCOUNT_ID;
+  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
+  if (!accountId || !accessKeyId || !secretAccessKey) {
+    console.error('[Server:R2] Missing R2 credentials');
+    return null;
+  }
+  return new S3Client({
+    region: 'auto',
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId, secretAccessKey },
+  });
+}
 import {
   getAudioSeconds,
   costForSeconds,
@@ -157,24 +173,18 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
   }
 });
 
-// 1c. Direct Cloud Storage Signed URL Endpoint
+// 1c. Direct Cloud Storage Signed URL Endpoint (Cloudflare R2)
 app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Response) => {
   const { filename, filetype } = req.query;
 
   if (!filename || typeof filename !== 'string' || !filetype || typeof filetype !== 'string') {
-    res.status(400).json({
-      success: false,
-      error: 'Missing required query parameters: filename and filetype must be provided.',
-    });
+    res.status(400).json({ success: false, error: 'Missing required query parameters: filename and filetype.' });
     return;
   }
 
-  const supabase = getSupabaseAdmin();
-  if (!supabase) {
-    res.status(503).json({
-      success: false,
-      error: 'Supabase admin client unavailable.',
-    });
+  const r2 = getR2Client();
+  if (!r2) {
+    res.status(503).json({ success: false, error: 'Storage client unavailable.' });
     return;
   }
 
@@ -184,63 +194,20 @@ app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Respons
   const storagePath = `uploads/${userId}/${Date.now()}-${safeFilename}`;
 
   try {
-    const { data, error } = await supabase.storage
-      .from('raw-uploads')
-      .createSignedUploadUrl(storagePath);
-
-    if (error || !data?.signedUrl) {
-      console.error('[Server:Upload] Failed to create signed upload URL:', error);
-      res.status(500).json({
-        success: false,
-        error: error?.message || 'Failed to generate signed upload URL.',
-      });
-      return;
-    }
-
-    let uploadSignedUrl = data.signedUrl;
-
-    // Guard: if Supabase returns a relative URL (can happen if SUPABASE_URL is misconfigured),
-    // attempt to resolve it — but fail explicitly rather than silently serving a broken URL.
-    if (uploadSignedUrl.startsWith('/')) {
-      const baseUrl = process.env.SUPABASE_URL?.replace(/\/+$/, '') || '';
-      if (!baseUrl) {
-        console.error('[Server:Upload] SUPABASE_URL is not set — cannot resolve relative signed URL');
-        res.status(500).json({
-          success: false,
-          error: 'Server storage is misconfigured (missing SUPABASE_URL). Please contact support.',
-        });
-        return;
-      }
-      uploadSignedUrl = `${baseUrl}${uploadSignedUrl}`;
-    }
-
-    // Safety check: the signed URL must point to Supabase, not back through this server.
-    const actualHost = (() => { try { return new URL(uploadSignedUrl).hostname; } catch { return ''; } })();
-
-    if (!actualHost || !actualHost.includes('supabase.co')) {
-      console.error(
-        `[Server:Upload] Signed URL has unexpected host "${actualHost}" (expected *.supabase.co). Raw URL: ${uploadSignedUrl.slice(0, 120)}`
-      );
-      res.status(500).json({
-        success: false,
-        error: 'Storage configuration error: signed URL does not point to Supabase. Please contact support.',
-      });
-      return;
-    }
-
-    console.log(`[Server:Upload] Issuing signed upload URL for "${storagePath}" → host: ${actualHost}`);
-
-    res.json({
-      success: true,
-      signedUrl: uploadSignedUrl,
-      storagePath,
+    const command = new PutObjectCommand({
+      Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+      Key: storagePath,
+      ContentType: filetype,
     });
+
+    const signedUrl = await getSignedUrl(r2, command, { expiresIn: 3600 });
+
+    console.log(`[Server:Upload] Issuing R2 signed URL for "${storagePath}" → host: ${new URL(signedUrl).hostname}`);
+
+    res.json({ success: true, signedUrl, storagePath });
   } catch (err: any) {
-    console.error('[Server:Upload] Unexpected error generating signed URL:', err);
-    res.status(500).json({
-      success: false,
-      error: err?.message || 'Unexpected server error creating upload URL.',
-    });
+    console.error('[Server:Upload] Error generating R2 signed URL:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to generate upload URL.' });
   }
 });
 
@@ -313,51 +280,37 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     originalFilename = (typeof bodyFilename === 'string' && bodyFilename) ? bodyFilename : 'audio.wav';
     rawMimeType = typeof bodyMime === 'string' ? bodyMime : 'audio/wav';
 
-    const supabase = getSupabaseAdmin();
-    if (!supabase) {
-      res.status(503).json({
-        success: false,
-        error: 'Supabase admin client unavailable.',
-      });
+    const r2 = getR2Client();
+    if (!r2) {
+      res.status(503).json({ success: false, error: 'Storage client unavailable.' });
       return;
     }
-
-    // 1. Download file from Supabase Storage and write to temp file on disk
-    const ext = path.extname(originalFilename) || '.tmp';
-    tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
 
     try {
-      const { data: blob, error: downloadError } = await supabase.storage
-        .from('raw-uploads')
-        .download(storagePath);
-
-      if (downloadError || !blob) {
-        console.error('[Server:Submit] Failed to download file from Supabase storage:', downloadError);
-        res.status(400).json({
-          success: false,
-          error: 'Failed to retrieve uploaded file from storage. Please try uploading again.',
-        });
-        return;
-      }
-
-      const arrayBuffer = await blob.arrayBuffer();
-      await fs.promises.writeFile(tempFilePath, Buffer.from(arrayBuffer));
-    } catch (downloadErr: any) {
-      console.error('[Server:Submit] Error downloading/writing storage file to disk:', downloadErr?.message);
-      res.status(500).json({
-        success: false,
-        error: 'Failed to prepare audio file on server.',
+      const getCmd = new GetObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+        Key: storagePath,
       });
+      const r2Response = await r2.send(getCmd);
+      const chunks: Buffer[] = [];
+      for await (const chunk of r2Response.Body as AsyncIterable<Uint8Array>) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const fileBuffer = Buffer.concat(chunks);
+      const ext = path.extname(storagePath) || '.wav';
+      tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}${ext}`);
+      await fs.promises.writeFile(tempFilePath, fileBuffer);
+    } catch (downloadErr: any) {
+      console.error('[Server:Submit] Failed to download file from R2:', downloadErr?.message);
+      res.status(500).json({ success: false, error: 'Failed to retrieve uploaded file from storage. Please try uploading again.' });
       return;
     }
 
-    // Immediately remove from Supabase Storage once written to disk (do not wait until after processing)
-    supabase.storage
-      .from('raw-uploads')
-      .remove([storagePath])
-      .catch((delErr) => {
-        console.warn('[Server:Submit] Failed to remove storage file after download:', delErr?.message);
-      });
+    // Fire-and-forget: delete from R2 after download
+    r2.send(new DeleteObjectCommand({
+      Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+      Key: storagePath,
+    })).catch(e => console.warn('[Server:Submit] Failed to delete R2 file after download:', e?.message));
   } else {
     res.status(400).json({
       success: false,

@@ -7,14 +7,6 @@ import {
 import { MIDINote, Song } from '../data/sampleSongs';
 import { authFetch } from '../lib/authFetch';
 import { apiUrl } from '../config';
-import { supabase } from '../lib/supabase';
-import * as tus from 'tus-js-client';
-
-async function getAuthToken(): Promise<string> {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) throw new Error('Not authenticated — please sign in again.');
-  return session.access_token;
-}
 
 /**
  * Checks server configuration and whether MIRELO_API_KEY is configured.
@@ -95,45 +87,50 @@ export async function submitAudioToMirelo(
   if (isLarge) {
     options?.onStatusMessage?.('Large file detected — uploading directly to cloud storage...');
 
-    // Generate a unique storage path (no signed URL needed for TUS)
-    const timestamp = Date.now();
-    const storagePath = `uploads/${timestamp}-${safeName}`;
+    const signedUrlRes = await authFetch(
+      `/api/upload/signed-url?filename=${encodeURIComponent(safeName)}&filetype=${encodeURIComponent(fileType)}`
+    );
 
-    // TUS upload directly to Supabase Storage (no file size limit)
-    const authToken = await getAuthToken();
-    const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
+    if (!signedUrlRes.ok) {
+      const errText = await signedUrlRes.text();
+      let errMsg = `Failed to get upload authorization (${signedUrlRes.status})`;
+      try { const p = JSON.parse(errText); if (p.error) errMsg = p.error; } catch (_) {}
+      throw new Error(errMsg);
+    }
 
-    await new Promise<void>((resolve, reject) => {
-      const upload = new tus.Upload(file, {
-        endpoint: `${supabaseUrl}/storage/v1/upload/resumable`,
-        retryDelays: [0, 3000, 5000, 10000, 20000],
-        headers: {
-          authorization: `Bearer ${authToken}`,
-          'x-upsert': 'true',
-        },
-        metadata: {
-          bucketName: 'raw-uploads',
-          objectName: storagePath,
-          contentType: fileType,
-          cacheControl: '3600',
-        },
-        chunkSize: 6 * 1024 * 1024, // 6MB chunks
-        onError(error) {
-          reject(new Error(`Cloud upload failed: ${error.message}`));
-        },
-        onSuccess() {
-          resolve();
-        },
+    const { signedUrl, storagePath } = await signedUrlRes.json();
+    if (!signedUrl || !storagePath) throw new Error('Server returned incomplete upload authorization.');
+
+    const uploadAbortController = new AbortController();
+    let uploadTimedOut = false;
+    const uploadTimeoutId = setTimeout(() => { uploadTimedOut = true; uploadAbortController.abort(); }, 300_000);
+    const onExternalAbort = () => uploadAbortController.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) { clearTimeout(uploadTimeoutId); uploadAbortController.abort(); }
+      else { options.signal.addEventListener('abort', onExternalAbort, { once: true }); }
+    }
+
+    let uploadRes: Response;
+    try {
+      uploadRes = await fetch(signedUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': fileType },
+        body: file,
+        signal: uploadAbortController.signal,
       });
+    } catch (err: any) {
+      if (uploadTimedOut) throw new Error('Upload timed out — please check your connection and try again.');
+      throw err;
+    } finally {
+      clearTimeout(uploadTimeoutId);
+      if (options?.signal) options.signal.removeEventListener('abort', onExternalAbort);
+    }
 
-      if (options?.signal) {
-        options.signal.addEventListener('abort', () => upload.abort(), { once: true });
-      }
+    if (!uploadRes.ok) {
+      const errText = await uploadRes.text().catch(() => '');
+      throw new Error(`Cloud upload failed (${uploadRes.status}): ${errText.slice(0, 150) || uploadRes.statusText}`);
+    }
 
-      upload.start();
-    });
-
-    // Step 3: Prepare JSON payload with storagePath to notify /api/transcribe/submit
     submitBody = JSON.stringify({
       storagePath,
       originalFilename: safeName,
@@ -141,9 +138,7 @@ export async function submitAudioToMirelo(
       trimStart: typeof options?.trimStart === 'number' && options.trimStart >= 0 ? options.trimStart : undefined,
       trimEnd: typeof options?.trimEnd === 'number' && options.trimEnd > 0 ? options.trimEnd : undefined,
     });
-    submitHeaders = {
-      'Content-Type': 'application/json',
-    };
+    submitHeaders = { 'Content-Type': 'application/json' };
   } else {
     // -------------------------------------------------------------
     // Small files (<= 30MB): Send file directly to server via multipart/form-data

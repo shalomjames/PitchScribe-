@@ -514,7 +514,7 @@ async function uploadBufferToS3(
   fileBuffer: Buffer,
   fileName: string,
   fileMime: string,
-  timeoutMs: number = 120000
+  timeoutMs: number = 300000
 ): Promise<{ status: number; text: string }> {
   const isPostWithFields = fields && Object.keys(fields).length > 0;
 

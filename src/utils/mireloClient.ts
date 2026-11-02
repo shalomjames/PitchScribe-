@@ -106,13 +106,44 @@ export async function submitAudioToMirelo(
   // -------------------------------------------------------------
   // Step 3.2: PUT file directly to Supabase Storage (ONE attempt, throw on error)
   // -------------------------------------------------------------
-  const uploadRes = await fetch(signedUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': fileType,
-    },
-    body: file,
-  });
+  const uploadAbortController = new AbortController();
+  let uploadTimedOut = false;
+  const uploadTimeoutId = setTimeout(() => {
+    uploadTimedOut = true;
+    uploadAbortController.abort();
+  }, 300_000);
+
+  const onExternalAbort = () => uploadAbortController.abort();
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(uploadTimeoutId);
+      uploadAbortController.abort();
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  let uploadRes: Response;
+  try {
+    uploadRes = await fetch(signedUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': fileType,
+      },
+      body: file,
+      signal: uploadAbortController.signal,
+    });
+  } catch (err: any) {
+    if (uploadTimedOut) {
+      throw new Error('Upload timed out — please check your connection and try a smaller file.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(uploadTimeoutId);
+    if (options?.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 
   if (!uploadRes.ok) {
     const errText = await uploadRes.text().catch(() => '');

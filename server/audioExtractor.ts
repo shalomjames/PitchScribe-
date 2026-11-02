@@ -82,16 +82,33 @@ export async function extractAudioWithFfmpeg(
         const ffmpegBin = (ffmpegPath as string) || 'ffmpeg';
         const proc = spawn(ffmpegBin, args);
         let stderr = '';
+        let isSettled = false;
+
+        const timeoutId = setTimeout(() => {
+          if (!isSettled) {
+            isSettled = true;
+            try {
+              proc.kill();
+            } catch (_) {}
+            reject(new Error('ffmpeg timed out after 300 seconds'));
+          }
+        }, 300_000);
 
         proc.stderr.on('data', (chunk) => {
           stderr += chunk.toString();
         });
 
         proc.on('error', (err) => {
+          if (isSettled) return;
+          isSettled = true;
+          clearTimeout(timeoutId);
           reject(new Error(`Failed to start ffmpeg process: ${err.message}`));
         });
 
         proc.on('close', (code) => {
+          if (isSettled) return;
+          isSettled = true;
+          clearTimeout(timeoutId);
           if (code === 0) {
             resolve();
           } else {

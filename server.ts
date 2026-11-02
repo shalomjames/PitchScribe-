@@ -197,9 +197,15 @@ app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Respons
       return;
     }
 
+    let uploadSignedUrl = data.signedUrl;
+    if (uploadSignedUrl.startsWith('/')) {
+      const baseUrl = process.env.SUPABASE_URL?.replace(/\/+$/, '') || '';
+      uploadSignedUrl = `${baseUrl}${uploadSignedUrl}`;
+    }
+
     res.json({
       success: true,
-      signedUrl: data.signedUrl,
+      signedUrl: uploadSignedUrl,
       storagePath,
     });
   } catch (err: any) {
@@ -250,8 +256,8 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
-// 2. Asynchronous Job Submission Endpoint: Processes uploaded file from Supabase storage & creates Mirelo job, immediately returning jobId
-app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Response) => {
+// 2. Asynchronous Job Submission Endpoint: Processes uploaded file (direct or Supabase storage) & creates Mirelo job, immediately returning jobId
+app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: Request, res: Response) => {
   const userId = res.locals.user.id;
 
   // Rate limit check: max 10 requests per user per 60-second rolling window
@@ -264,65 +270,76 @@ app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Respon
     return;
   }
 
-  const { storagePath, originalFilename, mimeType, trimStart, trimEnd } = req.body || {};
+  // Check if direct file upload (under 30MB) or storagePath (large files)
+  const isDirectUpload = Boolean(req.file);
+  const { storagePath, originalFilename: bodyFilename, mimeType: bodyMime, trimStart, trimEnd } = req.body || {};
 
-  if (!storagePath || typeof storagePath !== 'string' || !originalFilename || typeof originalFilename !== 'string') {
-    res.status(400).json({
-      success: false,
-      error: 'Missing required fields: storagePath and originalFilename must be provided.',
-    });
-    return;
-  }
+  let tempFilePath: string;
+  let originalFilename: string;
+  let rawMimeType: string;
 
-  const supabase = getSupabaseAdmin();
-  if (!supabase) {
-    res.status(503).json({
-      success: false,
-      error: 'Supabase admin client unavailable.',
-    });
-    return;
-  }
+  if (isDirectUpload && req.file) {
+    tempFilePath = req.file.path;
+    originalFilename = req.file.originalname || 'audio.wav';
+    rawMimeType = req.file.mimetype || 'audio/wav';
+  } else if (storagePath && typeof storagePath === 'string') {
+    originalFilename = (typeof bodyFilename === 'string' && bodyFilename) ? bodyFilename : 'audio.wav';
+    rawMimeType = typeof bodyMime === 'string' ? bodyMime : 'audio/wav';
 
-  // 1. Download file from Supabase Storage and write to temp file on disk
-  const ext = path.extname(originalFilename) || '.tmp';
-  const tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
-
-  try {
-    const { data: blob, error: downloadError } = await supabase.storage
-      .from('raw-uploads')
-      .download(storagePath);
-
-    if (downloadError || !blob) {
-      console.error('[Server:Submit] Failed to download file from Supabase storage:', downloadError);
-      res.status(400).json({
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      res.status(503).json({
         success: false,
-        error: 'Failed to retrieve uploaded file from storage. Please try uploading again.',
+        error: 'Supabase admin client unavailable.',
       });
       return;
     }
 
-    const arrayBuffer = await blob.arrayBuffer();
-    await fs.promises.writeFile(tempFilePath, Buffer.from(arrayBuffer));
-  } catch (downloadErr: any) {
-    console.error('[Server:Submit] Error downloading/writing storage file to disk:', downloadErr?.message);
-    res.status(500).json({
+    // 1. Download file from Supabase Storage and write to temp file on disk
+    const ext = path.extname(originalFilename) || '.tmp';
+    tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+
+    try {
+      const { data: blob, error: downloadError } = await supabase.storage
+        .from('raw-uploads')
+        .download(storagePath);
+
+      if (downloadError || !blob) {
+        console.error('[Server:Submit] Failed to download file from Supabase storage:', downloadError);
+        res.status(400).json({
+          success: false,
+          error: 'Failed to retrieve uploaded file from storage. Please try uploading again.',
+        });
+        return;
+      }
+
+      const arrayBuffer = await blob.arrayBuffer();
+      await fs.promises.writeFile(tempFilePath, Buffer.from(arrayBuffer));
+    } catch (downloadErr: any) {
+      console.error('[Server:Submit] Error downloading/writing storage file to disk:', downloadErr?.message);
+      res.status(500).json({
+        success: false,
+        error: 'Failed to prepare audio file on server.',
+      });
+      return;
+    }
+
+    // Immediately remove from Supabase Storage once written to disk (do not wait until after processing)
+    supabase.storage
+      .from('raw-uploads')
+      .remove([storagePath])
+      .catch((delErr) => {
+        console.warn('[Server:Submit] Failed to remove storage file after download:', delErr?.message);
+      });
+  } else {
+    res.status(400).json({
       success: false,
-      error: 'Failed to prepare audio file on server.',
+      error: 'Missing file: either an audio file upload or a storagePath must be provided.',
     });
     return;
   }
 
-  // Immediately remove from Supabase Storage once written to disk (do not wait until after processing)
-  supabase.storage
-    .from('raw-uploads')
-    .remove([storagePath])
-    .catch((delErr) => {
-      console.warn('[Server:Submit] Failed to remove storage file after download:', delErr?.message);
-    });
-
-  const rawMimeType = typeof mimeType === 'string' ? mimeType : '';
-
-  // Optional trim parameters from JSON body
+  // Optional trim parameters from body
   const rawTrimStart = trimStart ? parseFloat(trimStart) : undefined;
   const rawTrimEnd = trimEnd ? parseFloat(trimEnd) : undefined;
   const trimStartSec = typeof rawTrimStart === 'number' && !isNaN(rawTrimStart) && rawTrimStart >= 0 ? rawTrimStart : undefined;
@@ -369,7 +386,7 @@ app.post('/api/transcribe/submit', requireUser, async (req: Request, res: Respon
     }
   }
 
-  // Clean up the initial downloaded temp file from disk
+  // Clean up the initial temp file from disk (whether from multer or Supabase storage)
   try {
     await fs.promises.unlink(tempFilePath);
   } catch (_unlinkErr: any) {

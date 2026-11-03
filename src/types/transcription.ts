@@ -51,6 +51,12 @@ export interface MireloMidiDebugInfo {
   rawResponseKeys: string[];
 }
 
+export interface TranscriptionDebugInfo {
+  debugSource: 'binary-MIDI' | 'json-fallback';
+  debugTotalNotes: number;
+  debugFirstTimestamps: number[];
+}
+
 export interface NormalizedTranscription {
   id: string;
   source: 'mirelo' | 'sample';
@@ -67,6 +73,7 @@ export interface NormalizedTranscription {
   audioUrl?: string; // Authoritative original audio recording URL (Object URL or stream)
   transcriptionTimeMs?: number;
   midiDebug?: MireloMidiDebugInfo;
+  debugInfo?: TranscriptionDebugInfo;
   metadata?: {
     model?: string;
     jobId?: string;

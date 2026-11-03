@@ -607,6 +607,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
           message: statusResult.message || '',
           data: statusResult.data || null,
           midiDebug: statusResult.midiDebug || null,
+          debugInfo: statusResult.debugInfo || (statusResult.data as any)?.debugInfo || null,
           error: null,
         });
         return;
@@ -621,6 +622,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       message: statusResult.message || '',
       data: statusResult.data || null,
       midiDebug: statusResult.midiDebug || null,
+      debugInfo: statusResult.debugInfo || (statusResult.data as any)?.debugInfo || null,
       error: statusResult.error || null,
       audioDurationSeconds: job.audio_seconds || undefined,
     });

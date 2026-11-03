@@ -343,6 +343,9 @@ export async function pollMireloJobStatus(
         if (json.midiDebug) {
           data.midiDebug = json.midiDebug;
         }
+        if (json.debugInfo) {
+          data.debugInfo = json.debugInfo;
+        }
         onProgress?.({
           stage: 'complete',
           percent: 100,

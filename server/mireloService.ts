@@ -6,6 +6,7 @@ import {
   NormalizedTrack, 
   NormalizedNote, 
   NormalizedChord,
+  TranscriptionDebugInfo,
   normalizedNotesToMIDINotes
 } from '../src/types/transcription.js';
 import { parseMIDIFile, ParsedMIDITrack } from '../src/utils/midiParser.js';
@@ -238,6 +239,7 @@ export interface SubmitJobResult {
   status: 'processing' | 'succeeded';
   fileName: string;
   data?: NormalizedTranscription;
+  debugInfo?: TranscriptionDebugInfo;
 }
 
 export interface JobStatusResult {
@@ -247,6 +249,7 @@ export interface JobStatusResult {
   message?: string;
   data?: NormalizedTranscription;
   midiDebug?: MireloMidiDebugInfo;
+  debugInfo?: TranscriptionDebugInfo;
   error?: string;
 }
 
@@ -614,11 +617,13 @@ export async function submitMireloJob(
 
     if (existingState === 'succeeded' && completedJobsCache.has(existingJobId)) {
       console.log(`[Mirelo:Deduplication] Audio already transcribed as job ${existingJobId}. Returning cached result.`);
+      const cached = completedJobsCache.get(existingJobId)!;
       return {
         jobId: existingJobId,
         status: 'succeeded',
         fileName: safeFileName,
-        data: completedJobsCache.get(existingJobId)!,
+        data: cached,
+        debugInfo: cached.debugInfo,
       };
     }
 
@@ -837,6 +842,7 @@ export async function submitMireloJob(
         })),
       }));
     }
+    let isBinaryNotesUsed = false;
     if (parsedNotes && parsedNotes.length > 0) {
       normalized.notes = parsedNotes.map(n => ({
         note: n.note,
@@ -844,9 +850,19 @@ export async function submitMireloJob(
         duration: n.duration,
         velocity: n.velocity,
       }));
+      isBinaryNotesUsed = true;
     }
     if (bpm) normalized.tempo = bpm;
 
+    const debugSource: 'binary-MIDI' | 'json-fallback' = isBinaryNotesUsed ? 'binary-MIDI' : 'json-fallback';
+    const sortedNotes = [...normalized.notes].sort((a, b) => a.time - b.time);
+    const transcriptionDebugInfo: TranscriptionDebugInfo = {
+      debugSource,
+      debugTotalNotes: normalized.notes.length,
+      debugFirstTimestamps: sortedNotes.slice(0, 3).map(n => Math.round(n.time)),
+    };
+
+    normalized.debugInfo = transcriptionDebugInfo;
     normalized.midiDebug = debugInfo;
     completedJobsCache.set(assignedJobId, normalized);
     jobStateMap.set(assignedJobId, 'succeeded');
@@ -856,6 +872,7 @@ export async function submitMireloJob(
       status: 'succeeded',
       fileName: safeFileName,
       data: normalized,
+      debugInfo: transcriptionDebugInfo,
     };
   }
 
@@ -898,12 +915,22 @@ export async function getMireloJobStatus(
     const hasValidBuf = Boolean(cachedBuf && cachedBuf.length > 100);
 
     if (hasNotes || hasValidBuf) {
+      if (!cachedData.debugInfo) {
+        const isBinary = Boolean(cachedData.midiDebug?.isBinaryObtained || cachedBuf);
+        const sortedNotes = [...(cachedData.notes || [])].sort((a, b) => a.time - b.time);
+        cachedData.debugInfo = {
+          debugSource: isBinary ? 'binary-MIDI' : 'json-fallback',
+          debugTotalNotes: cachedData.notes?.length || 0,
+          debugFirstTimestamps: sortedNotes.slice(0, 3).map(n => Math.round(n.time)),
+        };
+      }
       return {
         jobId,
         status: 'succeeded',
         progress: 100,
         data: cachedData,
         midiDebug: midiDebugCache.get(jobId) || undefined,
+        debugInfo: cachedData.debugInfo,
         message: 'Transcription ready',
       };
     } else {
@@ -1003,6 +1030,7 @@ export async function getMireloJobStatus(
         })),
       }));
     }
+    let isBinaryNotesUsed = false;
     if (parsedNotes && parsedNotes.length > 0) {
       normalized.notes = parsedNotes.map(n => ({
         note: n.note,
@@ -1010,9 +1038,19 @@ export async function getMireloJobStatus(
         duration: n.duration,
         velocity: n.velocity,
       }));
+      isBinaryNotesUsed = true;
     }
     if (bpm) normalized.tempo = bpm;
 
+    const debugSource: 'binary-MIDI' | 'json-fallback' = isBinaryNotesUsed ? 'binary-MIDI' : 'json-fallback';
+    const sortedNotes = [...normalized.notes].sort((a, b) => a.time - b.time);
+    const transcriptionDebugInfo: TranscriptionDebugInfo = {
+      debugSource,
+      debugTotalNotes: normalized.notes.length,
+      debugFirstTimestamps: sortedNotes.slice(0, 3).map(n => Math.round(n.time)),
+    };
+
+    normalized.debugInfo = transcriptionDebugInfo;
     normalized.midiDebug = debugInfo;
     completedJobsCache.set(jobId, normalized);
     jobStateMap.set(jobId, 'succeeded');
@@ -1023,6 +1061,7 @@ export async function getMireloJobStatus(
       progress: 100,
       data: normalized,
       midiDebug: debugInfo,
+      debugInfo: transcriptionDebugInfo,
       message: `Transcription complete (${normalized.notes.length} notes, ${normalized.tracks.length} tracks)`,
     };
   }

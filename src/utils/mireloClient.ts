@@ -284,8 +284,10 @@ export async function pollMireloJobStatus(
 ): Promise<NormalizedTranscription> {
   const jobId = cleanJobId(rawJobId);
   const pollIntervalMs = 2500;
-  // Maximum polling timeout: 3 minutes (180 seconds)
-  const MAX_POLL_TIMEOUT_SEC = 180;
+  // Scale timeout based on audio length: minimum 5 minutes, or 3× the audio duration + 2 minutes buffer.
+  const MAX_POLL_TIMEOUT_SEC = audioDurationSeconds && audioDurationSeconds > 0
+    ? Math.max(300, Math.ceil(audioDurationSeconds * 3) + 120)
+    : 300;
   const maxAttempts = Math.ceil((MAX_POLL_TIMEOUT_SEC * 1000) / pollIntervalMs);
   let consecutiveErrors = 0;
 

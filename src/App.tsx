@@ -5166,35 +5166,33 @@ export default function App() {
               {activeTranscription && (
                 <div className="flex flex-col gap-6">
 
-                  {/* Transcription Debug Info Box - Only in Debug Mode (?debug=1) */}
-                  {isDebugMode && (
-                    <div className="bg-[#111114] border border-[#c5a059]/40 p-4 rounded-lg flex flex-col gap-3 font-mono text-xs shadow-lg">
-                      <div className="flex items-center gap-2 text-[#c5a059] font-sans font-medium text-xs uppercase tracking-wider">
-                        <Terminal className="w-4 h-4 text-[#c5a059]" />
-                        <span>Transcription Debug Info (?debug=1)</span>
+                  {/* Transcription Debug Info Box */}
+                  <div className="bg-[#111114] border border-[#c5a059]/40 p-4 rounded-lg flex flex-col gap-3 font-mono text-xs shadow-lg">
+                    <div className="flex items-center gap-2 text-[#c5a059] font-sans font-medium text-xs uppercase tracking-wider">
+                      <Terminal className="w-4 h-4 text-[#c5a059]" />
+                      <span>Transcription Debug Info</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
+                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
+                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugSource</span>
+                        <span className={`font-bold ${(activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')) === 'binary-MIDI' ? 'text-[#a3d99b]' : 'text-[#e5c07b]'}`}>
+                          {activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')}
+                        </span>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
-                        <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                          <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugSource</span>
-                          <span className={`font-bold ${(activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')) === 'binary-MIDI' ? 'text-[#a3d99b]' : 'text-[#e5c07b]'}`}>
-                            {activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')}
-                          </span>
-                        </div>
-                        <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                          <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugTotalNotes</span>
-                          <span className="text-[#f5f2ec] font-bold">
-                            {typeof activeTranscription.debugInfo?.debugTotalNotes === 'number' ? activeTranscription.debugInfo.debugTotalNotes : activeTranscription.notes.length}
-                          </span>
-                        </div>
-                        <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                          <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugFirstTimestamps</span>
-                          <span className="text-[#c5a059] font-bold">
-                            {`[${(activeTranscription.debugInfo?.debugFirstTimestamps || [...activeTranscription.notes].sort((a,b) => a.time - b.time).slice(0, 3).map(n => Math.round(n.time))).join(', ')}] ms`}
-                          </span>
-                        </div>
+                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
+                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugTotalNotes</span>
+                        <span className="text-[#f5f2ec] font-bold">
+                          {typeof activeTranscription.debugInfo?.debugTotalNotes === 'number' ? activeTranscription.debugInfo.debugTotalNotes : activeTranscription.notes.length}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
+                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugFirstTimestamps</span>
+                        <span className="text-[#c5a059] font-bold">
+                          {`[${(activeTranscription.debugInfo?.debugFirstTimestamps || [...activeTranscription.notes].sort((a,b) => a.time - b.time).slice(0, 3).map(n => Math.round(n.time))).join(', ')}] ms`}
+                        </span>
                       </div>
                     </div>
-                  )}
+                  </div>
                   
                   {/* MIRELO MIDI DEBUG DIAGNOSTICS CARD - Only in Debug Mode */}
                   {isDebugMode && activeTranscription.midiDebug && (

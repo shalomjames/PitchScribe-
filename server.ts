@@ -332,38 +332,26 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   let processedName = originalFilename;
   let processedMime = rawMimeType;
 
-  // Server-side video audio extraction and/or trimming via ffmpeg
-  if (isVideo || hasTrim) {
-    try {
-      console.log(`[Server:Submit] Processing media on server with ffmpeg (isVideo=${isVideo}, trimStart=${trimStartSec ?? 'none'}, trimEnd=${trimEndSec ?? 'none'})...`);
-      const extracted = await extractAudioWithFfmpeg(tempFilePath, originalFilename, {
-        trimStartSec,
-        trimEndSec,
-      });
-      processedBuffer = extracted.buffer;
-      processedName = extracted.filename;
-      processedMime = extracted.mimetype;
-      console.log(`[Server:Submit] ffmpeg converted media to mono WAV "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
-    } catch (extractErr: any) {
-      try { await fs.promises.unlink(tempFilePath); } catch (_) {}
-      console.error('[Server:Submit] ffmpeg audio extraction failed:', extractErr?.message);
-      res.status(400).json({
-        success: false,
-        error: extractErr?.message || "We couldn't read the audio from this file. Try another file.",
-      });
-      return;
-    }
-  } else {
-    try {
-      processedBuffer = await fs.promises.readFile(tempFilePath);
-    } catch (_readErr: any) {
-      try { await fs.promises.unlink(tempFilePath); } catch (_) {}
-      res.status(400).json({
-        success: false,
-        error: "We couldn't read the uploaded file from disk.",
-      });
-      return;
-    }
+  // Always normalize audio through ffmpeg: converts to mono MP3 192kbps.
+  // Mirelo recommends compressed formats; this also prevents near-limit failures for large WAV files.
+  try {
+    console.log(`[Server:Submit] Normalizing audio with ffmpeg (isVideo=${isVideo}, trimStart=${trimStartSec ?? 'none'}, trimEnd=${trimEndSec ?? 'none'})...`);
+    const extracted = await extractAudioWithFfmpeg(tempFilePath, originalFilename, {
+      trimStartSec,
+      trimEndSec,
+    });
+    processedBuffer = extracted.buffer;
+    processedName = extracted.filename;
+    processedMime = extracted.mimetype;
+    console.log(`[Server:Submit] ffmpeg normalized to "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
+  } catch (extractErr: any) {
+    try { await fs.promises.unlink(tempFilePath); } catch (_) {}
+    console.error('[Server:Submit] ffmpeg normalization failed:', extractErr?.message);
+    res.status(400).json({
+      success: false,
+      error: extractErr?.message || "We couldn't read the audio from this file. Try another file.",
+    });
+    return;
   }
 
   // Clean up the initial temp file from disk (whether from multer or Supabase storage)

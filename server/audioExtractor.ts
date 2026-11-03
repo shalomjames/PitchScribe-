@@ -59,7 +59,7 @@ export async function extractAudioWithFfmpeg(
 
   try {
     const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mirelo-extract-'));
-    const outputPath = path.join(tmpDir, 'extracted.wav');
+    const outputPath = path.join(tmpDir, 'extracted.mp3');
 
     try {
       const args: string[] = ['-y', '-i', inputFilePath];
@@ -75,8 +75,8 @@ export async function extractAudioWithFfmpeg(
         args.push('-to', options.trimEndSec.toString());
       }
 
-      // Extract audio stream only, downmix to mono, 16-bit PCM, 44100 Hz
-      args.push('-vn', '-ac', '1', '-c:a', 'pcm_s16le', '-ar', '44100', outputPath);
+      // Extract audio stream only, downmix to mono, encode as MP3 192kbps (Mirelo recommends compressed formats)
+      args.push('-vn', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', outputPath);
 
       await new Promise<void>((resolve, reject) => {
         const ffmpegBin = (ffmpegPath as string) || 'ffmpeg';
@@ -126,14 +126,14 @@ export async function extractAudioWithFfmpeg(
         });
       });
 
-      const wavBuffer = await fs.promises.readFile(outputPath);
+      const buffer = await fs.promises.readFile(outputPath);
       const baseName = path.basename(originalFilename, path.extname(originalFilename));
-      const newFilename = `${baseName || 'audio'}.wav`;
+      const newFilename = `${baseName || 'audio'}.mp3`;
 
       return {
-        buffer: wavBuffer,
+        buffer,
         filename: newFilename,
-        mimetype: 'audio/wav',
+        mimetype: 'audio/mpeg',
       };
     } finally {
       try {

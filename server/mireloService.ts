@@ -745,8 +745,8 @@ export async function submitMireloJob(
     }
   }
 
-  // Step 3: Submit Job with timing = "one_fixed_tempo" and detected instruments
-  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: one_fixed_tempo, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
+  // Step 3: Submit Job with timing = "quantized", tempo = { mode: "fixed" } and detected instruments
+  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: quantized, tempo.mode: fixed, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
 
   const primaryPayload: Record<string, any> = {
     audio: {
@@ -754,7 +754,10 @@ export async function submitMireloJob(
       id: ticketData.id,
       asset_id: ticketData.id,
     },
-    timing: 'one_fixed_tempo',
+    timing: 'quantized',
+    tempo: {
+      mode: 'fixed',
+    },
   };
 
   if (recommendedInstruments && Array.isArray(recommendedInstruments) && recommendedInstruments.length > 0) {
@@ -820,19 +823,22 @@ export async function submitMireloJob(
     const fallbackPayloads = [
       {
         audio: { type: 'asset', id: ticketData.id, asset_id: ticketData.id },
-        timing: 'one_fixed_tempo',
+        timing: 'quantized',
+        tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', id: ticketData.id },
-        timing: 'one_fixed_tempo',
+        timing: 'quantized',
+        tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', asset_id: ticketData.id },
-        timing: 'one_fixed_tempo',
+        timing: 'quantized',
+        tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },

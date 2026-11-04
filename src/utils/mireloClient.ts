@@ -76,9 +76,14 @@ export async function submitAudioToMirelo(
   data?: NormalizedTranscription;
   audioDurationSeconds?: number;
 }> {
+  // Hard limit of 100MB for all file uploads
+  if (file.size > 100 * 1024 * 1024) {
+    throw new Error('This file is too large. Maximum file size is 100MB.');
+  }
+
   const safeName = (file.name || 'audio.wav').replace(/[^\w.-]/g, '_');
   const fileType = file.type || 'application/octet-stream';
-  const LARGE_FILE_THRESHOLD_BYTES = 30 * 1024 * 1024; // 30MB
+  const LARGE_FILE_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20MB
   const isLarge = file.size > LARGE_FILE_THRESHOLD_BYTES;
 
   let submitBody: BodyInit;
@@ -141,7 +146,7 @@ export async function submitAudioToMirelo(
     submitHeaders = { 'Content-Type': 'application/json' };
   } else {
     // -------------------------------------------------------------
-    // Small files (<= 30MB): Send file directly to server via multipart/form-data
+    // Small files (<= 20MB): Send file directly to server via multipart/form-data
     // -------------------------------------------------------------
     options?.onStatusMessage?.(`Uploading "${file.name}" to transcription server...`);
 
@@ -427,9 +432,14 @@ export async function transcribeAudioWithMirelo(
   onJobCreated?: (jobId: string, fileName: string) => void,
   options?: SubmitAudioOptions
 ): Promise<NormalizedTranscription> {
+  // Hard limit of 100MB for all file uploads
+  if (file.size > 100 * 1024 * 1024) {
+    throw new Error('This file is too large. Maximum file size is 100MB.');
+  }
+
   const startTime = Date.now();
   const isVideo = isVideoFile(file);
-  const isLargeFile = file.size > 30 * 1024 * 1024;
+  const isLargeFile = file.size > 20 * 1024 * 1024;
 
   onProgress({
     stage: 'uploading',

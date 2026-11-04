@@ -101,7 +101,7 @@ app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ extended: true, limit: '60mb' }));
 
-// Multer disk storage for audio/video uploads (up to 250MB for video files)
+// Multer disk storage for audio/video uploads (hard limit of 100MB for all file uploads)
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, os.tmpdir());
@@ -115,7 +115,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 250 * 1024 * 1024 },
+  limits: { fileSize: 100 * 1024 * 1024 },
 });
 
 // Middleware for handling file upload and catching Multer errors gracefully
@@ -126,7 +126,7 @@ const handleAudioUpload = (req: Request, res: Response, next: express.NextFuncti
         res.status(413).json({
           success: false,
           code: 'file_too_large',
-          error: 'File exceeds the 250 MB upload limit. Please upload a smaller file or trim it before uploading.',
+          error: 'This file is too large. Maximum file size is 100MB.',
         });
         return;
       }
@@ -175,10 +175,19 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
 
 // 1c. Direct Cloud Storage Signed URL Endpoint (Cloudflare R2)
 app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Response) => {
-  const { filename, filetype } = req.query;
+  const { filename, filetype, filesize } = req.query;
 
   if (!filename || typeof filename !== 'string' || !filetype || typeof filetype !== 'string') {
     res.status(400).json({ success: false, error: 'Missing required query parameters: filename and filetype.' });
+    return;
+  }
+
+  if (filesize && Number(filesize) > 100 * 1024 * 1024) {
+    res.status(413).json({
+      success: false,
+      code: 'file_too_large',
+      error: 'This file is too large. Maximum file size is 100MB.',
+    });
     return;
   }
 
@@ -273,6 +282,15 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   let rawMimeType: string;
 
   if (isDirectUpload && req.file) {
+    if (req.file.size > 100 * 1024 * 1024) {
+      try { await fs.promises.unlink(req.file.path); } catch (_) {}
+      res.status(413).json({
+        success: false,
+        code: 'file_too_large',
+        error: 'This file is too large. Maximum file size is 100MB.',
+      });
+      return;
+    }
     tempFilePath = req.file.path;
     originalFilename = req.file.originalname || 'audio.wav';
     rawMimeType = req.file.mimetype || 'audio/wav';
@@ -297,6 +315,14 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
         chunks.push(Buffer.from(chunk));
       }
       const fileBuffer = Buffer.concat(chunks);
+      if (fileBuffer.length > 100 * 1024 * 1024) {
+        res.status(413).json({
+          success: false,
+          code: 'file_too_large',
+          error: 'This file is too large. Maximum file size is 100MB.',
+        });
+        return;
+      }
       const ext = path.extname(storagePath) || '.wav';
       tempFilePath = path.join(os.tmpdir(), `upload-${Date.now()}${ext}`);
       await fs.promises.writeFile(tempFilePath, fileBuffer);

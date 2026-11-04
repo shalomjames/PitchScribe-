@@ -434,7 +434,27 @@ export default function App() {
   const [dragActive, setDragActive] = useState(false);
   const [transcribeFile, setTranscribeFile] = useState<{ file: File; name: string; size: string; durationSec: number | null; audioUrl?: string; isVideo?: boolean } | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribeElapsedSeconds, setTranscribeElapsedSeconds] = useState(0);
   const [transcribeProgress, setTranscribeProgress] = useState<TranscriptionProgress | null>(null);
+
+  const [isMultiTrackBannerDismissed, setIsMultiTrackBannerDismissed] = useState(false);
+
+  // Count-up timer for active transcription processing (starts at 0:00, increments every second)
+  useEffect(() => {
+    let intervalId: any = null;
+    if (isTranscribing) {
+      setTranscribeElapsedSeconds(0);
+      setIsMultiTrackBannerDismissed(false);
+      intervalId = setInterval(() => {
+        setTranscribeElapsedSeconds(prev => prev + 1);
+      }, 1000);
+    } else {
+      setTranscribeElapsedSeconds(0);
+    }
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [isTranscribing]);
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [transcribeErrorCode, setTranscribeErrorCode] = useState<string | null>(null);
   const [transcribeNotice, setTranscribeNotice] = useState<string | null>(null);
@@ -2684,19 +2704,11 @@ export default function App() {
 
     const isVideo = isVideoFile(file);
 
-    // Strict pre-check: Videos over 250 MB (Never call arrayBuffer or load into memory)
-    if (isVideo && file.size > 250 * 1024 * 1024) {
-      setTranscribeErrorCode('video_too_large');
-      setTranscribeError("Videos can be up to 250 MB. Trim the video in your Photos app first, then try again.");
-      addDiagnosticLog('error', `Video file exceeds 250 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
-      return;
-    }
-
-    // Audio files over 100 MB
-    if (!isVideo && file.size > 100 * 1024 * 1024) {
+    // Hard limit of 100MB for all file uploads
+    if (file.size > 100 * 1024 * 1024) {
       setTranscribeErrorCode('file_too_large');
-      setTranscribeError('Audio files can be up to 100 MB. Try a shorter clip or trim it before uploading.');
-      addDiagnosticLog('error', `Audio file exceeds 100 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
+      setTranscribeError('This file is too large. Maximum file size is 100MB.');
+      addDiagnosticLog('error', `File exceeds 100 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
       return;
     }
 
@@ -2709,11 +2721,11 @@ export default function App() {
     try {
       const duration = await probeMediaDuration(file, isVideo);
 
-      // If probe could NOT read duration (0 or null) and file is over 150 MB
-      if ((!duration || duration <= 0) && file.size > 150 * 1024 * 1024) {
+      // If probe could NOT read duration (0 or null) and file is over 100 MB
+      if ((!duration || duration <= 0) && file.size > 100 * 1024 * 1024) {
         setTranscribeErrorCode('video_too_large');
-        setTranscribeError("Videos can be up to 250 MB. Trim the video in your Photos app first, then try again.");
-        addDiagnosticLog('error', `File exceeds 150 MB and duration could not be probed (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
+        setTranscribeError("This file is too large. Maximum file size is 100MB.");
+        addDiagnosticLog('error', `File exceeds 100 MB and duration could not be probed (${(file.size / (1024 * 1024)).toFixed(1)} MB).`);
         return;
       }
 
@@ -2750,9 +2762,9 @@ export default function App() {
         isVideo,
       });
     } catch {
-      if (file.size > 150 * 1024 * 1024) {
+      if (file.size > 100 * 1024 * 1024) {
         setTranscribeErrorCode('video_too_large');
-        setTranscribeError("Videos can be up to 250 MB. Trim the video in your Photos app first, then try again.");
+        setTranscribeError("This file is too large. Maximum file size is 100MB.");
         return;
       }
       setTranscribeFile({
@@ -2800,18 +2812,10 @@ export default function App() {
       return;
     }
 
-    if (isVideoFile(transcribeFile.file) && transcribeFile.file.size > 250 * 1024 * 1024) {
+    if (transcribeFile.file.size > 100 * 1024 * 1024) {
       setIsTranscribing(false);
       setTranscribeProgress(null);
-      setTranscribeError('This video is too large to upload (maximum 250MB). Please trim it and try again.');
-      setTranscribeErrorCode('file_too_large');
-      return;
-    }
-
-    if (!isVideoFile(transcribeFile.file) && transcribeFile.file.size > 100 * 1024 * 1024) {
-      setIsTranscribing(false);
-      setTranscribeProgress(null);
-      setTranscribeError('This audio file is too large to upload (maximum 100MB). Please use a shorter clip and try again.');
+      setTranscribeError('This file is too large. Maximum file size is 100MB.');
       setTranscribeErrorCode('file_too_large');
       return;
     }
@@ -4009,6 +4013,21 @@ export default function App() {
           {/* INSTRUMENT TRACKS PANEL (when active song has tracks) */}
           {activeSong?.tracks && activeSong.tracks.length > 0 && (
             <div className="flex flex-col gap-3 pb-2 border-b border-white/[0.04]">
+              {/* Callout Banner when multiple instruments detected */}
+              {!isMultiTrackBannerDismissed && activeSong.tracks.filter(t => !isRhythmTrack(t)).length > 1 && (
+                <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#16151a] border border-[#c5a059]/30 text-xs text-[#ede8df] font-sans">
+                  <span>Multiple instruments detected — you can manage tracks below.</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsMultiTrackBannerDismissed(true)}
+                    className="p-1 text-[#8f8a80] hover:text-[#ede8df] rounded transition-colors cursor-pointer shrink-0"
+                    aria-label="Dismiss banner"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* Header with track counts & mobile collapse toggle */}
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -4194,9 +4213,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="text-[10px] text-[#5e5a52] font-sans px-0.5 truncate">
-                    {instrument === 'grand' 
-                      ? 'Salamander Grand (Yamaha C5) • CC-BY 3.0' 
-                      : 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'}
+                    {instrument === 'grand' ? 'Salamander Grand (Yamaha C5) • CC-BY 3.0' : 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'}
                   </div>
                 </div>
 
@@ -4988,7 +5005,7 @@ export default function App() {
                     break;
                   case 'video_too_large':
                     title = 'Video exceeds limit';
-                    message = transcribeError || "Videos can be up to 250 MB. Trim the video in your Photos app first, then try again.";
+                    message = transcribeError || "This file is too large. Maximum file size is 100MB.";
                     break;
                   case 'source_too_long':
                     title = 'File exceeds duration limit';
@@ -5004,7 +5021,7 @@ export default function App() {
                     break;
                   case 'file_too_large':
                     title = 'File exceeds upload limit';
-                    message = transcribeError || 'Audio files can be up to 100 MB. Try a shorter clip or trim it before uploading.';
+                    message = transcribeError || 'This file is too large. Maximum file size is 100MB.';
                     break;
                   case 'clip_too_long':
                     title = 'Audio exceeds plan limit';
@@ -5078,6 +5095,13 @@ export default function App() {
                 );
               })()}
 
+              {/* Persistent Processing Tab Warning Banner */}
+              {isTranscribing && (
+                <div className="bg-[#181611] border border-[#c5a059]/35 text-[#d8ba7f] px-4 py-2.5 rounded-lg text-xs font-sans flex items-center justify-center gap-2 shadow-sm text-center">
+                  <span>⚠ Keep this tab open while your MIDI is being processed.</span>
+                </div>
+              )}
+
               {/* Progress Bar & Real-time Status */}
               {(isTranscribing || transcribeProgress !== null) && (
                 <div className="bg-[#111114] border border-[#c5a059]/30 p-4 sm:p-5 rounded-lg flex flex-col gap-3.5 shadow-xl w-full max-w-full">
@@ -5130,6 +5154,21 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {/* Count-up Timer and Soft Hint near loading indicator */}
+                  {isTranscribing && transcribeProgress?.stage !== 'complete' && (
+                    <div className="pt-2.5 border-t border-white/[0.06] flex flex-col items-center justify-center gap-1 text-center">
+                      <div className="flex items-center gap-1.5 text-[#c5a059]">
+                        <Clock className="w-3.5 h-3.5 text-[#c5a059]" />
+                        <span className="font-mono text-sm font-semibold tracking-wider font-tabular">
+                          {formatSecondsToMSS(transcribeElapsedSeconds)}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#8e897e] font-sans">
+                        Large files can take 2–3 minutes.
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -5166,34 +5205,6 @@ export default function App() {
               {activeTranscription && (
                 <div className="flex flex-col gap-6">
 
-                  {/* Transcription Debug Info Box */}
-                  <div className="bg-[#111114] border border-[#c5a059]/40 p-4 rounded-lg flex flex-col gap-3 font-mono text-xs shadow-lg">
-                    <div className="flex items-center gap-2 text-[#c5a059] font-sans font-medium text-xs uppercase tracking-wider">
-                      <Terminal className="w-4 h-4 text-[#c5a059]" />
-                      <span>Transcription Debug Info</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
-                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugSource</span>
-                        <span className={`font-bold ${(activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')) === 'binary-MIDI' ? 'text-[#a3d99b]' : 'text-[#e5c07b]'}`}>
-                          {activeTranscription.debugInfo?.debugSource || (activeTranscription.midiDebug?.isBinaryObtained || activeTranscription.rawMidiUrl ? 'binary-MIDI' : 'json-fallback')}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugTotalNotes</span>
-                        <span className="text-[#f5f2ec] font-bold">
-                          {typeof activeTranscription.debugInfo?.debugTotalNotes === 'number' ? activeTranscription.debugInfo.debugTotalNotes : activeTranscription.notes.length}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#0a0a0c] border border-white/[0.05] rounded flex flex-col gap-1">
-                        <span className="text-[10px] text-[#787369] font-sans uppercase tracking-wider">debugFirstTimestamps</span>
-                        <span className="text-[#c5a059] font-bold">
-                          {`[${(activeTranscription.debugInfo?.debugFirstTimestamps || [...activeTranscription.notes].sort((a,b) => a.time - b.time).slice(0, 3).map(n => Math.round(n.time))).join(', ')}] ms`}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  
                   {/* MIRELO MIDI DEBUG DIAGNOSTICS CARD - Only in Debug Mode */}
                   {isDebugMode && activeTranscription.midiDebug && (
                     <div className="bg-[#111114] border border-[#c5a059]/40 p-6 rounded-lg flex flex-col gap-5 shadow-2xl">
@@ -5415,9 +5426,26 @@ export default function App() {
                       const displayTracks = isCurrentSongFromTranscription && activeSong?.tracks
                         ? activeSong.tracks
                         : activeTranscription.tracks;
+                      const nonDrumTracks = (displayTracks || []).filter(trk => !isRhythmTrack(trk));
+                      const showMultiTrackBanner = !isMultiTrackBannerDismissed && nonDrumTracks.length > 1;
 
                       return (
                         <div className="flex flex-col gap-3">
+                          {/* Callout Banner when multiple instruments detected */}
+                          {showMultiTrackBanner && (
+                            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-md bg-[#16151a] border border-[#c5a059]/30 text-xs text-[#ede8df] font-sans">
+                              <span>Multiple instruments detected — you can manage tracks below.</span>
+                              <button
+                                type="button"
+                                onClick={() => setIsMultiTrackBannerDismissed(true)}
+                                className="p-1 text-[#8f8a80] hover:text-[#ede8df] rounded transition-colors cursor-pointer shrink-0"
+                                aria-label="Dismiss banner"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+
                           <div className="flex items-center justify-between">
                             <h4 className="text-xs font-sans font-medium uppercase tracking-wider text-[#c5a059]">
                               Instrument tracks

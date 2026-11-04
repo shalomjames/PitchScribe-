@@ -700,16 +700,69 @@ export async function submitMireloJob(
     throw new Error(`Failed to upload audio to Mirelo storage: ${lastUploadErr || 'Upload failed'}`);
   }
 
-  // Step 3: Submit Job with timing = "performance"
-  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: performance)...`);
+  // Step 2.5: Detect recommended instruments to prevent unplaying instruments from pulling notes onto wrong parts
+  console.log(`[Mirelo:Instruments] Calling instrument detection endpoint for asset ${ticketData.id}...`);
+  let recommendedInstruments: any[] | null = null;
+  let instrumentDetectionId: string | null = null;
 
-  const primaryPayload = {
+  const instEndpoints = [
+    `${baseUrl}/v2/audio-to-midi/v1.0/instruments`,
+    `${baseUrl}/v2/audio-to-midi/instruments`,
+    `${baseUrl}/v1/audio-to-midi/instruments`,
+  ];
+
+  const instPayload = {
     audio: {
       type: 'asset',
+      id: ticketData.id,
       asset_id: ticketData.id,
     },
-    timing: 'performance',
   };
+
+  for (const instEp of instEndpoints) {
+    try {
+      const instRes = await fetch(instEp, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(instPayload),
+      });
+
+      if (instRes.ok) {
+        const instData: any = await instRes.json();
+        console.log(`[Mirelo:Instruments] Instrument detection succeeded via ${instEp}:`, JSON.stringify(instData));
+        recommendedInstruments = instData.recommended_instruments || instData.instruments || instData.detected_instruments || null;
+        instrumentDetectionId = instData.instrument_detection_id || instData.id || instData.detection_id || null;
+        break;
+      } else {
+        const instErrText = await instRes.text();
+        console.warn(`[Mirelo:Instruments] Endpoint ${instEp} returned HTTP ${instRes.status}: ${instErrText}`);
+      }
+    } catch (instErr: any) {
+      console.warn(`[Mirelo:Instruments] Endpoint ${instEp} failed:`, instErr?.message);
+    }
+  }
+
+  // Step 3: Submit Job with timing = "quantized" and detected instruments
+  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: quantized, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
+
+  const primaryPayload: Record<string, any> = {
+    audio: {
+      type: 'asset',
+      id: ticketData.id,
+      asset_id: ticketData.id,
+    },
+    timing: 'quantized',
+  };
+
+  if (recommendedInstruments && Array.isArray(recommendedInstruments) && recommendedInstruments.length > 0) {
+    primaryPayload.instruments = recommendedInstruments;
+  }
+  if (instrumentDetectionId) {
+    primaryPayload.instrument_detection_id = instrumentDetectionId;
+  }
 
   const primaryEndpoint = `${baseUrl}/v2/audio-to-midi/v1.0/jobs`;
   let jobSubmitRes: Response | null = null;
@@ -761,9 +814,24 @@ export async function submitMireloJob(
     ];
 
     const fallbackPayloads = [
-      { audio: { type: 'asset', id: ticketData.id, asset_id: ticketData.id }, timing: 'performance' },
-      { audio: { type: 'asset', id: ticketData.id }, timing: 'performance' },
-      { audio: { type: 'asset', asset_id: ticketData.id } },
+      {
+        audio: { type: 'asset', id: ticketData.id, asset_id: ticketData.id },
+        timing: 'quantized',
+        ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
+        ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
+      },
+      {
+        audio: { type: 'asset', id: ticketData.id },
+        timing: 'quantized',
+        ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
+        ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
+      },
+      {
+        audio: { type: 'asset', asset_id: ticketData.id },
+        timing: 'quantized',
+        ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
+        ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
+      },
     ];
 
     fallbackLoop:
@@ -823,7 +891,8 @@ export async function submitMireloJob(
 
   if (isImmediateSuccess && (hasMidiUrl || hasNotes)) {
     const normalized = await normalizeMireloResponse(rawResult, safeFileName, 0);
-    const { debugInfo, parsedTracks, parsedNotes, bpm } = await retrieveAndProcessMireloMidi(assignedJobId, rawResult, safeFileName, normalized);
+    const { debugInfo, parsedTracks, parsedNotes, durationMs, bpm } = await retrieveAndProcessMireloMidi(assignedJobId, rawResult, safeFileName, normalized);
+    if (durationMs && durationMs > 0) normalized.durationMs = durationMs;
 
     if (parsedTracks && parsedTracks.length > 0) {
       normalized.tracks = parsedTracks.map(t => ({
@@ -1010,7 +1079,8 @@ export async function getMireloJobStatus(
     const executionTimeMs = meta?.createdAt ? Date.now() - meta.createdAt : 0;
     const normalized = await normalizeMireloResponse(rawResult, fileName, executionTimeMs);
 
-    const { debugInfo, parsedTracks, parsedNotes, bpm } = await retrieveAndProcessMireloMidi(jobId, rawResult, fileName, normalized);
+    const { debugInfo, parsedTracks, parsedNotes, durationMs, bpm } = await retrieveAndProcessMireloMidi(jobId, rawResult, fileName, normalized);
+    if (durationMs && durationMs > 0) normalized.durationMs = durationMs;
 
     // If multi-tracks were parsed directly from valid binary MIDI, prioritize them
     if (parsedTracks && parsedTracks.length > 0) {
@@ -1337,9 +1407,12 @@ export async function normalizeMireloResponse(
   allNotes.sort((a, b) => a.time - b.time);
   chords.sort((a, b) => a.time - b.time);
 
-  if (totalDurationMs <= 0 && allNotes.length > 0) {
+  if (allNotes.length > 0) {
     const lastNote = allNotes[allNotes.length - 1];
-    totalDurationMs = lastNote.time + lastNote.duration + 1000;
+    const notesDuration = lastNote.time + lastNote.duration;
+    if (totalDurationMs <= 0 || notesDuration < totalDurationMs) {
+      totalDurationMs = notesDuration;
+    }
   }
 
   return {

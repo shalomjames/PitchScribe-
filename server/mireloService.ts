@@ -745,8 +745,8 @@ export async function submitMireloJob(
     }
   }
 
-  // Step 3: Submit Job with timing = "quantized" and detected instruments
-  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: quantized, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
+  // Step 3: Submit Job with timing = "one_fixed_tempo" and detected instruments
+  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: one_fixed_tempo, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
 
   const primaryPayload: Record<string, any> = {
     audio: {
@@ -754,7 +754,7 @@ export async function submitMireloJob(
       id: ticketData.id,
       asset_id: ticketData.id,
     },
-    timing: 'quantized',
+    timing: 'one_fixed_tempo',
   };
 
   if (recommendedInstruments && Array.isArray(recommendedInstruments) && recommendedInstruments.length > 0) {
@@ -766,6 +766,7 @@ export async function submitMireloJob(
 
   const primaryEndpoint = `${baseUrl}/v2/audio-to-midi/v1.0/jobs`;
   let jobSubmitRes: Response | null = null;
+  let submittedPayload: any = primaryPayload;
   let lastErrorText = '';
 
   try {
@@ -778,8 +779,11 @@ export async function submitMireloJob(
       body: JSON.stringify(primaryPayload),
     });
 
+    console.log(`[Mirelo:JobSubmit] POST ${primaryEndpoint} returned HTTP ${res.status}. Exact payload sent:`, JSON.stringify(primaryPayload));
+
     if (res.ok) {
       jobSubmitRes = res;
+      submittedPayload = primaryPayload;
     } else {
       lastErrorText = await res.text();
       console.warn(`[Mirelo:JobSubmit] Primary endpoint returned ${res.status}: ${lastErrorText}`);
@@ -816,19 +820,19 @@ export async function submitMireloJob(
     const fallbackPayloads = [
       {
         audio: { type: 'asset', id: ticketData.id, asset_id: ticketData.id },
-        timing: 'quantized',
+        timing: 'one_fixed_tempo',
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', id: ticketData.id },
-        timing: 'quantized',
+        timing: 'one_fixed_tempo',
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', asset_id: ticketData.id },
-        timing: 'quantized',
+        timing: 'one_fixed_tempo',
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
@@ -847,8 +851,11 @@ export async function submitMireloJob(
             body: JSON.stringify(payload),
           });
 
+          console.log(`[Mirelo:JobSubmit] POST ${endpoint} returned HTTP ${res.status}. Exact payload sent:`, JSON.stringify(payload));
+
           if (res.ok) {
             jobSubmitRes = res;
+            submittedPayload = payload;
             break fallbackLoop;
           } else {
             lastErrorText = await res.text();
@@ -868,6 +875,7 @@ export async function submitMireloJob(
   }
 
   const jobData = await jobSubmitRes.json();
+  console.log(`[Mirelo:JobSubmit] Job submission accepted with HTTP ${jobSubmitRes.status}. Exact payload sent:`, JSON.stringify(submittedPayload));
   console.log('[Mirelo:JobSubmit] Job created response:', JSON.stringify(jobData));
 
   const assignedJobId = String(jobData.job_id || jobData.id || jobData.task_id || `job_${ticketData.id}`);

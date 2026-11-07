@@ -56,6 +56,7 @@ input[type="range"] {
   background: linear-gradient(180deg, #646973 0%, #BBCCD7 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
+  padding-right: 0.04em;
 }
 
 /* Hero Falling Notes & Lit Keys 12s Loop Animation */

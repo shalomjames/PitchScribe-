@@ -304,8 +304,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
 
         {/* Hero Heading directly below navbar */}
         <div className="relative z-20 flex flex-col items-center justify-center mt-1 sm:mt-2 select-none pointer-events-none w-full">
-          <FadeIn delay={0.15} y={40} className="w-full overflow-hidden">
-            <h1 className="hero-heading font-black uppercase tracking-tight leading-none whitespace-nowrap w-full text-center text-[14vw] sm:text-[15vw] md:text-[16vw] lg:text-[17.5vw]">
+          <FadeIn delay={0.15} y={40} className="w-full flex justify-center">
+            <h1 className="hero-heading font-black uppercase tracking-tight leading-none whitespace-nowrap w-full text-center text-[12.5vw] sm:text-[13vw] md:text-[13vw] lg:text-[12.8vw] xl:text-[12.5vw] 2xl:text-[12vw] px-2">
               {BRAND.appName}
             </h1>
           </FadeIn>

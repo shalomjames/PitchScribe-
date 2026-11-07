@@ -1212,48 +1212,6 @@ export default function App() {
     synthInstance.setRelease(release);
   }, [release]);
 
-  // Web MIDI API connection
-  useEffect(() => {
-    if (navigator.requestMIDIAccess) {
-      navigator.requestMIDIAccess()
-        .then((access) => {
-          setMidiConnected(access.inputs.size > 0);
-          access.onstatechange = () => {
-            setMidiConnected(access.inputs.size > 0);
-          };
-
-          // Attach listener to inputs
-          access.inputs.forEach((input) => {
-            input.onmidimessage = (message) => {
-              if (!message.data || message.data.length < 3) return;
-              const status = message.data[0];
-              const data1 = message.data[1];
-              const data2 = message.data[2];
-              const type = status & 0xf0;
-              const velocity = data2;
-              
-              if (type === 0x90 && velocity > 0) {
-                // Note ON
-                synthInstance.startNote(data1, velocity);
-                triggerKeyPress(data1);
-              } else if (type === 0x80 || (type === 0x90 && velocity === 0)) {
-                // Note OFF
-                synthInstance.stopNote(data1);
-                triggerKeyRelease(data1);
-              } else if (type === 0xb0 && data1 === 64) {
-                // Sustain Pedal CC 64
-                const isPedalDown = data2 >= 64;
-                setSustain(isPedalDown);
-              }
-            };
-          });
-        })
-        .catch(() => {
-          setMidiConnected(false);
-        });
-    }
-  }, []);
-
   // Computer Keyboard Play Along mapping (Home row C4 to C5)
   const keyboardMap: { [key: string]: number } = {
     'a': 60, // C4
@@ -1286,6 +1244,24 @@ export default function App() {
     visualKeyListenersRef.current.forEach(cb => cb(keys));
   }, []);
 
+  const triggerKeyPress = useCallback((pitch: number) => {
+    activeComputerKeys.current.add(pitch);
+    const updated = new Set(activeComputerKeys.current);
+    lastActiveVisualKeysRef.current = updated;
+    dispatchActiveVisualKeys(updated);
+    spawnImpactParticles(pitch);
+    if (renderTriggerRef.current) renderTriggerRef.current();
+  }, [dispatchActiveVisualKeys]);
+
+  const triggerKeyRelease = useCallback((pitch: number) => {
+    activeComputerKeys.current.delete(pitch);
+    const updated = new Set(activeComputerKeys.current);
+    lastActiveVisualKeysRef.current = updated;
+    dispatchActiveVisualKeys(updated);
+    if (renderTriggerRef.current) renderTriggerRef.current();
+  }, [dispatchActiveVisualKeys]);
+
+  // Laptop Keyboard Play Along
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!e || !e.key) return;
@@ -1323,24 +1299,85 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, []);
+  }, [triggerKeyPress, triggerKeyRelease]);
 
-  const triggerKeyPress = useCallback((pitch: number) => {
-    activeComputerKeys.current.add(pitch);
-    const updated = new Set(activeComputerKeys.current);
-    lastActiveVisualKeysRef.current = updated;
-    dispatchActiveVisualKeys(updated);
-    spawnImpactParticles(pitch);
-    if (renderTriggerRef.current) renderTriggerRef.current();
-  }, [dispatchActiveVisualKeys]);
+  // Web MIDI API connection for physical MIDI keyboards
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.requestMIDIAccess) {
+      setMidiConnected(false);
+      return;
+    }
 
-  const triggerKeyRelease = useCallback((pitch: number) => {
-    activeComputerKeys.current.delete(pitch);
-    const updated = new Set(activeComputerKeys.current);
-    lastActiveVisualKeysRef.current = updated;
-    dispatchActiveVisualKeys(updated);
-    if (renderTriggerRef.current) renderTriggerRef.current();
-  }, [dispatchActiveVisualKeys]);
+    let midiAccess: any = null;
+    let isSubscribed = true;
+
+    const handleMIDIMessage = (message: any) => {
+      if (!message.data || message.data.length < 2) return;
+      const status = message.data[0];
+      const noteNumber = message.data[1];
+      const velocity = message.data.length > 2 ? message.data[2] : 0;
+      const command = status & 0xf0;
+
+      if (command === 0x90 && velocity > 0) {
+        // Note ON: start sound and trigger key press visualization
+        synthInstance.init();
+        synthInstance.resume();
+        synthInstance.startNote(noteNumber, velocity);
+        triggerKeyPress(noteNumber);
+      } else if (command === 0x80 || (command === 0x90 && velocity === 0)) {
+        // Note OFF: stop sound and release key visualization
+        synthInstance.stopNote(noteNumber);
+        triggerKeyRelease(noteNumber);
+      } else if (command === 0xb0 && noteNumber === 64) {
+        // Sustain Pedal CC 64
+        const isPedalDown = velocity >= 64;
+        setSustain(isPedalDown);
+      }
+    };
+
+    const attachListenersToInputs = (access: any) => {
+      if (!access || !access.inputs) return;
+      let activeInputs = 0;
+      access.inputs.forEach((input: any) => {
+        input.onmidimessage = handleMIDIMessage;
+        if (input.state === 'connected') {
+          activeInputs++;
+        }
+      });
+      setMidiConnected(activeInputs > 0 || access.inputs.size > 0);
+    };
+
+    navigator.requestMIDIAccess()
+      .then((access) => {
+        if (!isSubscribed) return;
+        midiAccess = access;
+        attachListenersToInputs(access);
+
+        // Pick up newly connected MIDI devices automatically
+        access.onstatechange = () => {
+          if (!isSubscribed) return;
+          attachListenersToInputs(access);
+        };
+      })
+      .catch(() => {
+        // Fail silently if unsupported or permission is denied
+        if (isSubscribed) {
+          setMidiConnected(false);
+        }
+      });
+
+    return () => {
+      isSubscribed = false;
+      if (midiAccess) {
+        midiAccess.onstatechange = null;
+        if (midiAccess.inputs) {
+          midiAccess.inputs.forEach((input: any) => {
+            input.onmidimessage = null;
+          });
+        }
+      }
+    };
+  }, [triggerKeyPress, triggerKeyRelease]);
 
   // Keyboard range calculation based on active transposed notes
   const getPitchBounds = () => {

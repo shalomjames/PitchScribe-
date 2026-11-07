@@ -13,7 +13,6 @@ import {
 import { supabase } from '../lib/supabase';
 import { BRAND } from '../config/brand';
 import { FadeIn } from './landing/FadeIn';
-import { Magnet } from './landing/Magnet';
 import { GoldButton } from './landing/GoldButton';
 import { AnimatedText } from './landing/AnimatedText';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
@@ -313,9 +312,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
 
         {/* Center Visual: Pure CSS/SVG Hero Animation (14 falling notes + 12s loop) */}
         <div className="absolute left-1/2 -translate-x-1/2 z-10 w-[280px] sm:w-[360px] md:w-[440px] lg:w-[520px] top-1/2 -translate-y-1/2 sm:top-auto sm:translate-y-0 sm:bottom-0 pointer-events-none sm:pointer-events-auto hero-panel-responsive">
-          <Magnet padding={150} strength={3}>
-            <FadeIn delay={0.6} y={30}>
-              <div className="w-full h-[320px] sm:h-[400px] md:h-[460px] lg:h-[520px] rounded-t-3xl sm:rounded-t-[32px] rounded-b-2xl bg-[#111114] border border-[rgba(215,226,234,0.12)] shadow-[0_24px_60px_rgba(0,0,0,0.85)] flex flex-col justify-end p-3 sm:p-5 relative overflow-hidden backdrop-blur-md">
+          <FadeIn delay={0.6} y={30}>
+            <div className="w-full h-[320px] sm:h-[400px] md:h-[460px] lg:h-[520px] rounded-t-3xl sm:rounded-t-[32px] rounded-b-2xl bg-[#111114] border border-[rgba(215,226,234,0.12)] shadow-[0_24px_60px_rgba(0,0,0,0.85)] flex flex-col justify-end p-3 sm:p-5 relative overflow-hidden backdrop-blur-md">
                 {/* Subtle studio glow */}
                 <div className="absolute top-8 left-1/2 -translate-x-1/2 w-48 h-48 bg-[#c5a059]/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -469,7 +467,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
                 </div>
               </div>
             </FadeIn>
-          </Magnet>
         </div>
 
         {/* Bottom Bar */}

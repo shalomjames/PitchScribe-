@@ -70,6 +70,17 @@ export class SampledAudioEngine {
     this.loadingStates.set('grand', false);
     this.loadingStates.set('rhodes', false);
     this.setupAudioGraph();
+    this.preloadAll();
+  }
+
+  public preloadAll(): void {
+    this.setupAudioGraph();
+    if (!this.samplers.has('grand')) {
+      this.loadInstrument('grand');
+    }
+    if (!this.samplers.has('rhodes')) {
+      this.loadInstrument('rhodes');
+    }
   }
 
   public getAudioContextState(): string {
@@ -84,10 +95,14 @@ export class SampledAudioEngine {
   public unlockAudio(): void {
     this.setupAudioGraph();
     try {
-      Tone.start();
-      const rawCtx = Tone.getContext().rawContext as AudioContext;
-      if (rawCtx && rawCtx.state !== 'running') {
-        rawCtx.resume();
+      if (typeof window !== 'undefined') {
+        const rawCtx = Tone.getContext().rawContext as AudioContext;
+        if (rawCtx && rawCtx.state !== 'running') {
+          rawCtx.resume();
+        }
+        if (Tone.getContext().state !== 'running') {
+          Tone.start();
+        }
       }
       this.isInitialized = true;
     } catch (_) {}
@@ -104,22 +119,28 @@ export class SampledAudioEngine {
   }
 
   public async resume(): Promise<void> {
-    this.setupAudioGraph();
-    try {
-      const rawCtx = Tone.getContext().rawContext as AudioContext;
-      if (rawCtx && rawCtx.state !== 'running') {
-        await rawCtx.resume();
-      }
-      if (Tone.getContext().state !== 'running') {
-        await Tone.start();
-      }
-    } catch (_) {}
+    this.unlockAudio();
   }
 
   private setupAudioGraph(): void {
     if (this.masterGain) return;
 
     try {
+      if (typeof window !== 'undefined') {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx) {
+          const rawCtx = Tone.getContext().rawContext as AudioContext;
+          if (!rawCtx || (rawCtx as any).latencyHint !== 'interactive') {
+            try {
+              const lowLatencyCtx = new AudioCtx({ latencyHint: 'interactive' });
+              Tone.setContext(lowLatencyCtx);
+            } catch (_) {}
+          }
+        }
+        // Force lookAhead to 0 for immediate, zero-latency scheduling
+        Tone.getContext().lookAhead = 0;
+      }
+
       const rawCtx = Tone.getContext().rawContext as AudioContext;
       this.analyserNode = rawCtx.createAnalyser();
       this.analyserNode.fftSize = 256;
@@ -128,11 +149,11 @@ export class SampledAudioEngine {
       this.masterGain = new Tone.Gain(this.volume);
       this.masterGain.toDestination();
 
-      // Fallback synthesizer (triangle wave with smooth acoustic piano envelope)
+      // Fallback synthesizer (triangle wave with instant acoustic piano envelope)
       // Ensures audio ALWAYS plays immediately even while sample buffers are downloading
       this.fallbackSynth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: 'triangle' },
-        envelope: { attack: 0.005, decay: 0.4, sustain: 0.3, release: 0.8 },
+        envelope: { attack: 0.002, decay: 0.4, sustain: 0.3, release: 0.8 },
       });
       this.fallbackSynth.maxPolyphony = 64;
       this.fallbackSynth.volume.value = -4;
@@ -344,7 +365,7 @@ export class SampledAudioEngine {
 
         if (toRelease.length > 0) {
           try {
-            sampler.triggerRelease(toRelease, Tone.now());
+            sampler.triggerRelease(toRelease, Tone.immediate());
           } catch (_) {}
         }
       }
@@ -381,7 +402,7 @@ export class SampledAudioEngine {
     if (pitchedNote < 21 || pitchedNote > 108) return false;
 
     const noteName = midiToNoteName(pitchedNote);
-    const startTime = Tone.now() + Math.max(0, startTimeOffsetSec);
+    const startTime = Tone.immediate() + Math.max(0, startTimeOffsetSec);
     const vel = Math.max(0.05, Math.min(1, velocity / 127));
 
     // When sustain pedal is held down, let strings vibrate for natural decay
@@ -415,7 +436,9 @@ export class SampledAudioEngine {
    * Begin sounding a note immediately on key press (manual keyboard, touch, or MIDI note-on)
    */
   public startNote(noteNumber: number, velocity: number = 95): void {
-    this.init();
+    if (!this.isInitialized) {
+      this.unlockAudio();
+    }
 
     const pitchedNote = noteNumber + this.transpose;
     if (pitchedNote < 21 || pitchedNote > 108) return;
@@ -428,14 +451,14 @@ export class SampledAudioEngine {
     const sampler = this.samplers.get(this.currentInstrument);
     if (sampler && sampler.loaded) {
       try {
-        sampler.triggerAttack(noteName, Tone.now(), vel);
+        sampler.triggerAttack(noteName, Tone.immediate(), vel);
         return;
       } catch (_) {}
     }
 
     if (this.fallbackSynth) {
       try {
-        this.fallbackSynth.triggerAttack(noteName, Tone.now(), vel);
+        this.fallbackSynth.triggerAttack(noteName, Tone.immediate(), vel);
       } catch (_) {}
     }
   }
@@ -458,14 +481,14 @@ export class SampledAudioEngine {
     const sampler = this.samplers.get(this.currentInstrument);
     if (sampler && sampler.loaded) {
       try {
-        sampler.triggerRelease(noteName, Tone.now());
+        sampler.triggerRelease(noteName, Tone.immediate());
         return;
       } catch (_) {}
     }
 
     if (this.fallbackSynth) {
       try {
-        this.fallbackSynth.triggerRelease(noteName, Tone.now());
+        this.fallbackSynth.triggerRelease(noteName, Tone.immediate());
       } catch (_) {}
     }
   }
@@ -621,13 +644,13 @@ export class SampledAudioEngine {
     
     this.samplers.forEach((sampler) => {
       try {
-        sampler.releaseAll(Tone.now());
+        sampler.releaseAll(Tone.immediate());
       } catch (_) {}
     });
 
     if (this.fallbackSynth) {
       try {
-        this.fallbackSynth.releaseAll(Tone.now());
+        this.fallbackSynth.releaseAll(Tone.immediate());
       } catch (_) {}
     }
   }

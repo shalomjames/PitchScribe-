@@ -1180,14 +1180,31 @@ export default function App() {
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
 
-  // Subscribe to sample loading states and preload default instrument
+  // Subscribe to sample loading states and preload all instruments
   useEffect(() => {
-    synthInstance.loadInstrument('grand');
+    synthInstance.preloadAll();
     const unsubscribe = synthInstance.subscribeLoading((loading, id) => {
       setIsLoadingSamples(loading);
       setLoadingInstrument(id);
     });
-    return () => unsubscribe();
+
+    const unlockOnGesture = () => {
+      synthInstance.unlockAudio();
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+      window.removeEventListener('touchstart', unlockOnGesture);
+    };
+
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { passive: true });
+    window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+      window.removeEventListener('touchstart', unlockOnGesture);
+    };
   }, []);
 
   // Synchronize synth settings
@@ -1277,8 +1294,6 @@ export default function App() {
 
       const pitch = keyboardMap[e.key.toLowerCase()];
       if (pitch !== undefined) {
-        synthInstance.init();
-        synthInstance.resume();
         synthInstance.startNote(pitch, 95);
         triggerKeyPress(pitch);
       }
@@ -1319,9 +1334,7 @@ export default function App() {
       const command = status & 0xf0;
 
       if (command === 0x90 && velocity > 0) {
-        // Note ON: start sound and trigger key press visualization
-        synthInstance.init();
-        synthInstance.resume();
+        // Note ON: start sound and trigger key press visualization immediately
         synthInstance.startNote(noteNumber, velocity);
         triggerKeyPress(noteNumber);
       } else if (command === 0x80 || (command === 0x90 && velocity === 0)) {
@@ -2041,8 +2054,6 @@ export default function App() {
   };
 
   const handleKeyMouseDown = useCallback((pitch: number) => {
-    synthInstance.init();
-    synthInstance.resume();
     synthInstance.startNote(pitch, 95);
     triggerKeyPress(pitch);
   }, [triggerKeyPress]);

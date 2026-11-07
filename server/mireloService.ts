@@ -168,6 +168,55 @@ export function findMireloMidiArtifactCandidates(raw: any): ArtifactCandidate[] 
   return result;
 }
 
+export function logMireloTimingSubdivision(context: string, responseObj: any): void {
+  if (!responseObj || typeof responseObj !== 'object') return;
+
+  let timing = responseObj.timing || responseObj.result?.timing || responseObj.data?.timing;
+
+  if (!timing && typeof responseObj === 'object') {
+    for (const key of Object.keys(responseObj)) {
+      if (responseObj[key] && typeof responseObj[key] === 'object' && responseObj[key].timing) {
+        timing = responseObj[key].timing;
+        break;
+      }
+    }
+  }
+
+  let tempo = responseObj.tempo || responseObj.result?.tempo || responseObj.data?.tempo;
+
+  if (!tempo && typeof responseObj === 'object') {
+    for (const key of Object.keys(responseObj)) {
+      if (responseObj[key] && typeof responseObj[key] === 'object' && responseObj[key].tempo) {
+        tempo = responseObj[key].tempo;
+        break;
+      }
+    }
+  }
+
+  const timingApplied = timing?.applied;
+  const subdivisionApplied = timing?.subdivision?.applied;
+  const subdivisionConfidence = timing?.subdivision?.confidence;
+  const tempoBpm = tempo?.bpm ?? (typeof tempo === 'number' ? tempo : responseObj.time_grid?.tempo_bpm ?? responseObj.result?.time_grid?.tempo_bpm ?? responseObj.bpm ?? responseObj.result?.bpm);
+
+  console.log(
+    `[Mirelo:JobResponse] [${context}] timing.applied: ${
+      timingApplied !== undefined ? JSON.stringify(timingApplied) : 'undefined'
+    }, timing.subdivision?.applied: ${
+      subdivisionApplied !== undefined ? JSON.stringify(subdivisionApplied) : 'undefined'
+    }, timing.subdivision?.confidence: ${
+      subdivisionConfidence !== undefined ? JSON.stringify(subdivisionConfidence) : 'undefined'
+    }, tempo.bpm: ${
+      tempoBpm !== undefined ? JSON.stringify(tempoBpm) : 'undefined'
+    }`
+  );
+  if (timing) {
+    console.log(`[Mirelo:Timing] [${context}] timing object:`, JSON.stringify(timing));
+  }
+  if (tempo) {
+    console.log(`[Mirelo:Tempo] [${context}] tempo object:`, JSON.stringify(tempo));
+  }
+}
+
 export function extractMidiUrlFromRawResponse(raw: any): string | null {
   const candidates = findMireloMidiArtifactCandidates(raw);
   const urlCandidate = candidates.find(c => c.type === 'url');
@@ -745,8 +794,8 @@ export async function submitMireloJob(
     }
   }
 
-  // Step 3: Submit Job with timing = "quantized", tempo = { mode: "fixed" } and detected instruments
-  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: quantized, tempo.mode: fixed, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
+  // Step 3: Submit Job with timing = "performance", tempo = { mode: "fixed" }, subdivision = "automatic" and detected instruments
+  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: performance, tempo.mode: fixed, subdivision: automatic, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
 
   const primaryPayload: Record<string, any> = {
     audio: {
@@ -754,7 +803,8 @@ export async function submitMireloJob(
       id: ticketData.id,
       asset_id: ticketData.id,
     },
-    timing: 'quantized',
+    timing: 'performance',
+    subdivision: 'automatic',
     tempo: {
       mode: 'fixed',
     },
@@ -823,21 +873,24 @@ export async function submitMireloJob(
     const fallbackPayloads = [
       {
         audio: { type: 'asset', id: ticketData.id, asset_id: ticketData.id },
-        timing: 'quantized',
+        timing: 'performance',
+        subdivision: 'automatic',
         tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', id: ticketData.id },
-        timing: 'quantized',
+        timing: 'performance',
+        subdivision: 'automatic',
         tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
       {
         audio: { type: 'asset', asset_id: ticketData.id },
-        timing: 'quantized',
+        timing: 'performance',
+        subdivision: 'automatic',
         tempo: { mode: 'fixed' },
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
@@ -883,6 +936,7 @@ export async function submitMireloJob(
   const jobData = await jobSubmitRes.json();
   console.log(`[Mirelo:JobSubmit] Job submission accepted with HTTP ${jobSubmitRes.status}. Exact payload sent:`, JSON.stringify(submittedPayload));
   console.log('[Mirelo:JobSubmit] Job created response:', JSON.stringify(jobData));
+  logMireloTimingSubdivision('JobSubmit', jobData);
 
   const assignedJobId = String(jobData.job_id || jobData.id || jobData.task_id || `job_${ticketData.id}`);
 
@@ -1089,6 +1143,7 @@ export async function getMireloJobStatus(
   // Success handling: Only mark succeeded if status is one of: succeeded, completed, success, done
   if (status === 'succeeded' || status === 'completed' || status === 'success' || status === 'done') {
     console.log(`[Mirelo:Status] Job ${jobId} succeeded! Processing MIDI & diagnostic data...`);
+    logMireloTimingSubdivision(`JobStatus:${jobId}`, pollData);
     const rawResult = pollData.result || pollData;
     const executionTimeMs = meta?.createdAt ? Date.now() - meta.createdAt : 0;
     const normalized = await normalizeMireloResponse(rawResult, fileName, executionTimeMs);
@@ -1266,6 +1321,7 @@ export async function normalizeMireloResponse(
   executionTimeMs: number
 ): Promise<NormalizedTranscription> {
   console.log('[Mirelo:Normalize] Raw response keys:', Object.keys(raw || {}));
+  logMireloTimingSubdivision('Normalize', raw);
 
   const tracks: NormalizedTrack[] = [];
   const allNotes: NormalizedNote[] = [];

@@ -406,6 +406,8 @@ export default function App() {
   const [volume, setVolume] = useState(0.7);
   const [isMuted, setIsMuted] = useState(false);
   const [instrument, setInstrument] = useState<InstrumentType>('grand');
+  const [secondaryInstrument, setSecondaryInstrument] = useState<InstrumentType | null>(null);
+  const [layerBalance, setLayerBalance] = useState<number>(0.5); // 0 = 100% primary, 1 = 100% secondary, 0.5 = 50/50 balance
   const [sustain, setSustain] = useState<boolean>(false);
   const [release, setRelease] = useState<number>(0.8);
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
@@ -461,13 +463,13 @@ export default function App() {
   const [isCancelling, setIsCancelling] = useState(false);
   const transcribeAbortControllerRef = useRef<AbortController | null>(null);
   const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean }>({
-    maxClipSeconds: 180,
-    tier: 'starter',
+    maxClipSeconds: 60,
+    tier: 'free',
     hasActivePlan: false,
   });
   const [isTrimmingActive, setIsTrimmingActive] = useState(false);
   const [trimStartStr, setTrimStartStr] = useState('0:00');
-  const [trimEndStr, setTrimEndStr] = useState('3:00');
+  const [trimEndStr, setTrimEndStr] = useState('1:00');
   const [isProcessingTrim, setIsProcessingTrim] = useState(false);
   const [activeTranscription, setActiveTranscription] = useState<NormalizedTranscription | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -1220,6 +1222,14 @@ export default function App() {
   useEffect(() => {
     synthInstance.setInstrument(instrument);
   }, [instrument]);
+
+  useEffect(() => {
+    synthInstance.setSecondaryInstrument(secondaryInstrument);
+  }, [secondaryInstrument]);
+
+  useEffect(() => {
+    synthInstance.setLayerBalance(layerBalance);
+  }, [layerBalance]);
 
   useEffect(() => {
     synthInstance.setSustain(sustain);
@@ -2565,10 +2575,11 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if (data.success && typeof data.maxClipSeconds === 'number') {
+          const hasActivePlan = Boolean(data.hasActivePlan);
           setUserClipLimits({
             maxClipSeconds: data.maxClipSeconds,
-            tier: data.tier || 'starter',
-            hasActivePlan: Boolean(data.hasActivePlan),
+            tier: data.tier || (hasActivePlan ? 'starter' : 'free'),
+            hasActivePlan,
           });
         }
       }
@@ -2589,6 +2600,10 @@ export default function App() {
         fetchCreditBalance();
         const cleanUrl = window.location.pathname + (params.get('debug') ? '?debug=1' : '');
         window.history.replaceState({}, document.title, cleanUrl);
+      }
+
+      if (window.location.pathname === '/pricing' || window.location.search.includes('pricing=1')) {
+        setIsPricingOpen(true);
       }
     }
   }, [fetchUserLimits, fetchCreditBalance]);
@@ -2790,13 +2805,22 @@ export default function App() {
       if (duration > maxLimit) {
         setIsTrimmingActive(true);
         setTrimStartStr('0:00');
-        // Ends slightly under the plan limit (e.g. 179.5s for a 180s limit)
+        // Ends slightly under the plan limit (e.g. 59.5s for a 60s limit)
         const initialEnd = Math.max(1, Math.min(duration, maxLimit - 0.5));
         setTrimEndStr(formatSecondsToMSS(initialEnd));
+
+        if (!userClipLimits.hasActivePlan) {
+          setTranscribeErrorCode('clip_too_long');
+          setTranscribeError('Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.');
+        }
       } else {
         setIsTrimmingActive(false);
         setTrimStartStr('0:00');
         setTrimEndStr(formatSecondsToMSS(duration > 0 ? duration : maxLimit));
+        if (transcribeErrorCode === 'clip_too_long') {
+          setTranscribeErrorCode(null);
+          setTranscribeError(null);
+        }
       }
 
       const mediaUrl = isVideo ? undefined : URL.createObjectURL(file);
@@ -2845,7 +2869,10 @@ export default function App() {
     if (needsTrim && selectedDuration > maxLimit) {
       setTranscribeProgress(null);
       const formattedLimit = formatSecondsToMSS(maxLimit);
-      setTranscribeError(`Your plan allows up to ${formattedLimit}. Trim your audio to continue.`);
+      const errorMsg = !userClipLimits.hasActivePlan
+        ? 'Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.'
+        : `Your plan allows up to ${formattedLimit}. Trim your audio to continue.`;
+      setTranscribeError(errorMsg);
       setTranscribeErrorCode('clip_too_long');
       setIsTrimmingActive(true);
       return;
@@ -4244,7 +4271,10 @@ export default function App() {
                   </div>
                   <div className="grid grid-cols-3 gap-1 p-1 bg-[#16161a] rounded-md">
                     <button
-                      onClick={() => setInstrument('grand')}
+                      onClick={() => {
+                        setInstrument('grand');
+                        if (secondaryInstrument === 'grand') setSecondaryInstrument(null);
+                      }}
                       className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
                         instrument === 'grand' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
                       }`}
@@ -4252,7 +4282,10 @@ export default function App() {
                       Grand Piano
                     </button>
                     <button
-                      onClick={() => setInstrument('rhodes')}
+                      onClick={() => {
+                        setInstrument('rhodes');
+                        if (secondaryInstrument === 'rhodes') setSecondaryInstrument(null);
+                      }}
                       className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
                         instrument === 'rhodes' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
                       }`}
@@ -4260,7 +4293,10 @@ export default function App() {
                       Electric Piano
                     </button>
                     <button
-                      onClick={() => setInstrument('wurlitzer')}
+                      onClick={() => {
+                        setInstrument('wurlitzer');
+                        if (secondaryInstrument === 'wurlitzer') setSecondaryInstrument(null);
+                      }}
                       className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
                         instrument === 'wurlitzer' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
                       }`}
@@ -4274,6 +4310,109 @@ export default function App() {
                       : instrument === 'rhodes'
                       ? 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'
                       : 'MusyngKite (Wurlitzer 200A) • CC-BY 3.0'}
+                  </div>
+
+                  {/* Dual Instrument Layering */}
+                  <div className="flex flex-col gap-1.5 pt-1.5 border-t border-white/[0.04]">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <Layers className="w-3 h-3 text-[#c5a059]" />
+                        <span className="text-[11px] text-[#787369] font-sans">Layer Tone</span>
+                      </div>
+                      {secondaryInstrument ? (
+                        <button
+                          onClick={() => setSecondaryInstrument(null)}
+                          className="text-[10px] text-[#c5a059] hover:underline cursor-pointer font-sans"
+                        >
+                          Clear Layer
+                        </button>
+                      ) : (
+                        <span className="text-[10px] text-[#5e5a52] font-sans">Off</span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 p-1 bg-[#16161a] rounded-md">
+                      <button
+                        onClick={() => setSecondaryInstrument(null)}
+                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === null
+                            ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Off
+                      </button>
+                      <button
+                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'grand' ? null : 'grand')}
+                        disabled={instrument === 'grand'}
+                        title={instrument === 'grand' ? 'Already selected as Primary' : 'Layer Grand Piano'}
+                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === 'grand'
+                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : instrument === 'grand'
+                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Grand
+                      </button>
+                      <button
+                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'rhodes' ? null : 'rhodes')}
+                        disabled={instrument === 'rhodes'}
+                        title={instrument === 'rhodes' ? 'Already selected as Primary' : 'Layer Electric Piano'}
+                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === 'rhodes'
+                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : instrument === 'rhodes'
+                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        EP
+                      </button>
+                      <button
+                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'wurlitzer' ? null : 'wurlitzer')}
+                        disabled={instrument === 'wurlitzer'}
+                        title={instrument === 'wurlitzer' ? 'Already selected as Primary' : 'Layer Wurlitzer'}
+                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === 'wurlitzer'
+                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : instrument === 'wurlitzer'
+                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Wurlitzer
+                      </button>
+                    </div>
+
+                    {/* Volume Balance Slider - only shown when layering is active */}
+                    {secondaryInstrument && (
+                      <div className="flex flex-col gap-1 p-2 bg-[#121216] rounded border border-[#c5a059]/20 mt-0.5">
+                        <div className="flex justify-between items-center text-[10px] font-sans">
+                          <span className="text-[#858076]">Layer Volume Balance</span>
+                          <span className="text-[#d8ba7f] font-mono font-medium">
+                            {Math.round((1 - layerBalance) * 100)}% {instrument === 'grand' ? 'Piano' : instrument === 'rhodes' ? 'EP' : 'Wurli'} / {Math.round(layerBalance * 100)}% {secondaryInstrument === 'grand' ? 'Piano' : secondaryInstrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <span className="text-[10px] text-[#787369] font-sans w-9 text-left truncate">
+                            {instrument === 'grand' ? 'Piano' : instrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          </span>
+                          <input
+                            type="range"
+                            min="0.1"
+                            max="0.9"
+                            step="0.05"
+                            value={layerBalance}
+                            onChange={(e) => setLayerBalance(parseFloat(e.target.value))}
+                            className="flex-1 h-1.5 bg-[#22222a] rounded-lg appearance-none cursor-pointer accent-[#c5a059]"
+                          />
+                          <span className="text-[10px] text-[#787369] font-sans w-9 text-right truncate">
+                            {secondaryInstrument === 'grand' ? 'Piano' : secondaryInstrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -4846,7 +4985,7 @@ export default function App() {
                           </span>
                           <span className="text-[10px] px-2 py-0.5 rounded bg-[#c5a059]/15 border border-[#c5a059]/30 text-[#e8d49a] font-medium capitalize">
                             {!userClipLimits.hasActivePlan
-                              ? `No active plan (Max ${formatSecondsToMSS(userClipLimits.maxClipSeconds)})`
+                              ? `Free Tier (Max ${formatSecondsToMSS(userClipLimits.maxClipSeconds)})`
                               : `${userClipLimits.tier.charAt(0).toUpperCase() + userClipLimits.tier.slice(1)} Plan (Max ${formatSecondsToMSS(userClipLimits.maxClipSeconds)})`}
                           </span>
                         </div>
@@ -4927,9 +5066,24 @@ export default function App() {
                               </div>
 
                               {isOver && (
-                                <p className="text-[11px] text-[#e06c75] leading-snug mt-1">
-                                  Selection exceeds your {formatSecondsToMSS(userClipLimits.maxClipSeconds)} plan limit. Please adjust start or end time.
-                                </p>
+                                <div className="text-[11px] text-[#e06c75] leading-snug mt-1">
+                                  {!userClipLimits.hasActivePlan ? (
+                                    <p>
+                                      Free accounts are limited to 1-minute uploads.{' '}
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsPricingOpen(true)}
+                                        className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
+                                      >
+                                        Upgrade to transcribe longer tracks.
+                                      </button>
+                                    </p>
+                                  ) : (
+                                    <p>
+                                      Selection exceeds your {formatSecondsToMSS(userClipLimits.maxClipSeconds)} plan limit. Please adjust start or end time.
+                                    </p>
+                                  )}
+                                </div>
                               )}
                               {isInvalid && (
                                 <p className="text-[11px] text-[#e06c75] leading-snug mt-1">
@@ -5084,8 +5238,10 @@ export default function App() {
                     message = transcribeError || 'This file is too large. Maximum file size is 100MB.';
                     break;
                   case 'clip_too_long':
-                    title = 'Audio exceeds plan limit';
-                    message = transcribeError || 'Your audio exceeds your plan limit. Trim your audio to continue.';
+                    title = !userClipLimits.hasActivePlan ? '1-Minute Upload Limit' : 'Audio exceeds plan limit';
+                    message = transcribeError || (!userClipLimits.hasActivePlan
+                      ? 'Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.'
+                      : 'Your audio exceeds your plan limit. Trim your audio to continue.');
                     break;
                   case 'insufficient_credits':
                     title = 'Not enough credits';
@@ -5102,7 +5258,22 @@ export default function App() {
                     <AlertCircle className="w-4 h-4 text-[#e06c75] shrink-0 mt-0.5" />
                     <div className="flex-1 flex flex-col gap-1.5 min-w-0">
                       <span className="font-medium text-[#f5d6d8]">{title}</span>
-                      <p className="text-[#d8a8ad] leading-relaxed">{message}</p>
+                      <p className="text-[#d8a8ad] leading-relaxed">
+                        {isClipTooLong && !userClipLimits.hasActivePlan ? (
+                          <span>
+                            Free accounts are limited to 1-minute uploads.{' '}
+                            <button
+                              type="button"
+                              onClick={() => setIsPricingOpen(true)}
+                              className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
+                            >
+                              Upgrade to transcribe longer tracks.
+                            </button>
+                          </span>
+                        ) : (
+                          message
+                        )}
+                      </p>
                       
                       {isInsufficient && (
                         <div className="mt-2 flex items-center">
@@ -5118,7 +5289,17 @@ export default function App() {
                       )}
 
                       {isClipTooLong && (
-                        <div className="mt-2 flex items-center">
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          {!userClipLimits.hasActivePlan && (
+                            <button
+                              type="button"
+                              onClick={() => setIsPricingOpen(true)}
+                              className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              <span>Upgrade to transcribe longer tracks</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -5126,10 +5307,14 @@ export default function App() {
                               setTranscribeError(null);
                               setTranscribeErrorCode(null);
                             }}
-                            className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
+                            className={`min-h-[44px] px-4 py-2 font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow ${
+                              !userClipLimits.hasActivePlan
+                                ? 'bg-[#1a1a22] hover:bg-[#242430] border border-white/[0.1] text-[#ede8df]'
+                                : 'bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b]'
+                            }`}
                           >
                             <Scissors className="w-3.5 h-3.5" />
-                            <span>Adjust Trim Range</span>
+                            <span>Adjust Trim Range ({formatSecondsToMSS(userClipLimits.maxClipSeconds)})</span>
                           </button>
                         </div>
                       )}

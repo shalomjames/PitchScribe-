@@ -61,10 +61,13 @@ export class SampledAudioEngine {
 
   // Active sampler cache & current selection
   private samplers: Map<InstrumentType, Tone.Sampler> = new Map();
+  private instrumentGains: Map<InstrumentType, Tone.Gain> = new Map();
   private loadingStates: Map<InstrumentType, boolean> = new Map();
   private loadingListeners: Set<LoadingListener> = new Set();
   
   public currentInstrument: InstrumentType = 'grand';
+  public secondaryInstrument: InstrumentType | null = null;
+  public layerBalance: number = 0.5; // 0 = 100% Primary, 1 = 100% Secondary, 0.5 = 50/50 balance
   public volume: number = 0.8;
   public transpose: number = 0; // in semitones
   public sustainEnabled: boolean = false;
@@ -161,6 +164,16 @@ export class SampledAudioEngine {
       this.masterGain = new Tone.Gain(this.volume);
       this.masterGain.toDestination();
 
+      // Per-instrument gain nodes for volume balancing & layering
+      (['grand', 'rhodes', 'wurlitzer'] as InstrumentType[]).forEach((inst) => {
+        if (!this.instrumentGains.has(inst)) {
+          const g = new Tone.Gain(inst === this.currentInstrument ? 1.0 : 0.0);
+          g.connect(this.masterGain!);
+          this.instrumentGains.set(inst, g);
+        }
+      });
+      this.updateLayerGains();
+
       // Fallback synthesizer (triangle wave with instant acoustic piano envelope)
       // Ensures audio ALWAYS plays immediately even while sample buffers are downloading
       this.fallbackSynth = new Tone.PolySynth(Tone.Synth, {
@@ -174,14 +187,25 @@ export class SampledAudioEngine {
       // Tap signal into the native analyser for waveform visualization
       Tone.connect(this.masterGain, this.analyserNode);
 
-      // Connect any already created samplers to the master gain
-      this.samplers.forEach((sampler) => {
-        try {
-          sampler.connect(this.masterGain!);
-        } catch (_) {}
+      // Connect any already created samplers to their instrument gain node
+      this.samplers.forEach((sampler, instId) => {
+        this.connectSampler(instId, sampler);
       });
     } catch (err) {
       console.error('Error creating Audio Graph:', err);
+    }
+  }
+
+  private connectSampler(instrumentId: InstrumentType, sampler: Tone.Sampler): void {
+    const instGain = this.instrumentGains.get(instrumentId);
+    if (instGain) {
+      try {
+        sampler.connect(instGain);
+      } catch (_) {}
+    } else if (this.masterGain) {
+      try {
+        sampler.connect(this.masterGain);
+      } catch (_) {}
     }
   }
 
@@ -275,9 +299,7 @@ export class SampledAudioEngine {
           }
         });
 
-        if (this.masterGain) {
-          sampler.connect(this.masterGain);
-        }
+        this.connectSampler('grand', sampler);
         this.samplers.set('grand', sampler);
 
       } else if (instrumentId === 'rhodes') {
@@ -319,9 +341,7 @@ export class SampledAudioEngine {
               }
             });
 
-            if (this.masterGain) {
-              sampler.connect(this.masterGain);
-            }
+            this.connectSampler('rhodes', sampler);
             this.samplers.set('rhodes', sampler);
 
           } catch (err) {
@@ -377,9 +397,7 @@ export class SampledAudioEngine {
               }
             });
 
-            if (this.masterGain) {
-              sampler.connect(this.masterGain);
-            }
+            this.connectSampler('wurlitzer', sampler);
             this.samplers.set('wurlitzer', sampler);
 
           } catch (err) {
@@ -406,9 +424,61 @@ export class SampledAudioEngine {
 
     this.silenceAll();
     this.currentInstrument = targetId;
+    this.updateLayerGains();
 
     if (!this.samplers.has(targetId)) {
       this.loadInstrument(targetId);
+    }
+  }
+
+  public setSecondaryInstrument(id: InstrumentType | null | string): void {
+    const targetId: InstrumentType | null =
+      id === 'grand' || id === 'rhodes' || id === 'wurlitzer' ? id : null;
+
+    if (this.secondaryInstrument === targetId) return;
+
+    this.silenceAll();
+    this.secondaryInstrument = targetId;
+    this.updateLayerGains();
+
+    if (targetId && !this.samplers.has(targetId)) {
+      this.loadInstrument(targetId);
+    }
+  }
+
+  public setLayerBalance(balance: number): void {
+    this.layerBalance = Math.max(0, Math.min(1, balance));
+    this.updateLayerGains();
+  }
+
+  public updateLayerGains(): void {
+    if (!this.secondaryInstrument || this.secondaryInstrument === this.currentInstrument) {
+      this.instrumentGains.forEach((gain, inst) => {
+        const target = inst === this.currentInstrument ? 1.0 : 0.0;
+        try {
+          gain.gain.rampTo(target, 0.04);
+        } catch (_) {
+          gain.gain.value = target;
+        }
+      });
+    } else {
+      // Balanced gain using equal-power curve to maintain acoustic energy without distortion
+      const angle = this.layerBalance * (Math.PI / 2);
+      const primGain = Math.cos(angle);
+      const secGain = Math.sin(angle);
+      this.instrumentGains.forEach((gain, inst) => {
+        let target = 0;
+        if (inst === this.currentInstrument) {
+          target = primGain;
+        } else if (inst === this.secondaryInstrument) {
+          target = secGain;
+        }
+        try {
+          gain.gain.rampTo(target, 0.04);
+        } catch (_) {
+          gain.gain.value = target;
+        }
+      });
     }
   }
 
@@ -424,18 +494,34 @@ export class SampledAudioEngine {
 
     // If sustain is released, damp all notes that are no longer physically held down
     if (!enabled) {
-      const sampler = this.samplers.get(this.currentInstrument);
-      if (sampler && sampler.loaded) {
-        const toRelease: string[] = [];
-        this.sustainedNotes.forEach((pitch) => {
-          if (!this.heldNotes.has(pitch)) {
-            toRelease.push(midiToNoteName(pitch));
-          }
-        });
+      const toRelease: string[] = [];
+      this.sustainedNotes.forEach((pitch) => {
+        if (!this.heldNotes.has(pitch)) {
+          toRelease.push(midiToNoteName(pitch));
+        }
+      });
 
-        if (toRelease.length > 0) {
+      if (toRelease.length > 0) {
+        const now = Tone.immediate();
+        const primSampler = this.samplers.get(this.currentInstrument);
+        if (primSampler && primSampler.loaded) {
           try {
-            sampler.triggerRelease(toRelease, Tone.immediate());
+            primSampler.triggerRelease(toRelease, now);
+          } catch (_) {}
+        }
+
+        if (this.secondaryInstrument && this.secondaryInstrument !== this.currentInstrument) {
+          const secSampler = this.samplers.get(this.secondaryInstrument);
+          if (secSampler && secSampler.loaded) {
+            try {
+              secSampler.triggerRelease(toRelease, now);
+            } catch (_) {}
+          }
+        }
+
+        if (this.fallbackSynth) {
+          try {
+            this.fallbackSynth.triggerRelease(toRelease, now);
           } catch (_) {}
         }
       }
@@ -452,6 +538,7 @@ export class SampledAudioEngine {
 
   /**
    * Schedule a note for playback (used by falling-note player and lookahead sequencer)
+   * Triggers both primary and secondary instrument samples simultaneously using the Web Audio API.
    * @param noteNumber MIDI pitch number (e.g. 60 for Middle C)
    * @param startTimeOffsetSec Start delay relative to audio clock (0 for immediate)
    * @param durationSec Duration note should be held before damper release
@@ -481,13 +568,24 @@ export class SampledAudioEngine {
       : Math.max(0.08, durationSec);
 
     let played = false;
-    const sampler = this.samplers.get(this.currentInstrument);
-    if (sampler && sampler.loaded) {
+    const primSampler = this.samplers.get(this.currentInstrument);
+    if (primSampler && primSampler.loaded) {
       try {
-        sampler.triggerAttackRelease(noteName, effectiveDuration, startTime, vel);
+        primSampler.triggerAttackRelease(noteName, effectiveDuration, startTime, vel);
         played = true;
       } catch (e) {
         // Fall through to fallback synth if sampler encounters an unmapped pitch or voice issue
+      }
+    }
+
+    // Trigger secondary layered instrument simultaneously at the exact same startTime
+    if (this.secondaryInstrument && this.secondaryInstrument !== this.currentInstrument) {
+      const secSampler = this.samplers.get(this.secondaryInstrument);
+      if (secSampler && secSampler.loaded) {
+        try {
+          secSampler.triggerAttackRelease(noteName, effectiveDuration, startTime, vel);
+          played = true;
+        } catch (_) {}
       }
     }
 
@@ -504,6 +602,7 @@ export class SampledAudioEngine {
 
   /**
    * Begin sounding a note immediately on key press (manual keyboard, touch, or MIDI note-on)
+   * Fires both primary and secondary instrument samples simultaneously in the Web Audio graph.
    */
   public startNote(noteNumber: number, velocity: number = 95): void {
     if (!this.isInitialized) {
@@ -517,24 +616,38 @@ export class SampledAudioEngine {
 
     const noteName = midiToNoteName(pitchedNote);
     const vel = Math.max(0.05, Math.min(1, velocity / 127));
+    const now = Tone.immediate();
+    let played = false;
 
-    const sampler = this.samplers.get(this.currentInstrument);
-    if (sampler && sampler.loaded) {
+    const primSampler = this.samplers.get(this.currentInstrument);
+    if (primSampler && primSampler.loaded) {
       try {
-        sampler.triggerAttack(noteName, Tone.immediate(), vel);
-        return;
+        primSampler.triggerAttack(noteName, now, vel);
+        played = true;
       } catch (_) {}
     }
 
-    if (this.fallbackSynth) {
+    // Trigger secondary layer simultaneously with primary
+    if (this.secondaryInstrument && this.secondaryInstrument !== this.currentInstrument) {
+      const secSampler = this.samplers.get(this.secondaryInstrument);
+      if (secSampler && secSampler.loaded) {
+        try {
+          secSampler.triggerAttack(noteName, now, vel);
+          played = true;
+        } catch (_) {}
+      }
+    }
+
+    if (!played && this.fallbackSynth) {
       try {
-        this.fallbackSynth.triggerAttack(noteName, Tone.immediate(), vel);
+        this.fallbackSynth.triggerAttack(noteName, now, vel);
       } catch (_) {}
     }
   }
 
   /**
    * Release damper for a note (manual keyboard, touch, or MIDI note-off)
+   * Releases both primary and secondary instrument voices at the same instant.
    */
   public stopNote(noteNumber: number): void {
     const pitchedNote = noteNumber + this.transpose;
@@ -548,17 +661,30 @@ export class SampledAudioEngine {
       return;
     }
 
-    const sampler = this.samplers.get(this.currentInstrument);
-    if (sampler && sampler.loaded) {
+    const now = Tone.immediate();
+    let released = false;
+
+    const primSampler = this.samplers.get(this.currentInstrument);
+    if (primSampler && primSampler.loaded) {
       try {
-        sampler.triggerRelease(noteName, Tone.immediate());
-        return;
+        primSampler.triggerRelease(noteName, now);
+        released = true;
       } catch (_) {}
     }
 
-    if (this.fallbackSynth) {
+    if (this.secondaryInstrument && this.secondaryInstrument !== this.currentInstrument) {
+      const secSampler = this.samplers.get(this.secondaryInstrument);
+      if (secSampler && secSampler.loaded) {
+        try {
+          secSampler.triggerRelease(noteName, now);
+          released = true;
+        } catch (_) {}
+      }
+    }
+
+    if (!released && this.fallbackSynth) {
       try {
-        this.fallbackSynth.triggerRelease(noteName, Tone.immediate());
+        this.fallbackSynth.triggerRelease(noteName, now);
       } catch (_) {}
     }
   }
@@ -590,10 +716,20 @@ export class SampledAudioEngine {
         chordNames.forEach(n => {
           sampler.triggerAttackRelease(n, duration, now, 0.85);
         });
+
+        if (this.secondaryInstrument && this.secondaryInstrument !== this.currentInstrument) {
+          const secSampler = this.samplers.get(this.secondaryInstrument);
+          if (secSampler && secSampler.loaded) {
+            chordNames.forEach(n => {
+              secSampler.triggerAttackRelease(n, duration, now, 0.85);
+            });
+          }
+        }
+
         return { 
           success: true, 
           state: this.getAudioContextState(), 
-          details: `Played C Major chord (${chordNames.join(', ')}) via Sampler (${this.currentInstrument})` 
+          details: `Played C Major chord (${chordNames.join(', ')}) via Sampler (${this.currentInstrument}${this.secondaryInstrument ? ` + ${this.secondaryInstrument}` : ''})` 
         };
       }
 

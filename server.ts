@@ -48,6 +48,7 @@ import {
   sweepStaleJobs,
   getUserClipLimit,
   formatLimitDuration,
+  ensureSignupTrialCredits,
 } from './server/jobs.js';
 import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
 
@@ -155,6 +156,7 @@ app.get('/api/transcribe/config', (_req: Request, res: Response) => {
 app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
   const userId = res.locals.user.id;
   try {
+    await ensureSignupTrialCredits(userId);
     const limits = await getUserClipLimit(userId);
     res.json({
       success: true,
@@ -166,8 +168,8 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
     console.error('[Server:Limits] Error loading user limits:', err?.message);
     res.json({
       success: true,
-      maxClipSeconds: 180,
-      tier: 'starter',
+      maxClipSeconds: 60,
+      tier: 'free',
       hasActivePlan: false,
     });
   }
@@ -406,13 +408,17 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     const CLIP_TOLERANCE_SECONDS = 1.0;
     if (seconds > userLimits.maxClipSeconds + CLIP_TOLERANCE_SECONDS) {
       const formattedLimit = formatLimitDuration(userLimits.maxClipSeconds);
+      const errorMsg = !userLimits.hasActivePlan
+        ? 'Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.'
+        : `Your plan allows up to ${formattedLimit}. Trim your audio to continue.`;
       res.status(413).json({
         success: false,
         code: 'clip_too_long',
         maxClipSeconds: userLimits.maxClipSeconds,
         tier: userLimits.tier,
+        hasActivePlan: userLimits.hasActivePlan,
         audioSeconds: seconds,
-        error: `Your plan allows up to ${formattedLimit}. Trim your audio to continue.`,
+        error: errorMsg,
       });
       return;
     }

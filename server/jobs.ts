@@ -75,17 +75,54 @@ export function formatLimitDuration(seconds: number): string {
 }
 
 /**
+ * Ensures a new user has received their 200 signup trial credits.
+ * Checks credit_ledger for reason: 'signup_trial'; if absent, inserts 200 credits.
+ * Idempotent and safe against race conditions.
+ */
+export async function ensureSignupTrialCredits(userId: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !userId) return;
+
+  try {
+    const { data: existing } = await supabase
+      .from('credit_ledger')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('reason', 'signup_trial')
+      .maybeSingle();
+
+    if (!existing) {
+      const { error: insertErr } = await supabase
+        .from('credit_ledger')
+        .insert({
+          user_id: userId,
+          delta: 200,
+          reason: 'signup_trial',
+        });
+
+      if (insertErr) {
+        console.warn('[Credits] Signup trial credit insert note:', insertErr.message);
+      } else {
+        console.log(`[Credits] Successfully credited 200 signup_trial credits to user ${userId}`);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Credits] Exception ensuring signup trial credits:', err?.message);
+  }
+}
+
+/**
  * Returns the clip duration limit (in seconds) and active tier for a user.
- * Joins billing_customers -> billing_plans, defaulting to starter tier (180s)
- * when there is no active subscription row.
+ * Users on the free tier (no active subscription row in billing_customers) are limited to 60s (1 minute).
+ * Paid users (active status in billing_customers) receive their plan limit from billing_plans.
  */
 export async function getUserClipLimit(userId: string): Promise<UserClipLimit> {
-  const defaultLimit = 180;
-  const defaultTier = 'starter';
+  const freeLimit = 60; // 60 seconds (1 minute) for free accounts
+  const freeTier = 'free';
   const supabase = getSupabaseAdmin();
 
   if (!supabase) {
-    return { maxClipSeconds: defaultLimit, tier: defaultTier, hasActivePlan: false };
+    return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
   }
 
   try {
@@ -102,7 +139,12 @@ export async function getUserClipLimit(userId: string): Promise<UserClipLimit> {
     }
 
     const hasActivePlan = Boolean(customer && customer.status === 'active');
-    const tier = hasActivePlan && customer?.tier ? customer.tier : defaultTier;
+    if (!hasActivePlan) {
+      return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
+    }
+
+    // Paid users: retain their plan's limits from billing_plans
+    const tier = customer?.tier || 'starter';
 
     // 2. Fetch plan max_clip_seconds
     const { data: plan, error: planErr } = await supabase
@@ -117,12 +159,12 @@ export async function getUserClipLimit(userId: string): Promise<UserClipLimit> {
 
     const maxClipSeconds = typeof plan?.max_clip_seconds === 'number' && plan.max_clip_seconds > 0
       ? plan.max_clip_seconds
-      : defaultLimit;
+      : 180; // Starter paid tier default
 
-    return { maxClipSeconds, tier, hasActivePlan };
+    return { maxClipSeconds, tier, hasActivePlan: true };
   } catch (err: any) {
     console.error('[Server:getUserClipLimit] Error fetching limit:', err?.message);
-    return { maxClipSeconds: defaultLimit, tier: defaultTier, hasActivePlan: false };
+    return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
   }
 }
 

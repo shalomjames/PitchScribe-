@@ -1,6 +1,6 @@
 import * as Tone from 'tone';
 
-export type InstrumentType = 'grand' | 'rhodes';
+export type InstrumentType = 'grand' | 'rhodes' | 'wurlitzer';
 
 export interface InstrumentInfo {
   id: InstrumentType;
@@ -27,6 +27,14 @@ export const INSTRUMENT_DEFINITIONS: InstrumentInfo[] = [
     source: 'FluidR3_GM Electric Piano 1 (Rhodes Mark I)',
     license: 'Creative Commons Attribution 3.0 (CC-BY 3.0 US) by Frank Wen',
     description: 'Warm, expressive vintage electric piano with chiming bell tines and smooth harmonic decay.'
+  },
+  {
+    id: 'wurlitzer',
+    name: 'Wurlitzer',
+    category: 'Vintage Keys',
+    source: 'MusyngKite Electric Piano 2 (Wurlitzer)',
+    license: 'Creative Commons Attribution 3.0 (CC-BY 3.0)',
+    description: 'Classic vintage reed electric piano with rich harmonic warmth and biting dynamic bark.'
   }
 ];
 
@@ -69,6 +77,7 @@ export class SampledAudioEngine {
   constructor() {
     this.loadingStates.set('grand', false);
     this.loadingStates.set('rhodes', false);
+    this.loadingStates.set('wurlitzer', false);
     this.setupAudioGraph();
     this.preloadAll();
   }
@@ -80,6 +89,9 @@ export class SampledAudioEngine {
     }
     if (!this.samplers.has('rhodes')) {
       this.loadInstrument('rhodes');
+    }
+    if (!this.samplers.has('wurlitzer')) {
+      this.loadInstrument('wurlitzer');
     }
   }
 
@@ -326,12 +338,70 @@ export class SampledAudioEngine {
         };
 
         fetchRhodesSamples();
+      } else if (instrumentId === 'wurlitzer') {
+        // MusyngKite Electric Piano 2 (Wurlitzer)
+        // Dynamically loaded soundfont script with base64 decoded buffers for instant Wurlitzer playback
+        const fetchWurlitzerSamples = async () => {
+          try {
+            const res = await fetch('https://gleitz.github.io/midi-js-soundfonts/MusyngKite/electric_piano_2-mp3.js');
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const scriptText = await res.text();
+            
+            const sandbox: any = {};
+            const runner = new Function('MIDI', scriptText);
+            runner(sandbox);
+
+            const soundfont = sandbox.Soundfont?.electric_piano_2;
+            if (!soundfont) throw new Error('Soundfont parse error');
+
+            // Select key register anchors to optimize memory on mobile devices
+            const targetKeys = ['C1', 'G1', 'C2', 'G2', 'C3', 'G3', 'C4', 'G4', 'C5', 'G5', 'C6', 'G6', 'C7', 'G7', 'C8'];
+            const sampleUrls: Record<string, string> = {};
+            targetKeys.forEach((k) => {
+              if (soundfont[k]) {
+                sampleUrls[k] = soundfont[k];
+              }
+            });
+
+            const sampler = new Tone.Sampler({
+              urls: sampleUrls,
+              release: this.releaseSeconds,
+              onload: () => {
+                this.notifyLoading(false, 'wurlitzer');
+                resolve(sampler);
+              },
+              onerror: (err) => {
+                console.error('Failed to decode Wurlitzer buffers:', err);
+                this.notifyLoading(false, 'wurlitzer');
+                resolve(sampler);
+              }
+            });
+
+            if (this.masterGain) {
+              sampler.connect(this.masterGain);
+            }
+            this.samplers.set('wurlitzer', sampler);
+
+          } catch (err) {
+            console.error('Error fetching Wurlitzer soundfont:', err);
+            this.notifyLoading(false, 'wurlitzer');
+            
+            // Fallback: If network fails, reuse grand piano or create minimal sampler
+            const fallback = this.samplers.get('grand');
+            if (fallback) {
+              this.samplers.set('wurlitzer', fallback);
+              resolve(fallback);
+            }
+          }
+        };
+
+        fetchWurlitzerSamples();
       }
     });
   }
 
   public setInstrument(id: InstrumentType | string): void {
-    const targetId: InstrumentType = id === 'rhodes' ? 'rhodes' : 'grand';
+    const targetId: InstrumentType = id === 'rhodes' ? 'rhodes' : id === 'wurlitzer' ? 'wurlitzer' : 'grand';
     if (this.currentInstrument === targetId) return;
 
     this.silenceAll();

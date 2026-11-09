@@ -4242,7 +4242,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-2 gap-1 p-1 bg-[#16161a] rounded-md">
+                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#16161a] rounded-md">
                     <button
                       onClick={() => setInstrument('grand')}
                       className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
@@ -4259,9 +4259,21 @@ export default function App() {
                     >
                       Electric Piano
                     </button>
+                    <button
+                      onClick={() => setInstrument('wurlitzer')}
+                      className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
+                        instrument === 'wurlitzer' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Wurlitzer
+                    </button>
                   </div>
                   <div className="text-[10px] text-[#5e5a52] font-sans px-0.5 truncate">
-                    {instrument === 'grand' ? 'Salamander Grand (Yamaha C5) • CC-BY 3.0' : 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'}
+                    {instrument === 'grand'
+                      ? 'Salamander Grand (Yamaha C5) • CC-BY 3.0'
+                      : instrument === 'rhodes'
+                      ? 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'
+                      : 'MusyngKite (Wurlitzer 200A) • CC-BY 3.0'}
                   </div>
                 </div>
 

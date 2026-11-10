@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { parseBuffer } from 'music-metadata';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from './auth.js';
 import { parseMIDIFile } from '../src/utils/midiParser.js';
 
@@ -116,50 +117,65 @@ export async function ensureSignupTrialCredits(userId: string): Promise<void> {
  * Users on the free tier (no active subscription row in billing_customers) are limited to 60s (1 minute).
  * Paid users (active status in billing_customers) receive their plan limit from billing_plans.
  */
-export async function getUserClipLimit(userId: string): Promise<UserClipLimit> {
+export async function getUserClipLimit(
+  userId: string,
+  customSupabase?: SupabaseClient | null
+): Promise<UserClipLimit> {
   const freeLimit = 60; // 60 seconds (1 minute) for free accounts
   const freeTier = 'free';
-  const supabase = getSupabaseAdmin();
+  const supabase = customSupabase ?? getSupabaseAdmin();
 
   if (!supabase) {
     return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
   }
 
   try {
-    // 1. Fetch active customer subscription record
+    // 1. Fetch customer subscription record from billing_customers
     const { data: customer, error: custErr } = await supabase
       .from('billing_customers')
-      .select('tier, status')
+      .select('tier, status, whop_member_id')
       .eq('user_id', userId)
-      .eq('status', 'active')
       .maybeSingle();
 
     if (custErr) {
       console.warn('[Server:getUserClipLimit] billing_customers query warning:', custErr.message);
     }
 
-    const hasActivePlan = Boolean(customer && customer.status === 'active');
-    if (!hasActivePlan) {
+    // Check if subscription status is active/valid
+    const status = customer?.status ? customer.status.trim().toLowerCase() : '';
+    const isActive = status === 'active' || status === 'valid' || status === 'trialing';
+
+    if (!customer || !isActive || !customer.tier || customer.tier.trim().toLowerCase() === 'free') {
       return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
     }
 
-    // Paid users: retain their plan's limits from billing_plans
-    const tier = customer?.tier || 'starter';
+    // Paid users: read their tier (e.g. 'plus', 'starter', 'pro', 'studio')
+    const tier = customer.tier.trim().toLowerCase();
 
-    // 2. Fetch plan max_clip_seconds
+    // 2. Fetch plan max_clip_seconds from billing_plans
     const { data: plan, error: planErr } = await supabase
       .from('billing_plans')
       .select('max_clip_seconds, tier')
-      .eq('tier', tier)
+      .ilike('tier', tier)
       .maybeSingle();
 
     if (planErr) {
       console.warn('[Server:getUserClipLimit] billing_plans query warning:', planErr.message);
     }
 
-    const maxClipSeconds = typeof plan?.max_clip_seconds === 'number' && plan.max_clip_seconds > 0
-      ? plan.max_clip_seconds
-      : 180; // Starter paid tier default
+    // Tier fallback limits if max_clip_seconds is not populated in billing_plans table
+    const TIER_FALLBACK_LIMITS: Record<string, number> = {
+      free: 60,
+      starter: 180,
+      plus: 300,
+      pro: 600,
+      studio: 1800,
+    };
+
+    const maxClipSeconds =
+      typeof plan?.max_clip_seconds === 'number' && plan.max_clip_seconds > 0
+        ? plan.max_clip_seconds
+        : (TIER_FALLBACK_LIMITS[tier] || 300);
 
     return { maxClipSeconds, tier, hasActivePlan: true };
   } catch (err: any) {

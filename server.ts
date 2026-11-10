@@ -51,6 +51,7 @@ import {
   ensureSignupTrialCredits,
 } from './server/jobs.js';
 import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
+import { handleWhopWebhook } from './server/whopWebhook.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -161,19 +162,29 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
     res.json({
       success: true,
       maxClipSeconds: limits.maxClipSeconds,
+      max_clip_seconds: limits.maxClipSeconds,
       tier: limits.tier,
       hasActivePlan: limits.hasActivePlan,
+      has_active_plan: limits.hasActivePlan,
     });
   } catch (err: any) {
     console.error('[Server:Limits] Error loading user limits:', err?.message);
     res.json({
       success: true,
       maxClipSeconds: 60,
+      max_clip_seconds: 60,
       tier: 'free',
       hasActivePlan: false,
+      has_active_plan: false,
     });
   }
 });
+
+// 1b-2. Whop Webhook Endpoints (receives membership.went_valid, payment.succeeded, etc.)
+app.post('/api/webhooks/whop', handleWhopWebhook);
+app.post('/api/webhook/whop', handleWhopWebhook);
+app.post('/webhook/whop', handleWhopWebhook);
+app.post('/api/whop/webhook', handleWhopWebhook);
 
 // 1c. Direct Cloud Storage Signed URL Endpoint (Cloudflare R2)
 app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Response) => {

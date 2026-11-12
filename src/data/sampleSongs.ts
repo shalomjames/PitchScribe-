@@ -33,6 +33,17 @@ export interface Song {
   tracks?: SongTrack[];
   audioUrl?: string;
   rawMidiUrl?: string;
+  songDbId?: string;
+  jobId?: string;
+  settings?: {
+    originalAudioVolume?: number;
+    midiVolume?: number;
+    syncEnabled?: boolean;
+    transpose?: number;
+    tempoRatio?: number;
+    mutedOriginal?: boolean;
+    mutedMidi?: boolean;
+  };
 }
 
 // Embedded demo content removed for MVP — users transcribe and import their own music.

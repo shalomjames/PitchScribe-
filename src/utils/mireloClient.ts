@@ -71,6 +71,7 @@ export async function submitAudioToMirelo(
   options?: SubmitAudioOptions
 ): Promise<{
   jobId: string;
+  songId?: string;
   status: string;
   fileName: string;
   data?: NormalizedTranscription;
@@ -216,6 +217,7 @@ export async function submitAudioToMirelo(
 
       return {
         jobId: data.jobId,
+        songId: data.songId || undefined,
         status: data.status,
         fileName: data.fileName || safeName,
         data: data.data || undefined,
@@ -351,6 +353,9 @@ export async function pollMireloJobStatus(
         if (json.debugInfo) {
           data.debugInfo = json.debugInfo;
         }
+        if (json.songId) {
+          data.metadata = { ...data.metadata, songId: json.songId };
+        }
         onProgress?.({
           stage: 'complete',
           percent: 100,
@@ -429,7 +434,7 @@ export async function pollMireloJobStatus(
 export async function transcribeAudioWithMirelo(
   file: File,
   onProgress: (p: TranscriptionProgress) => void,
-  onJobCreated?: (jobId: string, fileName: string) => void,
+  onJobCreated?: (jobId: string, fileName: string, songId?: string) => void,
   options?: SubmitAudioOptions
 ): Promise<NormalizedTranscription> {
   // Hard limit of 100MB for all file uploads
@@ -470,10 +475,11 @@ export async function transcribeAudioWithMirelo(
       },
     });
     const jobId = submitResult.jobId;
+    const songId = submitResult.songId;
     const finalName = submitResult.fileName || file.name;
 
     if (onJobCreated) {
-      onJobCreated(jobId, finalName);
+      onJobCreated(jobId, finalName, songId);
     }
 
     onProgress({
@@ -486,6 +492,9 @@ export async function transcribeAudioWithMirelo(
 
     // If already normalized immediately
     if (submitResult.data) {
+      if (songId) {
+        submitResult.data.metadata = { ...submitResult.data.metadata, songId };
+      }
       return submitResult.data;
     }
 
@@ -493,7 +502,11 @@ export async function transcribeAudioWithMirelo(
     const durationSeconds = submitResult.audioDurationSeconds ?? clientDuration;
 
     // Stage 2: Poll status until complete with duration-scaled timeout
-    return await pollMireloJobStatus(jobId, finalName, onProgress, startTime, durationSeconds, options?.signal);
+    const result = await pollMireloJobStatus(jobId, finalName, onProgress, startTime, durationSeconds, options?.signal);
+    if (songId) {
+      result.metadata = { ...result.metadata, songId };
+    }
+    return result;
   } catch (err: any) {
     onProgress({
       stage: 'error',

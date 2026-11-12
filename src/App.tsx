@@ -44,11 +44,20 @@ import {
   LogOut,
   Settings,
   FileText,
-  Scissors
+  Scissors,
+  Trash2,
+  HelpCircle
 } from 'lucide-react';
 import { SAMPLE_SONGS, Song, MIDINote } from './data/sampleSongs';
 import { parseMIDIFile } from './utils/midiParser';
-import { synthInstance, InstrumentType, midiToNoteName } from './utils/audioSynth';
+import { 
+  synthInstance, 
+  InstrumentType, 
+  midiToNoteName, 
+  CalibrationPresetId, 
+  CALIBRATION_PRESETS 
+} from './utils/audioSynth';
+import { synchronizedPlayer, AUDIO_PROCESSOR_RESEARCH } from './utils/synchronizedPlayer';
 import { 
   NormalizedTranscription, 
   NormalizedTrack, 
@@ -86,6 +95,7 @@ import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 
 export interface LibraryMidiItem {
+  songId?: string; // songs.id from database
   jobId: string;
   sourceName: string;
   cleanTitle: string;
@@ -95,6 +105,8 @@ export interface LibraryMidiItem {
   completedAt: string;
   storagePath: string;
   sizeBytes: number;
+  hasOriginalAudio?: boolean;
+  settings?: any;
 }
 
 // Visual themes refined for quiet, sophisticated piano studio aesthetics
@@ -403,13 +415,32 @@ export default function App() {
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [tempoScale, setTempoScale] = useState(1.0);
   const [transpose, setTranspose] = useState(0);
-  const [volume, setVolume] = useState(0.7);
+  const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
+  // Independent Sub-Bus Volumes for Synchronized Playback
+  const [originalAudioVolume, setOriginalAudioVolume] = useState(1.0);  // Default 100% original recording volume
+  const [midiVolume, setMidiVolume] = useState(0.3);                    // Default 30% transcribed MIDI volume
+  const [isOriginalAudioMuted, setIsOriginalAudioMuted] = useState(false);
+  const [isMidiMuted, setIsMidiMuted] = useState(false);
+  const [syncMode, setSyncMode] = useState<'sync' | 'midi-only'>('sync');
+  const [isSyncSpecsOpen, setIsSyncSpecsOpen] = useState(false);
   const [instrument, setInstrument] = useState<InstrumentType>('grand');
   const [secondaryInstrument, setSecondaryInstrument] = useState<InstrumentType | null>(null);
   const [layerBalance, setLayerBalance] = useState<number>(0.5); // 0 = 100% primary, 1 = 100% secondary, 0.5 = 50/50 balance
   const [sustain, setSustain] = useState<boolean>(false);
-  const [release, setRelease] = useState<number>(0.8);
+  const [release, setRelease] = useState<number>(1.0);
+  const [reverbWet, setReverbWet] = useState<number>(0.20); // 20% wet calibrated default
+  const [reverbDry, setReverbDry] = useState<number>(1.00); // 100% dry default
+  const [preDelayMs, setPreDelayMs] = useState<number>(20);  // 20ms pre-delay default
+  const [calibrationEnabled, setCalibrationEnabled] = useState<boolean>(true); // A/B test: true = Calibrated, false = Bypass
+  const [calibrationPreset, setCalibrationPreset] = useState<CalibrationPresetId>('natural');
+  const [midiKeyboardCurve, setMidiKeyboardCurve] = useState<boolean>(false);
+  const [lastDynamicEvent, setLastDynamicEvent] = useState<{
+    noteName: string;
+    rawVelocity: number;
+    outputVelocity: number;
+    layer: 'soft' | 'medium' | 'hard';
+  } | null>(null);
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
   const [loadingInstrument, setLoadingInstrument] = useState<string>('grand');
   const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Champagne Gold
@@ -483,7 +514,8 @@ export default function App() {
   const [isLibraryLoading, setIsLibraryLoading] = useState(false);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [workingJobId, setWorkingJobId] = useState<string | null>(null);
-  const [workingAction, setWorkingAction] = useState<'open' | 'download' | null>(null);
+  const [workingAction, setWorkingAction] = useState<'open' | 'download' | 'delete' | null>(null);
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ jobId: string; message: string } | null>(null);
 
   // Credit Balance & Pricing State
@@ -513,6 +545,11 @@ export default function App() {
     !isCreditBalanceLoading &&
     creditBalance !== null &&
     creditBalance === 0 &&
+    !isTranscribing &&
+    !transcribeProgress &&
+    !selectedSongId &&
+    songs.length === 0 &&
+    libraryItems.length === 0 &&
     session.user.user_metadata?.onboarding_done !== true &&
     (typeof window !== 'undefined' && localStorage.getItem(`aura_onboarding_done_${session.user.id}`) !== '1')
   );
@@ -575,8 +612,21 @@ export default function App() {
   }
   const [midiDebugInfo, setMidiDebugInfo] = useState<MidiDebugInfo | null>(null);
 
+  const hasAutoRestoredSongRef = useRef<string | null>(null);
+  const sessionUserIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    sessionUserIdRef.current = session?.user?.id || null;
+  }, [session?.user?.id]);
+
   // Active song object
   const activeSong: Song | null = (selectedSongId ? songs.find(s => s.id === selectedSongId) : null) || songs[0] || null;
+
+  const songsRef = useRef<Song[]>(songs);
+  const activeSongRef = useRef<Song | null>(activeSong);
+  const isTranscribingRef = useRef<boolean>(isTranscribing);
+  songsRef.current = songs;
+  activeSongRef.current = activeSong;
+  isTranscribingRef.current = isTranscribing;
 
   // Reset selectedTrackIds every time a new song loads, so toggles never carry over
   const prevSelectedSongIdRef = useRef<string>(selectedSongId);
@@ -600,8 +650,8 @@ export default function App() {
     return Math.max(1000, activeSong.notes && activeSong.notes.length > 0 ? activeSong.notes[activeSong.notes.length - 1].time + 2000 : 30000);
   }, [activeSong]);
 
-  // Derive transposed MIDI note events sorted chronologically for high-performance binary search
-  const activeNotes = useMemo<MIDINote[]>(() => {
+  // Derive track-filtered MIDI note events (untransposed) so SynchronizedAudioPlayer handles transposition losslessly once
+  const rawActiveNotes = useMemo<MIDINote[]>(() => {
     if (!activeSong) return [];
     let raw: MIDINote[] = [];
     if (activeSong.tracks && activeSong.tracks.length > 0 && selectedTrackIds.length > 0) {
@@ -618,14 +668,45 @@ export default function App() {
       raw = activeSong.notes || [];
     }
 
-    const mapped = transpose === 0 
-      ? [...raw] 
-      : raw.map(note => ({
-          ...note,
-          note: Math.max(21, Math.min(108, note.note + transpose))
-        }));
-    return mapped.sort((a, b) => a.time - b.time);
-  }, [activeSong, selectedTrackIds, transpose]);
+    return [...raw].sort((a, b) => a.time - b.time);
+  }, [activeSong, selectedTrackIds]);
+
+  // Keep SynchronizedAudioPlayer synced with active song and track selections
+  useEffect(() => {
+    if (!activeSong) return;
+    const syncId = activeSong.songDbId || activeSong.jobId || activeSong.id;
+    const currentPlayerSongId = synchronizedPlayer.getCurrentSongId();
+
+    // If songDbId was just backfilled onto an active jobId session, promote the ID without resetting audio
+    if (activeSong.jobId && activeSong.songDbId && currentPlayerSongId === activeSong.jobId) {
+      synchronizedPlayer.promoteSongId(activeSong.jobId, activeSong.songDbId);
+      synchronizedPlayer.setMidiNotes(rawActiveNotes, effectiveDurationMs / 1000);
+      return;
+    }
+
+    if (currentPlayerSongId !== syncId) {
+      synchronizedPlayer.loadSong({
+        songId: syncId,
+        audioUrl: activeSong.audioUrl,
+        midiNotes: rawActiveNotes,
+        durationSec: effectiveDurationMs / 1000,
+        initialSettings: activeSong.settings,
+      }).catch((err) => {
+        console.warn('[SynchronizedPlayer] loadSong effect notice:', err?.message);
+      });
+    } else {
+      synchronizedPlayer.setMidiNotes(rawActiveNotes, effectiveDurationMs / 1000);
+    }
+  }, [activeSong, rawActiveNotes, effectiveDurationMs]);
+
+  // Derive transposed MIDI note events sorted chronologically for visual waterfall rendering
+  const activeNotes = useMemo<MIDINote[]>(() => {
+    if (transpose === 0) return rawActiveNotes;
+    return rawActiveNotes.map(note => ({
+      ...note,
+      note: Math.max(21, Math.min(108, note.note + transpose))
+    }));
+  }, [rawActiveNotes, transpose]);
 
   // Precalculate max note duration for bounded visible search window
   const maxNoteDuration = useMemo(() => {
@@ -1214,6 +1295,34 @@ export default function App() {
     synthInstance.setVolume(isMuted ? 0 : volume);
   }, [volume, isMuted]);
 
+  useEffect(() => {
+    synthInstance.setOriginalAudioVolume(originalAudioVolume);
+  }, [originalAudioVolume]);
+
+  useEffect(() => {
+    synthInstance.setMidiVolume(midiVolume);
+  }, [midiVolume]);
+
+  useEffect(() => {
+    synthInstance.setOriginalAudioMuted(isOriginalAudioMuted);
+  }, [isOriginalAudioMuted]);
+
+  useEffect(() => {
+    synthInstance.setMidiMuted(isMidiMuted);
+  }, [isMidiMuted]);
+
+  useEffect(() => {
+    synchronizedPlayer.setSyncEnabled(syncMode === 'sync');
+  }, [syncMode]);
+
+  useEffect(() => {
+    synchronizedPlayer.setTempo(tempoScale);
+  }, [tempoScale]);
+
+  useEffect(() => {
+    synchronizedPlayer.setTranspose(transpose);
+  }, [transpose]);
+
   // Transposition is applied directly at the MIDI note-event level across visualization and audio playback
   useEffect(() => {
     synthInstance.transpose = 0;
@@ -1238,6 +1347,73 @@ export default function App() {
   useEffect(() => {
     synthInstance.setRelease(release);
   }, [release]);
+
+  useEffect(() => {
+    synthInstance.setReverbWet(reverbWet);
+  }, [reverbWet]);
+
+  useEffect(() => {
+    synthInstance.setReverbDry(reverbDry);
+  }, [reverbDry]);
+
+  useEffect(() => {
+    synthInstance.setPreDelay(preDelayMs);
+  }, [preDelayMs]);
+
+  useEffect(() => {
+    synthInstance.setCalibrationEnabled(calibrationEnabled);
+  }, [calibrationEnabled]);
+
+  // Auto-persist user settings to songs.settings JSONB in database
+  useEffect(() => {
+    if (!activeSong?.songDbId) return;
+    const timer = setTimeout(() => {
+      authFetch(`/api/songs/${activeSong.songDbId}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: {
+            originalAudioVolume,
+            midiVolume,
+            mutedOriginal: isOriginalAudioMuted,
+            mutedMidi: isMidiMuted,
+            syncEnabled: syncMode === 'sync',
+            transpose,
+            tempoRatio: tempoScale,
+          }
+        })
+      }).catch(() => {});
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [activeSong?.songDbId, originalAudioVolume, midiVolume, isOriginalAudioMuted, isMidiMuted, syncMode, transpose, tempoScale]);
+
+  useEffect(() => {
+    synthInstance.setCalibrationPreset(calibrationPreset);
+    const p = CALIBRATION_PRESETS[calibrationPreset];
+    if (p && calibrationEnabled) {
+      setReverbWet(p.reverbWet);
+      setReverbDry(p.reverbDry);
+      setPreDelayMs(p.preDelayMs);
+      setRelease(p.releaseSec);
+    }
+  }, [calibrationPreset, calibrationEnabled]);
+
+  useEffect(() => {
+    synthInstance.setMidiKeyboardCurveEnabled(midiKeyboardCurve);
+  }, [midiKeyboardCurve]);
+
+  // Subscribe to dynamic softness and velocity monitor
+  useEffect(() => {
+    const unsubscribe = synthInstance.subscribeDynamicMonitor((ev) => {
+      setLastDynamicEvent({
+        noteName: ev.noteName,
+        rawVelocity: ev.rawVelocity,
+        outputVelocity: ev.outputVelocity,
+        layer: ev.layer
+      });
+    });
+    return unsubscribe;
+  }, []);
 
   // Computer Keyboard Play Along mapping (Home row C4 to C5)
   const keyboardMap: { [key: string]: number } = {
@@ -1304,7 +1480,7 @@ export default function App() {
 
       const pitch = keyboardMap[e.key.toLowerCase()];
       if (pitch !== undefined) {
-        synthInstance.startNote(pitch, 95);
+        synthInstance.startNote(pitch, 75, true);
         triggerKeyPress(pitch);
       }
     };
@@ -1654,18 +1830,13 @@ export default function App() {
 
       if (isPlaying) {
         const nowMs = performance.now();
-        let nextTimeMs = currentTimeMsRef.current;
-
-        // Monotonic performance.now() timeline clock (completely decoupled from audio hardware buffers)
-        if (previousTimeRef.current !== null) {
-          const deltaMs = (nowMs - previousTimeRef.current) * tempoScale;
-          nextTimeMs = currentTimeMsRef.current + deltaMs;
-        }
-        previousTimeRef.current = nowMs;
+        // Single Master Clock anchored exclusively to AudioContext.currentTime via synchronizedPlayer
+        let nextTimeMs = synchronizedPlayer.getCurrentTimelineSec() * 1000;
 
         // A/B Looping bounds
         if (loopEnabled && loopA !== null && loopB !== null && nextTimeMs >= loopB) {
           nextTimeMs = loopA;
+          synchronizedPlayer.seek(loopA / 1000);
           lastScheduledTimeMs.current = loopA;
           notesScheduledTracker.current.clear();
           synthInstance.silenceAll();
@@ -1674,39 +1845,14 @@ export default function App() {
         // End of song playback
         if (nextTimeMs >= effectiveDurationMs) {
           nextTimeMs = 0;
+          synchronizedPlayer.pause();
+          synchronizedPlayer.seek(0);
           setIsPlaying(false);
           lastScheduledTimeMs.current = 0;
           notesScheduledTracker.current.clear();
           synthInstance.silenceAll();
           setCurrentTimeMs(0);
           dispatchActiveVisualKeys(new Set(activeComputerKeys.current));
-        } else {
-          // Schedule MIDI notes to built-in synthesizer using fast high-water mark window
-          const lookaheadMs = 120;
-          const windowStart = lastScheduledTimeMs.current;
-          const windowEnd = nextTimeMs + lookaheadMs;
-
-          if (windowEnd > windowStart) {
-            let sLow = 0, sHigh = activeNotes.length;
-            while (sLow < sHigh) {
-              const mid = (sLow + sHigh) >> 1;
-              if (activeNotes[mid].time < windowStart) sLow = mid + 1;
-              else sHigh = mid;
-            }
-
-            for (let i = sLow; i < activeNotes.length; i++) {
-              const n = activeNotes[i];
-              if (n.time >= windowEnd) break;
-              if (n.time >= windowStart) {
-                const delaySec = Math.max(0, (n.time - nextTimeMs) / 1000);
-                const durSec = Math.max(0.08, n.duration / 1000);
-                try {
-                  synthInstance.playNote(n.note, delaySec, durSec, n.velocity);
-                } catch (_) {}
-              }
-            }
-            lastScheduledTimeMs.current = windowEnd;
-          }
         }
 
         currentTimeMsRef.current = nextTimeMs;
@@ -1969,6 +2115,8 @@ export default function App() {
     setSelectedSongId(songId);
     setTranspose(0);
     setIsPlaying(false);
+    synchronizedPlayer.pause();
+    synchronizedPlayer.seek(0);
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
     lastStateUpdateTimeRef.current = performance.now();
@@ -1993,6 +2141,7 @@ export default function App() {
 
     if (isPlaying) {
       setIsPlaying(false);
+      synchronizedPlayer.pause();
       lastScheduledTimeMs.current = currentTimeMsRef.current;
       notesScheduledTracker.current.clear();
       synthInstance.silenceAll();
@@ -2013,11 +2162,17 @@ export default function App() {
       previousTimeRef.current = performance.now();
       notesScheduledTracker.current.clear();
       setIsPlaying(true);
+      synchronizedPlayer.play(currentTimeMsRef.current / 1000).catch((err) => {
+        console.warn('[SynchronizedPlayer] play failed:', err?.message);
+        setIsPlaying(false);
+      });
     }
   };
 
   const handleStop = () => {
     setIsPlaying(false);
+    synchronizedPlayer.pause();
+    synchronizedPlayer.seek(0);
     lastScheduledTimeMs.current = 0;
     notesScheduledTracker.current.clear();
     synthInstance.silenceAll();
@@ -2037,6 +2192,7 @@ export default function App() {
   const handleSeek = (timeVal: number) => {
     setCurrentTimeMs(timeVal);
     currentTimeMsRef.current = timeVal;
+    synchronizedPlayer.seek(timeVal / 1000);
     lastStateUpdateTimeRef.current = performance.now();
     lastScheduledTimeMs.current = timeVal;
     notesScheduledTracker.current.clear();
@@ -2064,7 +2220,7 @@ export default function App() {
   };
 
   const handleKeyMouseDown = useCallback((pitch: number) => {
-    synthInstance.startNote(pitch, 95);
+    synthInstance.startNote(pitch, 75, true);
     triggerKeyPress(pitch);
   }, [triggerKeyPress]);
 
@@ -2222,6 +2378,12 @@ export default function App() {
     const rawJobId = explicitJobId || result.metadata?.jobId;
     const jobId = cleanJobId(rawJobId);
 
+    console.log('transcription complete', {
+      jobId: jobId || null,
+      songId: result.metadata?.songId || null,
+      title: result.title,
+    });
+
     if (!jobId) {
       console.error('[Mirelo Direct] No valid Mirelo Job ID provided to applyCompletedTranscription');
       setTranscribeProgress(null);
@@ -2233,7 +2395,7 @@ export default function App() {
     let newSong: Song;
 
     try {
-      console.log(`[Mirelo Direct] Requesting binary .mid artifact for real Mirelo job ID: "${jobId}"...`);
+      console.log(`[Mirelo Direct] Step 1: Requesting binary .mid artifact for real Mirelo job ID: "${jobId}"...`);
       const midRes = await authFetch(`/api/transcribe/midi-file/${encodeURIComponent(jobId)}`);
       if (!midRes.ok) throw new Error(`HTTP ${midRes.status} fetching binary .mid file for job ${jobId}`);
       const arrayBuffer = await midRes.arrayBuffer();
@@ -2247,8 +2409,36 @@ export default function App() {
       console.log(`[Mirelo Direct] SHA-256: ${sha256}`);
       console.log(`[Mirelo Direct] parseMIDIFile() note count: ${parsed.notes.length}`);
 
+      const songDbId = result.metadata?.songId;
+      let resolvedAudioUrl = result.audioUrl;
+
+      const fetchPresignedAudioUrl = async (): Promise<string | undefined> => {
+        if (!songDbId) return undefined;
+        try {
+          const aResp = await authFetch(`/api/songs/${encodeURIComponent(songDbId)}/audio-url`);
+          if (aResp.ok) {
+            const aData = await aResp.json();
+            if (aData.success && aData.audioUrl) {
+              return aData.audioUrl;
+            }
+          }
+        } catch (audioUrlErr: any) {
+          console.warn('[PostTranscription] Presigned audio URL lookup notice:', audioUrlErr?.message);
+        }
+        return undefined;
+      };
+
+      if (!resolvedAudioUrl && songDbId) {
+        resolvedAudioUrl = await fetchPresignedAudioUrl();
+      }
+
+      const defaultTrackIds = parsed.tracks.length > 0
+        ? getDefaultTrackIds(parsed.tracks.map(t => ({ id: t.id, name: t.name, instrument: t.instrument, notes: t.notes })))
+        : [];
+
       newSong = {
-        id: `transcribed-${jobId}-${Date.now()}`,
+        id: songDbId ? `song-${songDbId}` : `transcribed-${jobId}-${Date.now()}`,
+        songDbId: songDbId || undefined,
         title: parsed.title && parsed.title !== 'transcription' ? parsed.title : (transcribeFile?.name ? transcribeFile.name.replace(/\.[^/.]+$/, '') : 'Transcribed Audio'),
         composer: `${parsed.numTracks || 1} ${parsed.numTracks === 1 ? 'Instrument' : 'Instruments'} · Audio to MIDI`,
         difficulty: parsed.notes.length > 200 ? 'Advanced' : 'Intermediate',
@@ -2263,10 +2453,76 @@ export default function App() {
           notes: t.notes,
         })),
         rawMidiUrl: `/api/transcribe/midi-file/${jobId}`,
+        audioUrl: resolvedAudioUrl,
+        jobId: jobId,
       };
 
       if (newSong.tracks && newSong.tracks.length > 0) {
-        setSelectedTrackIds(getDefaultTrackIds(newSong.tracks));
+        setSelectedTrackIds(defaultTrackIds);
+      }
+
+      const initialNotesForSync = defaultTrackIds.length > 0 && newSong.tracks
+        ? newSong.tracks.filter(t => defaultTrackIds.includes(t.id)).flatMap(t => t.notes)
+        : newSong.notes;
+      const syncId = newSong.songDbId || newSong.jobId || newSong.id;
+
+      console.log('[PostTranscription] Step 2: Loading synchronized MIDI + audio into player...', {
+        syncId,
+        hasAudioUrl: Boolean(resolvedAudioUrl),
+      });
+
+      // Initialize synchronized player with Signalsmith Stretch + master hardware clock
+      if (resolvedAudioUrl) {
+        await synchronizedPlayer.loadSong({
+          songId: syncId,
+          audioUrl: resolvedAudioUrl,
+          midiNotes: initialNotesForSync.length > 0 ? initialNotesForSync : newSong.notes,
+          durationSec: newSong.durationMs / 1000,
+          initialSettings: {
+            originalAudioVolume: 1.0,
+            midiVolume: 0.3,
+            syncEnabled: true,
+          }
+        });
+
+        // If local blob decoding failed (e.g. mobile video container .mov/.mp4), fall back to R2 extracted audio
+        if (!synchronizedPlayer.hasLoadedAudio() && songDbId && resolvedAudioUrl.startsWith('blob:')) {
+          console.log('[PostTranscription] Local blob decode returned no audio buffer; falling back to R2 audio URL...');
+          const r2AudioUrl = await fetchPresignedAudioUrl();
+          if (r2AudioUrl) {
+            resolvedAudioUrl = r2AudioUrl;
+            newSong.audioUrl = r2AudioUrl;
+            await synchronizedPlayer.loadSong({
+              songId: syncId,
+              audioUrl: r2AudioUrl,
+              midiNotes: initialNotesForSync.length > 0 ? initialNotesForSync : newSong.notes,
+              durationSec: newSong.durationMs / 1000,
+              initialSettings: {
+                originalAudioVolume: 1.0,
+                midiVolume: 0.3,
+                syncEnabled: true,
+              }
+            });
+          }
+        }
+      } else {
+        await synchronizedPlayer.loadSong({
+          songId: syncId,
+          midiNotes: initialNotesForSync.length > 0 ? initialNotesForSync : newSong.notes,
+          durationSec: newSong.durationMs / 1000,
+        });
+      }
+
+      const audioLoaded = synchronizedPlayer.hasLoadedAudio();
+      setSyncMode(audioLoaded ? 'sync' : 'midi-only');
+
+      const activeUid = sessionUserIdRef.current;
+      if (activeUid) {
+        // Prevent the subsequent fetchLibraryMIDIs() call from running page-reload auto-restore
+        hasAutoRestoredSongRef.current = activeUid;
+        try {
+          localStorage.setItem(`pitchscribe_active_song_${activeUid}`, songDbId || jobId);
+        } catch (_) {}
       }
 
       console.log(`[Mirelo Direct] Song notes.length after applyCompletedTranscription: ${newSong.notes.length}`);
@@ -2278,19 +2534,35 @@ export default function App() {
       return;
     }
 
+    // Keep synchronous refs up to date immediately before calling library refresh
+    const nextSongs = [newSong, ...songsRef.current.filter(s => s.id !== newSong.id && (!newSong.jobId || s.jobId !== newSong.jobId))];
+    songsRef.current = nextSongs;
+    activeSongRef.current = newSong;
+
     setTranscribeProgress(null);
-    setSongs(prev => [newSong, ...prev.filter(s => s.id !== newSong.id)]);
+    setSongs(nextSongs);
     setSelectedSongId(newSong.id);
     setTranspose(0);
+    setTempoScale(1.0);
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
     setIsPlaying(false);
     notesScheduledTracker.current.clear();
     synthInstance.silenceAll();
-    
+    synchronizedPlayer.pause();
+    synchronizedPlayer.seek(0);
+
     if (switchTab) {
       setActiveTab('player');
     }
+
+    console.log('song saved', {
+      songId: newSong.id,
+      songDbId: newSong.songDbId || null,
+      jobId,
+      hasAudio: synchronizedPlayer.hasLoadedAudio(),
+      switchTab,
+    });
 
     // Refresh library and credit balance when a transcription completes
     fetchLibraryMIDIsRef.current();
@@ -2323,6 +2595,7 @@ export default function App() {
   };
 
   const fetchLibraryMIDIsRef = useRef<() => void>(() => {});
+  const handleOpenLibraryMidiInStudioRef = useRef<(item: LibraryMidiItem, opts?: { silentRestore?: boolean }) => Promise<void>>(async () => {});
 
   const fetchLibraryMIDIs = useCallback(async () => {
     if (!session?.user?.id) {
@@ -2336,62 +2609,125 @@ export default function App() {
     setLibraryError(null);
 
     try {
-      // (a) transcription_jobs where status = 'succeeded', newest first by completed_at
-      const { data: jobs, error: jobsError } = await supabase
-        .from('transcription_jobs')
-        .select('id, source_name, audio_seconds, note_count, tempo_bpm, status, completed_at, created_at')
-        .eq('status', 'succeeded')
-        .order('completed_at', { ascending: false });
+      const songsFromApi: LibraryMidiItem[] = [];
+      const seenJobIds = new Set<string>();
 
-      if (jobsError) {
-        throw new Error("We couldn't load your MIDIs.");
+      // 1. Always fetch persistent songs from /api/songs
+      try {
+        const songsRes = await authFetch('/api/songs');
+        if (songsRes.ok) {
+          const songsData = await songsRes.json();
+          if (songsData.success && Array.isArray(songsData.songs)) {
+            for (const s of songsData.songs) {
+              if (s.jobId) seenJobIds.add(s.jobId);
+              songsFromApi.push({
+                songId: s.id,
+                jobId: s.jobId,
+                sourceName: s.originalFilename || s.title,
+                cleanTitle: s.title,
+                audioSeconds: s.durationSeconds || 0,
+                noteCount: s.noteCount || 0,
+                tempoBpm: null,
+                completedAt: s.createdAt,
+                storagePath: s.midiStoragePath || `${session.user.id}/${s.jobId}.mid`,
+                sizeBytes: 0,
+                hasOriginalAudio: Boolean(s.hasOriginalAudio),
+                settings: s.settings || {},
+              });
+            }
+          }
+        } else {
+          console.warn(`[Library] /api/songs returned HTTP ${songsRes.status}`);
+        }
+      } catch (apiErr: any) {
+        console.warn('[Library] /api/songs fetch notice:', apiErr?.message);
       }
 
-      if (!jobs || jobs.length === 0) {
-        setLibraryItems([]);
-        setIsLibraryLoading(false);
-        return;
+      // 2. Also check transcription_jobs & midi_files for any legacy jobs not yet in songs
+      const legacyItems: LibraryMidiItem[] = [];
+      try {
+        const { data: jobs, error: jobsError } = await supabase
+          .from('transcription_jobs')
+          .select('id, source_name, audio_seconds, note_count, tempo_bpm, status, completed_at, created_at')
+          .eq('status', 'succeeded')
+          .order('completed_at', { ascending: false });
+
+        if (!jobsError && jobs && jobs.length > 0) {
+          const remainingJobs = jobs.filter((j: any) => !seenJobIds.has(j.id));
+          if (remainingJobs.length > 0) {
+            const jobIds = remainingJobs.map((j: any) => j.id);
+            const { data: files, error: filesError } = await supabase
+              .from('midi_files')
+              .select('job_id, storage_path, size_bytes, note_count')
+              .in('job_id', jobIds);
+
+            if (!filesError && files) {
+              const filesByJobId = new Map<string, any>();
+              files.forEach((f: any) => filesByJobId.set(f.job_id, f));
+
+              for (const job of remainingJobs) {
+                const file = filesByJobId.get(job.id);
+                if (file) {
+                  const rawName = job.source_name || 'Untitled';
+                  const cleanTitle = rawName.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
+                  legacyItems.push({
+                    jobId: job.id,
+                    sourceName: rawName,
+                    cleanTitle,
+                    audioSeconds: Number(job.audio_seconds) || 0,
+                    noteCount: file.note_count ?? job.note_count ?? 0,
+                    tempoBpm: job.tempo_bpm ? Math.round(job.tempo_bpm) : null,
+                    completedAt: job.completed_at || job.created_at,
+                    storagePath: file.storage_path,
+                    sizeBytes: file.size_bytes || 0,
+                    hasOriginalAudio: false,
+                  });
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      const mergedItems = [...songsFromApi, ...legacyItems];
+      setLibraryItems(mergedItems);
+
+      // Backfill songDbId/settings if a freshly transcribed song is already active in memory
+      if (songsFromApi.length > 0) {
+        const byJob = new Map(songsFromApi.filter(i => i.jobId).map(i => [i.jobId, i]));
+        setSongs(prev => prev.map(s => {
+          if (!s.songDbId && s.jobId && byJob.has(s.jobId)) {
+            const match = byJob.get(s.jobId)!;
+            if (match.songId && synchronizedPlayer.getCurrentSongId() === s.jobId) {
+              synchronizedPlayer.promoteSongId(s.jobId, match.songId);
+            }
+            return { ...s, songDbId: match.songId, settings: match.settings };
+          }
+          return s;
+        }));
       }
 
-      // (b) midi_files for those job ids
-      const jobIds = jobs.map((j: any) => j.id);
-      const { data: files, error: filesError } = await supabase
-        .from('midi_files')
-        .select('job_id, storage_path, size_bytes, note_count')
-        .in('job_id', jobIds);
-
-      if (filesError) {
-        throw new Error("We couldn't load your MIDIs.");
-      }
-
-      const filesByJobId = new Map<string, any>();
-      (files || []).forEach((f: any) => {
-        filesByJobId.set(f.job_id, f);
-      });
-
-      // Join them in code by job id. Only show jobs that have a midi_files row.
-      const items: LibraryMidiItem[] = [];
-      for (const job of jobs) {
-        const file = filesByJobId.get(job.id);
-        if (file) {
-          const rawName = job.source_name || 'Untitled';
-          // title = source_name without the file extension and with underscores turned into spaces
-          const cleanTitle = rawName.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
-          items.push({
-            jobId: job.id,
-            sourceName: rawName,
-            cleanTitle,
-            audioSeconds: Number(job.audio_seconds) || 0,
-            noteCount: file.note_count ?? job.note_count ?? 0,
-            tempoBpm: job.tempo_bpm ? Math.round(job.tempo_bpm) : null,
-            completedAt: job.completed_at || job.created_at,
-            storagePath: file.storage_path,
-            sizeBytes: file.size_bytes || 0,
-          });
+      // Auto-restore the user's last opened song after page reload (runs once per session, only when nothing is loaded/transcribing)
+      if (
+        hasAutoRestoredSongRef.current !== session.user.id &&
+        mergedItems.length > 0 &&
+        !activeSongRef.current &&
+        !isTranscribingRef.current
+      ) {
+        hasAutoRestoredSongRef.current = session.user.id;
+        let savedRef: string | null = null;
+        try {
+          savedRef = localStorage.getItem(`pitchscribe_active_song_${session.user.id}`);
+        } catch (_) {}
+        if (savedRef) {
+          const targetItem = mergedItems.find(
+            (i) => i.songId === savedRef || i.jobId === savedRef
+          );
+          if (targetItem) {
+            void handleOpenLibraryMidiInStudioRef.current(targetItem, { silentRestore: true });
+          }
         }
       }
-
-      setLibraryItems(items);
     } catch (err: any) {
       console.error('[Library] Failed to fetch MIDIs:', err?.message);
       setLibraryError("We couldn't load your MIDIs.");
@@ -2408,14 +2744,32 @@ export default function App() {
     fetchLibraryMIDIs();
   }, [fetchLibraryMIDIs]);
 
-  const handleOpenLibraryMidiInStudio = async (item: LibraryMidiItem) => {
+  const handleOpenLibraryMidiInStudio = async (
+    item: LibraryMidiItem,
+    options?: { silentRestore?: boolean }
+  ) => {
     if (workingJobId) return;
 
-    const librarySongId = `library-${item.jobId}`;
-    const existingSong = songs.find(s => s.id === librarySongId);
-    if (existingSong) {
+    const activeUid = session?.user?.id || sessionUserIdRef.current;
+    if (activeUid) {
+      try {
+        localStorage.setItem(`pitchscribe_active_song_${activeUid}`, item.songId || item.jobId);
+      } catch (_) {}
+    }
+
+    const librarySongId = item.songId ? `song-${item.songId}` : `library-${item.jobId}`;
+    const existingSong = songsRef.current.find(s => s.id === librarySongId || (item.songId && s.songDbId === item.songId) || (item.jobId && s.jobId === item.jobId));
+    const expectedSyncId = existingSong ? (existingSong.songDbId || existingSong.jobId || existingSong.id) : null;
+    const isSyncReady = Boolean(
+      existingSong &&
+      synchronizedPlayer.getCurrentSongId() === expectedSyncId &&
+      (!item.hasOriginalAudio || synchronizedPlayer.hasLoadedAudio())
+    );
+
+    if (existingSong && isSyncReady) {
       setSelectedSongId(existingSong.id);
-      setTranspose(0);
+      setTranspose(existingSong.settings?.transpose ?? 0);
+      setTempoScale(existingSong.settings?.tempoRatio ?? 1.0);
       if (existingSong.tracks && existingSong.tracks.length > 0) {
         setSelectedTrackIds(getDefaultTrackIds(existingSong.tracks));
       }
@@ -2424,7 +2778,11 @@ export default function App() {
       setIsPlaying(false);
       notesScheduledTracker.current.clear();
       synthInstance.silenceAll();
-      setActiveTab('player');
+      synchronizedPlayer.pause();
+      synchronizedPlayer.seek(0);
+      if (!options?.silentRestore) {
+        setActiveTab('player');
+      }
       return;
     }
 
@@ -2433,52 +2791,162 @@ export default function App() {
     setRowError(null);
 
     try {
+      // 1. Always fetch fresh presigned audio URL from R2 when opening a song from My Songs
+      let audioUrl: string | undefined = existingSong?.audioUrl;
+      if (item.songId) {
+        try {
+          const aResp = await authFetch(`/api/songs/${encodeURIComponent(item.songId)}/audio-url`);
+          if (aResp.ok) {
+            const aData = await aResp.json();
+            if (aData.success && aData.audioUrl) {
+              audioUrl = aData.audioUrl;
+            }
+          } else {
+            console.warn(`[Library] /api/songs/${item.songId}/audio-url returned HTTP ${aResp.status}`);
+          }
+        } catch (audioErr: any) {
+          console.warn('[Library] Could not fetch fresh presigned audio URL:', audioErr?.message);
+        }
+      }
+
+      // 2. Fetch MIDI file from Supabase storage or server endpoint
+      let arrayBuffer: ArrayBuffer;
       const { data, error } = await supabase.storage
         .from('midi-files')
         .download(item.storagePath);
 
-      if (error || !data) {
-        throw error || new Error('Download failed');
+      if (!error && data) {
+        arrayBuffer = await data.arrayBuffer();
+      } else {
+        const midRes = await authFetch(`/api/transcribe/midi-file/${encodeURIComponent(item.jobId)}`);
+        if (!midRes.ok) throw new Error('Download failed');
+        arrayBuffer = await midRes.arrayBuffer();
       }
 
-      const arrayBuffer = await data.arrayBuffer();
       const parsed = parseMIDIFile(arrayBuffer, `${item.cleanTitle}.mid`);
 
       const newSong: Song = {
         id: librarySongId,
+        songDbId: item.songId,
+        jobId: item.jobId,
         title: item.cleanTitle,
-        composer: `${parsed.numTracks || 1} ${parsed.numTracks === 1 ? 'Instrument' : 'Instruments'} · Audio to MIDI`,
+        composer: `${parsed.numTracks || 1} ${parsed.numTracks === 1 ? 'Instrument' : 'Instruments'} · ${audioUrl ? 'Original Audio + MIDI' : 'Audio to MIDI'}`,
         difficulty: parsed.notes.length > 200 ? 'Advanced' : 'Intermediate',
         genre: 'Transcribed Score',
         durationMs: parsed.durationMs,
         notes: parsed.notes,
         bpm: parsed.bpm,
+        audioUrl,
         tracks: parsed.tracks.map(t => ({
           id: t.id,
           name: t.name,
           instrument: t.instrument,
           notes: t.notes,
         })),
+        settings: item.settings,
       };
 
-      if (newSong.tracks && newSong.tracks.length > 0) {
-        setSelectedTrackIds(getDefaultTrackIds(newSong.tracks));
+      const defaultTrackIds = newSong.tracks && newSong.tracks.length > 0
+        ? getDefaultTrackIds(newSong.tracks)
+        : [];
+      if (defaultTrackIds.length > 0) {
+        setSelectedTrackIds(defaultTrackIds);
       }
 
-      setSongs(prev => [newSong, ...prev.filter(s => s.id !== newSong.id)]);
+      const notesForSync = defaultTrackIds.length > 0 && newSong.tracks
+        ? newSong.tracks.filter(t => defaultTrackIds.includes(t.id)).flatMap(t => t.notes)
+        : parsed.notes;
+
+      // Load synchronized player with Signalsmith Stretch + master hardware clock
+      await synchronizedPlayer.loadSong({
+        songId: item.songId || item.jobId,
+        audioUrl,
+        midiNotes: notesForSync.length > 0 ? notesForSync : parsed.notes,
+        durationSec: parsed.durationMs / 1000,
+        initialSettings: item.settings,
+      });
+
+      // Restore user settings if present
+      if (item.settings) {
+        if (typeof item.settings.originalAudioVolume === 'number') setOriginalAudioVolume(item.settings.originalAudioVolume);
+        if (typeof item.settings.midiVolume === 'number') setMidiVolume(item.settings.midiVolume);
+        if (typeof item.settings.mutedOriginal === 'boolean') setIsOriginalAudioMuted(item.settings.mutedOriginal);
+        if (typeof item.settings.mutedMidi === 'boolean') setIsMidiMuted(item.settings.mutedMidi);
+        if (typeof item.settings.syncEnabled === 'boolean') setSyncMode(item.settings.syncEnabled ? 'sync' : 'midi-only');
+        if (typeof item.settings.transpose === 'number') setTranspose(item.settings.transpose);
+        if (typeof item.settings.tempoRatio === 'number') setTempoScale(item.settings.tempoRatio);
+      } else {
+        setSyncMode(audioUrl ? 'sync' : 'midi-only');
+      }
+
+      setSongs(prev => [newSong, ...prev.filter(s => s.id !== newSong.id && (!newSong.songDbId || s.songDbId !== newSong.songDbId))]);
       setSelectedSongId(newSong.id);
-      setTranspose(0);
       setCurrentTimeMs(0);
       currentTimeMsRef.current = 0;
       setIsPlaying(false);
       notesScheduledTracker.current.clear();
       synthInstance.silenceAll();
-      setActiveTab('player');
+      if (!options?.silentRestore) {
+        setActiveTab('player');
+      }
     } catch (err: any) {
       console.error('[Library] Open in Studio error:', err?.message);
+      if (!options?.silentRestore) {
+        setRowError({
+          jobId: item.jobId,
+          message: "Couldn't open this song. Please try again.",
+        });
+      }
+    } finally {
+      setWorkingJobId(null);
+      setWorkingAction(null);
+    }
+  };
+
+  useEffect(() => {
+    handleOpenLibraryMidiInStudioRef.current = handleOpenLibraryMidiInStudio;
+  });
+
+  const handleDeleteSong = async (item: LibraryMidiItem) => {
+    if (workingJobId) return;
+    setConfirmDeleteJobId(null);
+    setWorkingJobId(item.jobId);
+    setWorkingAction('delete');
+    setRowError(null);
+
+    try {
+      if (item.songId) {
+        const resp = await authFetch(`/api/songs/${encodeURIComponent(item.songId)}`, {
+          method: 'DELETE',
+        });
+        const data = await resp.json();
+        if (!data.success) {
+          throw new Error(data.error || 'Failed to delete song');
+        }
+      } else {
+        if (item.storagePath) {
+          await supabase.storage.from('midi-files').remove([item.storagePath]);
+        }
+        await supabase.from('midi_files').delete().eq('job_id', item.jobId);
+      }
+
+      const activeUid = session?.user?.id || sessionUserIdRef.current;
+      if (activeUid) {
+        try {
+          const savedRef = localStorage.getItem(`pitchscribe_active_song_${activeUid}`);
+          if (savedRef && (savedRef === item.songId || savedRef === item.jobId)) {
+            localStorage.removeItem(`pitchscribe_active_song_${activeUid}`);
+          }
+        } catch (_) {}
+      }
+
+      setSongs(prev => prev.filter(s => s.songDbId !== item.songId && s.id !== `library-${item.jobId}` && s.jobId !== item.jobId));
+      await fetchLibraryMIDIs();
+    } catch (err: any) {
+      console.error('[Library] Delete error:', err?.message);
       setRowError({
         jobId: item.jobId,
-        message: "Couldn't open your MIDI. Please try again.",
+        message: "Failed to delete song. Please try again.",
       });
     } finally {
       setWorkingJobId(null);
@@ -2645,10 +3113,11 @@ export default function App() {
         setTranscribeProgress(p);
         addDiagnosticLog('info', `[${p.stage.toUpperCase()}] ${p.message}`);
       })
-        .then((result) => {
+        .then(async (result) => {
           localStorage.removeItem('mirelo_active_job_id');
+          localStorage.removeItem('mirelo_active_job_name');
           setActiveJobId(null);
-          applyCompletedTranscription(result, true, savedJobId);
+          await applyCompletedTranscription(result, true, savedJobId);
         })
         .catch((err) => {
           setTranscribeProgress(null);
@@ -2748,8 +3217,12 @@ export default function App() {
     setTranscribeErrorCode(null);
     setTranscribeProgress(null);
 
-    // Revoke previous transcribe audio object URL if present
-    if (transcribeFile?.audioUrl && transcribeFile.audioUrl.startsWith('blob:')) {
+    // Revoke previous transcribe audio object URL if present and no longer used by any loaded song
+    if (
+      transcribeFile?.audioUrl &&
+      transcribeFile.audioUrl.startsWith('blob:') &&
+      !songsRef.current.some(s => s.audioUrl === transcribeFile.audioUrl)
+    ) {
       try {
         URL.revokeObjectURL(transcribeFile.audioUrl);
       } catch (_) {}
@@ -2943,19 +3416,20 @@ export default function App() {
         trimOptions
       );
 
-      if (fileToUpload) {
+      if (transcribeFile.audioUrl && transcribeFile.audioUrl.startsWith('blob:')) {
+        result.audioUrl = transcribeFile.audioUrl;
+      } else if (fileToUpload) {
         try {
           const processedAudioUrl = URL.createObjectURL(fileToUpload);
           result.audioUrl = processedAudioUrl;
           setTranscribeFile(prev => prev ? { ...prev, audioUrl: processedAudioUrl } : null);
         } catch (_) {}
-      } else if (transcribeFile.audioUrl) {
-        result.audioUrl = transcribeFile.audioUrl;
       }
 
       localStorage.removeItem('mirelo_active_job_id');
+      localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
-      applyCompletedTranscription(result, true, createdJobId);
+      await applyCompletedTranscription(result, true, createdJobId);
       fetchCreditBalance();
     } catch (err: any) {
       setTranscribeProgress(null);
@@ -3077,8 +3551,9 @@ export default function App() {
       );
 
       localStorage.removeItem('mirelo_active_job_id');
+      localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
-      applyCompletedTranscription(result, true, targetId);
+      await applyCompletedTranscription(result, true, targetId);
     } catch (err: any) {
       setTranscribeProgress(null);
       const msg = err.message || 'Job recovery failed';
@@ -3370,9 +3845,11 @@ export default function App() {
               </div>
               <button
                 onClick={async () => {
+                  const uid = session?.user?.id;
                   await supabase.auth.signOut();
                   localStorage.removeItem('mirelo_active_job_id');
                   localStorage.removeItem('mirelo_active_job_name');
+                  if (uid) localStorage.removeItem(`pitchscribe_active_song_${uid}`);
                   window.location.reload();
                 }}
                 className="flex items-center gap-3 min-h-[48px] px-3 rounded-md text-left text-sm text-[#c9c4b9] hover:bg-white/[0.04] hover:text-[#f5f2ec] cursor-pointer"
@@ -3705,6 +4182,13 @@ export default function App() {
                           <Plus className="w-4 h-4 sm:w-4.5 sm:h-4.5 text-[#ede8df]" />
                         </button>
                       </div>
+
+                      {(tempoScale < 0.75 || tempoScale > 1.5) && (
+                        <div className="flex items-center gap-1.5 px-1 pt-0.5 text-[11px] font-sans text-[#c5a059]/90 leading-snug">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Outside 75%–150%, audio stretch quality may be reduced.</span>
+                        </div>
+                      )}
                     </div>
 
                   </div>
@@ -3891,25 +4375,135 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Right: Master Volume */}
-                    <div className="flex items-center gap-2">
-                      <button 
-                        onClick={() => setIsMuted(!isMuted)} 
-                        className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                        title={isMuted ? "Unmute" : "Mute"}
+                    {/* Right: Dual Sub-bus Mixer & Sync Controls */}
+                    <div className="flex flex-wrap items-center gap-4 py-1">
+                      {/* Sync Mode Toggle */}
+                      <div className="flex items-center bg-[#0d0d10] border border-white/[0.08] p-0.5 rounded-md">
+                        <button
+                          type="button"
+                          onClick={() => setSyncMode('sync')}
+                          className={`px-2.5 py-1 text-[11px] font-sans font-medium rounded transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                            syncMode === 'sync'
+                              ? 'bg-[#c5a059] text-[#09090b] shadow-sm'
+                              : 'text-[#8a857b] hover:text-[#ede8df]'
+                          }`}
+                          title="Play both original recording and transcribed MIDI simultaneously with zero drift"
+                        >
+                          Sync Audio + MIDI
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSyncMode('midi-only')}
+                          className={`px-2.5 py-1 text-[11px] font-sans font-medium rounded transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                            syncMode === 'midi-only'
+                              ? 'bg-[#c5a059] text-[#09090b] shadow-sm'
+                              : 'text-[#8a857b] hover:text-[#ede8df]'
+                          }`}
+                          title="Mute original recording and play only synthesized MIDI instruments"
+                        >
+                          MIDI Only
+                        </button>
+                      </div>
+
+                      {/* Original Recording Volume */}
+                      <div className={`flex items-center gap-1.5 transition-opacity ${syncMode === 'midi-only' ? 'opacity-40 pointer-events-none' : ''}`}>
+                        <button 
+                          onClick={() => setIsOriginalAudioMuted(!isOriginalAudioMuted)} 
+                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                          title={isOriginalAudioMuted ? "Unmute Original Audio" : "Mute Original Audio"}
+                        >
+                          {isOriginalAudioMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#858076]" />}
+                        </button>
+                        <div className="flex flex-col">
+                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
+                            <span className="whitespace-nowrap shrink-0">Orig Audio</span>
+                            <span className="font-mono tabular-nums text-[9px] text-[#c9c4b9]">
+                              {isOriginalAudioMuted ? 'Muted' : `${Math.round(originalAudioVolume * 100)}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={originalAudioVolume}
+                            disabled={isOriginalAudioMuted || syncMode === 'midi-only'}
+                            onChange={(e) => setOriginalAudioVolume(parseFloat(e.target.value))}
+                            className="w-20 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                            title="Original recording volume"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Transcribed MIDI Volume */}
+                      <div className="flex items-center gap-1.5">
+                        <button 
+                          onClick={() => setIsMidiMuted(!isMidiMuted)} 
+                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                          title={isMidiMuted ? "Unmute Transcribed MIDI" : "Mute Transcribed MIDI"}
+                        >
+                          {isMidiMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#c5a059]" />}
+                        </button>
+                        <div className="flex flex-col">
+                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
+                            <span className="whitespace-nowrap shrink-0">MIDI Synth</span>
+                            <span className="font-mono tabular-nums text-[9px] text-[#c5a059]">
+                              {isMidiMuted ? 'Muted' : `${Math.round(midiVolume * 100)}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={midiVolume}
+                            disabled={isMidiMuted}
+                            onChange={(e) => setMidiVolume(parseFloat(e.target.value))}
+                            className="w-20 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                            title="Transcribed MIDI synthesis volume"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Master Volume */}
+                      <div className="flex items-center gap-1.5 pl-2 border-l border-white/[0.08]">
+                        <button 
+                          onClick={() => setIsMuted(!isMuted)} 
+                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                          title={isMuted ? "Unmute Master" : "Mute Master"}
+                        >
+                          {isMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        </button>
+                        <div className="flex flex-col">
+                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
+                            <span className="whitespace-nowrap shrink-0">Master</span>
+                            <span className="font-mono tabular-nums text-[9px] text-[#ded7c8]">
+                              {isMuted ? 'Muted' : `${Math.round(volume * 100)}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={volume}
+                            disabled={isMuted}
+                            onChange={(e) => setVolume(parseFloat(e.target.value))}
+                            className="w-18 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#ded7c8]"
+                            title="Master audio output"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Technical Specs & Research evaluation modal button */}
+                      <button
+                        type="button"
+                        onClick={() => setIsSyncSpecsOpen(true)}
+                        className="p-1.5 text-[#858076] hover:text-[#c5a059] hover:bg-white/[0.04] rounded transition-colors cursor-pointer"
+                        title="View Audio & MIDI Synchronization Architecture & Evaluation"
                       >
-                        {isMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        <HelpCircle className="w-3.5 h-3.5" />
                       </button>
-                      <input
-                        type="range"
-                        min="0"
-                        max="1"
-                        step="0.05"
-                        value={volume}
-                        disabled={isMuted}
-                        onChange={(e) => setVolume(parseFloat(e.target.value))}
-                        className="w-16 h-1 bg-[#1a1a1f] rounded cursor-pointer"
-                      />
                     </div>
 
                   </div>
@@ -4269,47 +4863,60 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#16161a] rounded-md">
+                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#16161a] rounded-md">
                     <button
                       onClick={() => {
                         setInstrument('grand');
                         if (secondaryInstrument === 'grand') setSecondaryInstrument(null);
                       }}
-                      className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'grand' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
+                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
+                        instrument === 'grand' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
                       }`}
                     >
-                      Grand Piano
+                      Grand
+                    </button>
+                    <button
+                      onClick={() => {
+                        setInstrument('felt');
+                        if (secondaryInstrument === 'felt') setSecondaryInstrument(null);
+                      }}
+                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
+                        instrument === 'felt' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Felt
+                    </button>
+                    <button
+                      onClick={() => {
+                        setInstrument('upright');
+                        if (secondaryInstrument === 'upright') setSecondaryInstrument(null);
+                      }}
+                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
+                        instrument === 'upright' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Upright
                     </button>
                     <button
                       onClick={() => {
                         setInstrument('rhodes');
                         if (secondaryInstrument === 'rhodes') setSecondaryInstrument(null);
                       }}
-                      className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'rhodes' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
+                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
+                        instrument === 'rhodes' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
                       }`}
                     >
-                      Electric Piano
-                    </button>
-                    <button
-                      onClick={() => {
-                        setInstrument('wurlitzer');
-                        if (secondaryInstrument === 'wurlitzer') setSecondaryInstrument(null);
-                      }}
-                      className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'wurlitzer' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm' : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Wurlitzer
+                      Rhodes
                     </button>
                   </div>
                   <div className="text-[10px] text-[#5e5a52] font-sans px-0.5 truncate">
                     {instrument === 'grand'
-                      ? 'Salamander Grand (Yamaha C5) • CC-BY 3.0'
-                      : instrument === 'rhodes'
-                      ? 'FluidR3_GM (Rhodes Mark I) • CC-BY 3.0'
-                      : 'MusyngKite (Wurlitzer 200A) • CC-BY 3.0'}
+                      ? 'Salamander Grand Piano (Yamaha C5) • 3 Velocity Layers'
+                      : instrument === 'felt'
+                      ? 'Upright Piano KW (Acoustic Felt Strip) • 2 Velocity Layers'
+                      : instrument === 'upright'
+                      ? 'Upright Piano KW (simplesoundbank) • 2 Velocity Layers'
+                      : 'Rhodes MKII (Vintage Electric Piano) • 3 Velocity Layers'}
                   </div>
 
                   {/* Dual Instrument Layering */}
@@ -4330,10 +4937,10 @@ export default function App() {
                         <span className="text-[10px] text-[#5e5a52] font-sans">Off</span>
                       )}
                     </div>
-                    <div className="grid grid-cols-4 gap-1 p-1 bg-[#16161a] rounded-md">
+                    <div className="grid grid-cols-5 gap-1 p-1 bg-[#16161a] rounded-md">
                       <button
                         onClick={() => setSecondaryInstrument(null)}
-                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                        className={`py-1 px-1 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
                           secondaryInstrument === null
                             ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm'
                             : 'text-[#858076] hover:text-[#c9c4b9]'
@@ -4345,7 +4952,7 @@ export default function App() {
                         onClick={() => setSecondaryInstrument(secondaryInstrument === 'grand' ? null : 'grand')}
                         disabled={instrument === 'grand'}
                         title={instrument === 'grand' ? 'Already selected as Primary' : 'Layer Grand Piano'}
-                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
                           secondaryInstrument === 'grand'
                             ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
                             : instrument === 'grand'
@@ -4356,10 +4963,38 @@ export default function App() {
                         Grand
                       </button>
                       <button
+                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'felt' ? null : 'felt')}
+                        disabled={instrument === 'felt'}
+                        title={instrument === 'felt' ? 'Already selected as Primary' : 'Layer Felt Piano'}
+                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === 'felt'
+                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : instrument === 'felt'
+                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Felt
+                      </button>
+                      <button
+                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'upright' ? null : 'upright')}
+                        disabled={instrument === 'upright'}
+                        title={instrument === 'upright' ? 'Already selected as Primary' : 'Layer Upright Piano'}
+                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
+                          secondaryInstrument === 'upright'
+                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : instrument === 'upright'
+                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Upright
+                      </button>
+                      <button
                         onClick={() => setSecondaryInstrument(secondaryInstrument === 'rhodes' ? null : 'rhodes')}
                         disabled={instrument === 'rhodes'}
-                        title={instrument === 'rhodes' ? 'Already selected as Primary' : 'Layer Electric Piano'}
-                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                        title={instrument === 'rhodes' ? 'Already selected as Primary' : 'Layer Rhodes EP'}
+                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
                           secondaryInstrument === 'rhodes'
                             ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
                             : instrument === 'rhodes'
@@ -4367,21 +5002,7 @@ export default function App() {
                             : 'text-[#858076] hover:text-[#c9c4b9]'
                         }`}
                       >
-                        EP
-                      </button>
-                      <button
-                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'wurlitzer' ? null : 'wurlitzer')}
-                        disabled={instrument === 'wurlitzer'}
-                        title={instrument === 'wurlitzer' ? 'Already selected as Primary' : 'Layer Wurlitzer'}
-                        className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === 'wurlitzer'
-                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : instrument === 'wurlitzer'
-                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Wurlitzer
+                        Rhodes
                       </button>
                     </div>
 
@@ -4390,13 +5011,13 @@ export default function App() {
                       <div className="flex flex-col gap-1 p-2 bg-[#121216] rounded border border-[#c5a059]/20 mt-0.5">
                         <div className="flex justify-between items-center text-[10px] font-sans">
                           <span className="text-[#858076]">Layer Volume Balance</span>
-                          <span className="text-[#d8ba7f] font-mono font-medium">
-                            {Math.round((1 - layerBalance) * 100)}% {instrument === 'grand' ? 'Piano' : instrument === 'rhodes' ? 'EP' : 'Wurli'} / {Math.round(layerBalance * 100)}% {secondaryInstrument === 'grand' ? 'Piano' : secondaryInstrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          <span className="text-[#d8ba7f] font-mono font-medium capitalize">
+                            {Math.round((1 - layerBalance) * 100)}% {instrument} / {Math.round(layerBalance * 100)}% {secondaryInstrument}
                           </span>
                         </div>
                         <div className="flex items-center gap-2 pt-0.5">
-                          <span className="text-[10px] text-[#787369] font-sans w-9 text-left truncate">
-                            {instrument === 'grand' ? 'Piano' : instrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          <span className="text-[10px] text-[#787369] font-sans w-11 text-left truncate capitalize">
+                            {instrument}
                           </span>
                           <input
                             type="range"
@@ -4407,8 +5028,8 @@ export default function App() {
                             onChange={(e) => setLayerBalance(parseFloat(e.target.value))}
                             className="flex-1 h-1.5 bg-[#22222a] rounded-lg appearance-none cursor-pointer accent-[#c5a059]"
                           />
-                          <span className="text-[10px] text-[#787369] font-sans w-9 text-right truncate">
-                            {secondaryInstrument === 'grand' ? 'Piano' : secondaryInstrument === 'rhodes' ? 'EP' : 'Wurli'}
+                          <span className="text-[10px] text-[#787369] font-sans w-11 text-right truncate capitalize">
+                            {secondaryInstrument}
                           </span>
                         </div>
                       </div>
@@ -4416,47 +5037,214 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Acoustic Controls: Sustain & Release */}
-                <div className="grid grid-cols-2 gap-2.5">
-                  {/* Sustain Pedal Toggle */}
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex justify-between items-center text-xs font-sans">
-                      <span className="text-[#a8a398]">Sustain</span>
-                      <span className="text-[10px] text-[#635f56]">Space</span>
-                    </div>
-                    <button
-                      onClick={() => setSustain(!sustain)}
-                      className={`py-1.5 px-2.5 text-xs font-sans rounded border transition-all cursor-pointer flex items-center justify-between ${
-                        sustain
-                          ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                          : 'bg-[#16161a] border-white/[0.06] text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      <span>Pedal</span>
-                      <span className={`text-[10px] px-1.5 py-0.2 rounded font-sans uppercase tracking-wider font-semibold ${
-                        sustain ? 'bg-[#c5a059]/30 text-[#d8ba7f]' : 'bg-white/[0.05] text-[#6b675e]'
-                      }`}>
-                        {sustain ? 'ON' : 'OFF'}
+                {/* PIANO DYNAMICS & SOFTNESS CALIBRATION */}
+                <div className="flex flex-col gap-2.5 p-2.5 bg-[#141418] rounded-lg border border-[#c5a059]/20 shadow-sm">
+                  {/* Section Title & Real-time A/B Testing Switch */}
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
+                        <span className="text-xs font-sans font-medium text-[#f5f2ec]">Dynamics & Softness Calibration</span>
+                      </div>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-[#c5a059]/15 text-[#d8ba7f] border border-[#c5a059]/30">
+                        {calibrationEnabled ? 'A: Calibrated' : 'B: Original Bypass'}
                       </span>
-                    </button>
+                    </div>
+
+                    {/* A/B Testing Button Bar */}
+                    <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#0e0e12] rounded border border-white/[0.04]">
+                      <button
+                        onClick={() => setCalibrationEnabled(true)}
+                        className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                          calibrationEnabled
+                            ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-[#c5a059]/40'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                        title="Calibrated velocity curve (25+80*(v/127)^0.7), smooth amplitude, and 20ms pre-delay reverb"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#a3d99b]" />
+                        <span>A: Calibrated</span>
+                      </button>
+                      <button
+                        onClick={() => setCalibrationEnabled(false)}
+                        className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                          !calibrationEnabled
+                            ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.15]'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                        title="Bypass all calibration and use original raw MIDI velocities with 0ms pre-delay"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#858076]" />
+                        <span>B: Original Engine</span>
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Release Duration Slider */}
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex justify-between items-center text-xs font-sans">
-                      <span className="text-[#a8a398]">Release</span>
-                      <span className="text-[#f5f2ec] font-tabular">{release.toFixed(1)}s</span>
+                  {/* 4 Playback Calibration Presets */}
+                  <div className="flex flex-col gap-1.5 pt-1 border-t border-white/[0.04]">
+                    <div className="flex justify-between items-center text-[11px] font-sans">
+                      <span className="text-[#a8a398]">Acoustic Preset</span>
+                      <span className="text-[10px] text-[#787369] font-mono">
+                        {CALIBRATION_PRESETS[calibrationPreset].tagline}
+                      </span>
                     </div>
-                    <div className="h-[31px] flex items-center px-2 bg-[#16161a] rounded border border-white/[0.06]">
+                    <div className="grid grid-cols-4 gap-1">
+                      {(['natural', 'soft', 'warm', 'concert'] as CalibrationPresetId[]).map((pid) => {
+                        const p = CALIBRATION_PRESETS[pid];
+                        const isSelected = calibrationPreset === pid;
+                        return (
+                          <button
+                            key={pid}
+                            disabled={!calibrationEnabled}
+                            onClick={() => setCalibrationPreset(pid)}
+                            className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                              isSelected && calibrationEnabled
+                                ? 'bg-[#c5a059]/20 border border-[#c5a059]/50 text-[#f5f2ec] font-medium shadow-sm'
+                                : !calibrationEnabled
+                                ? 'text-[#44423d] cursor-not-allowed opacity-40 bg-[#16161a]'
+                                : 'bg-[#16161a] text-[#858076] hover:text-[#c9c4b9] border border-white/[0.04]'
+                            }`}
+                          >
+                            {p.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="text-[10px] text-[#787369] font-sans leading-tight px-0.5">
+                      {CALIBRATION_PRESETS[calibrationPreset].description}
+                    </div>
+                  </div>
+
+                  {/* Real-time Dynamic Softness & Layer Monitor */}
+                  <div className="p-2 bg-[#0d0d10] rounded border border-white/[0.04] flex flex-col gap-1">
+                    <div className="flex justify-between items-center text-[10px] font-sans text-[#787369]">
+                      <span>Dynamics & Layer Monitor</span>
+                      <span className="font-mono text-[#a3d99b]">
+                        {calibrationEnabled ? 'Curve Active' : 'Raw 1:1 Bypass'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 pt-0.5 text-center text-[10px] font-mono">
+                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
+                        <span className="text-[#635f56] block text-[9px]">Input Vel</span>
+                        <span className="text-[#c9c4b9] font-medium">
+                          {lastDynamicEvent ? lastDynamicEvent.rawVelocity : '75'}
+                        </span>
+                      </div>
+                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
+                        <span className="text-[#635f56] block text-[9px]">Output Vel</span>
+                        <span className="text-[#d8ba7f] font-medium">
+                          {lastDynamicEvent ? lastDynamicEvent.outputVelocity : (calibrationEnabled ? '79' : '75')}
+                        </span>
+                      </div>
+                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
+                        <span className="text-[#635f56] block text-[9px]">Layer</span>
+                        <span className={`font-semibold uppercase ${
+                          (lastDynamicEvent?.layer || 'medium') === 'hard'
+                            ? 'text-[#f87171]'
+                            : (lastDynamicEvent?.layer || 'medium') === 'medium'
+                            ? 'text-[#a3d99b]'
+                            : 'text-[#60a5fa]'
+                        }`}>
+                          {lastDynamicEvent ? lastDynamicEvent.layer : 'medium'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Hardware MIDI Keyboard Curve Toggle */}
+                  <div className="flex items-center justify-between pt-1 border-t border-white/[0.04]">
+                    <span className="text-[10px] text-[#787369] font-sans">
+                      Apply curve to external MIDI keyboard
+                    </span>
+                    <button
+                      onClick={() => setMidiKeyboardCurve(!midiKeyboardCurve)}
+                      className={`text-[10px] px-2 py-0.5 rounded font-sans transition-all cursor-pointer ${
+                        midiKeyboardCurve
+                          ? 'bg-[#c5a059]/25 text-[#d8ba7f] border border-[#c5a059]/40 font-medium'
+                          : 'bg-white/[0.04] text-[#635f56] hover:text-[#858076]'
+                      }`}
+                    >
+                      {midiKeyboardCurve ? 'ON (Softened)' : 'OFF (1:1 Touch)'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Acoustic Controls: Sustain, Release & Calibrated Reverb */}
+                <div className="flex flex-col gap-2.5">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {/* Sustain Pedal Toggle */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex justify-between items-center text-xs font-sans">
+                        <span className="text-[#a8a398]">Sustain Pedal</span>
+                        <span className="text-[10px] text-[#635f56]">CC64 / Space</span>
+                      </div>
+                      <button
+                        onClick={() => setSustain(!sustain)}
+                        className={`py-1.5 px-2.5 text-xs font-sans rounded border transition-all cursor-pointer flex items-center justify-between ${
+                          sustain
+                            ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                            : 'bg-[#16161a] border-white/[0.06] text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        <span>Damper</span>
+                        <span className={`text-[10px] px-1.5 py-0.2 rounded font-sans uppercase tracking-wider font-semibold ${
+                          sustain ? 'bg-[#c5a059]/30 text-[#d8ba7f]' : 'bg-white/[0.05] text-[#6b675e]'
+                        }`}>
+                          {sustain ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Release Duration Slider */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex justify-between items-center text-xs font-sans">
+                        <span className="text-[#a8a398]">Release Decay</span>
+                        <span className="text-[#f5f2ec] font-tabular">{release.toFixed(1)}s</span>
+                      </div>
+                      <div className="h-[31px] flex items-center px-2 bg-[#16161a] rounded border border-white/[0.06]">
+                        <input
+                          type="range"
+                          min="0.2"
+                          max="3.0"
+                          step="0.1"
+                          value={release}
+                          onChange={(e) => setRelease(parseFloat(e.target.value))}
+                          className="w-full h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Calibrated Room Reverb: 20% Wet, 100% Dry, 20ms Pre-delay */}
+                  <div className="flex flex-col gap-1.5 p-2 bg-[#16161a] rounded border border-white/[0.06]">
+                    <div className="flex justify-between items-center text-xs font-sans">
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
+                        <span className="text-[#a8a398]">Convolution Reverb</span>
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-xs">
+                        <span className="text-[10px] text-[#787369]">
+                          Pre-delay: <strong className="text-[#d8ba7f]">{calibrationEnabled ? `${preDelayMs}ms` : '0ms'}</strong>
+                        </span>
+                        <span className="text-[#d8ba7f] font-medium">{Math.round(reverbWet * 100)}% wet</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <span className="text-[10px] text-[#635f56] font-sans">Dry (100%)</span>
                       <input
                         type="range"
-                        min="0.2"
-                        max="3.0"
-                        step="0.1"
-                        value={release}
-                        onChange={(e) => setRelease(parseFloat(e.target.value))}
-                        className="w-full h-1 bg-[#1a1a1f] rounded cursor-pointer"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={reverbWet}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setReverbWet(val);
+                          synthInstance.setReverbWet(val);
+                        }}
+                        className="flex-1 h-1 bg-[#22222a] rounded cursor-pointer accent-[#c5a059]"
                       />
+                      <span className="text-[10px] text-[#c5a059] font-sans">Wet ({Math.round(reverbWet * 100)}%)</span>
                     </div>
                   </div>
                 </div>
@@ -5768,18 +6556,18 @@ export default function App() {
               </div>
             )}
 
-              {/* Section: Your MIDIs */}
+              {/* Section: My Songs & MIDIs */}
               <div id="your-midis" className="bg-[#111114] border border-white/[0.06] p-5 sm:p-6 rounded-lg flex flex-col gap-4 shadow-lg w-full">
                 <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
                   <div className="flex items-center gap-2.5">
                     <Music className="w-4 h-4 text-[#c5a059]" />
                     <h3 className="font-editorial text-xl sm:text-2xl text-[#f5f2ec] font-normal tracking-wide">
-                      Your MIDIs
+                      My Songs
                     </h3>
                   </div>
                   {!isLibraryLoading && !libraryError && libraryItems.length > 0 && (
-                    <span className="text-xs text-[#787369] font-sans font-tabular">
-                      {libraryItems.length} {libraryItems.length === 1 ? 'file' : 'files'}
+                    <span className="text-xs text-[#787369] font-sans tabular-nums">
+                      {libraryItems.length} {libraryItems.length === 1 ? 'song' : 'songs'}
                     </span>
                   )}
                 </div>
@@ -5803,7 +6591,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => fetchLibraryMIDIs()}
-                      className="px-4 py-2 min-h-[44px] bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.1] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans rounded-md transition-all cursor-pointer flex items-center gap-2"
+                      className="px-4 py-2 min-h-[44px] bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.1] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans rounded-md transition-all cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <RotateCcw className="w-3.5 h-3.5 text-[#c5a059]" />
                       <span>Retry</span>
@@ -5812,10 +6600,10 @@ export default function App() {
                 ) : libraryItems.length === 0 ? (
                   /* Empty state */
                   <div className="py-8 text-center flex flex-col items-center justify-center gap-1 text-xs text-[#787369] font-sans">
-                    <p className="text-[#a8a398]">Your MIDIs will appear here.</p>
+                    <p className="text-[#a8a398]">Your saved songs and MIDI transcriptions will appear here.</p>
                   </div>
                 ) : (
-                  /* MIDIs List */
+                  /* Songs & MIDIs List */
                   <div className="flex flex-col divide-y divide-white/[0.04]">
                     {libraryItems.map((item) => {
                       const isThisRowWorking = workingJobId === item.jobId;
@@ -5823,24 +6611,22 @@ export default function App() {
 
                       return (
                         <div
-                          key={item.jobId}
+                          key={item.songId || item.jobId}
                           className="py-3 px-1 min-h-[44px] flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors rounded"
                         >
                           <div className="flex flex-col gap-1 min-w-0 flex-1">
                             <span className="font-editorial text-base text-[#ede8df] truncate" title={item.cleanTitle}>
                               {item.cleanTitle}
                             </span>
-                            <span className="text-xs text-[#787369] font-sans font-tabular">
+                            <span className="text-xs text-[#787369] font-sans tabular-nums">
                               {(() => {
-                                const parts: string[] = [`${item.noteCount} notes`];
-                                if (item.tempoBpm) {
-                                  parts.push(`${item.tempoBpm} BPM`);
-                                }
+                                const parts: string[] = [];
+                                if (item.noteCount) parts.push(`${item.noteCount} notes`);
+                                if (item.tempoBpm) parts.push(`${item.tempoBpm} BPM`);
                                 parts.push(formatAudioDuration(item.audioSeconds));
+                                parts.push(item.hasOriginalAudio ? 'Audio + MIDI' : 'MIDI Only');
                                 const dateStr = formatCompletedDate(item.completedAt);
-                                if (dateStr) {
-                                  parts.push(dateStr);
-                                }
+                                if (dateStr) parts.push(dateStr);
                                 return parts.join(' · ');
                               })()}
                             </span>
@@ -5856,7 +6642,7 @@ export default function App() {
                               type="button"
                               onClick={() => handleOpenLibraryMidiInStudio(item)}
                               disabled={isAnyRowWorking}
-                              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold rounded shadow transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold rounded shadow transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                             >
                               {isThisRowWorking && workingAction === 'open' ? (
                                 <>
@@ -5875,7 +6661,7 @@ export default function App() {
                               type="button"
                               onClick={() => handleDownloadLibraryMidi(item)}
                               disabled={isAnyRowWorking}
-                              className="flex-1 sm:flex-initial min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans font-medium rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                              className="flex-1 sm:flex-initial min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans font-medium rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                               title="Download MIDI (.mid file)"
                             >
                               {isThisRowWorking && workingAction === 'download' ? (
@@ -5890,6 +6676,42 @@ export default function App() {
                                 </>
                               )}
                             </button>
+
+                            {confirmDeleteJobId === item.jobId ? (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteSong(item)}
+                                  disabled={isAnyRowWorking}
+                                  className="min-h-[44px] px-3 py-2 bg-[#c45258] hover:bg-[#d8646a] text-white text-xs font-sans font-semibold rounded transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                                >
+                                  Confirm Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteJobId(null)}
+                                  disabled={isAnyRowWorking}
+                                  className="min-h-[44px] px-2.5 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#a8a398] hover:text-[#ede8df] text-xs font-sans rounded transition-all cursor-pointer whitespace-nowrap shrink-0"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteJobId(item.jobId)}
+                                disabled={isAnyRowWorking}
+                                className="min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#2a181c] border border-white/[0.08] hover:border-[#c45258]/40 text-[#8a857b] hover:text-[#e06c75] text-xs font-sans rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shrink-0"
+                                title="Delete song permanently (removes R2 audio & MIDI)"
+                                aria-label={`Delete ${item.cleanTitle}`}
+                              >
+                                {isThisRowWorking && workingAction === 'delete' ? (
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#e06c75]" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -5990,6 +6812,66 @@ export default function App() {
         initialSlug={legalSlug}
         onClose={() => setIsLegalOpen(false)}
       />
+
+      {/* Audio & MIDI Synchronization Specs & Pitch/Tempo Architecture Modal */}
+      {isSyncSpecsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#111114] border border-white/[0.08] rounded-lg max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 shadow-2xl flex flex-col gap-5">
+            <div className="flex items-start justify-between border-b border-white/[0.06] pb-4">
+              <div>
+                <h3 className="font-editorial text-2xl text-[#f5f2ec] font-normal">
+                  Synchronized Audio &amp; MIDI Architecture
+                </h3>
+                <p className="text-xs text-[#8a857b] font-sans mt-1">
+                  Master hardware clock specification and DSP time/pitch evaluation
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSyncSpecsOpen(false)}
+                className="p-2 text-[#8a857b] hover:text-[#f5f2ec] rounded-md transition-colors cursor-pointer"
+                aria-label="Close specifications"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-4 text-xs font-sans text-[#c9c4b9] leading-relaxed">
+              <div className="bg-[#0d0d10] border border-white/[0.05] rounded-md p-4 flex flex-col gap-1.5">
+                <h4 className="text-sm font-medium text-[#ede8df]">Active Master Clock &amp; Signalsmith Stretch DSP</h4>
+                <p>
+                  Original R2 recordings route through a dedicated{' '}
+                  <code className="text-[#c5a059] font-mono">SignalsmithStretch</code> WASM AudioWorklet instance into{' '}
+                  <code className="text-[#c5a059] font-mono">OriginalAudioGainNode</code> (default 100%), while synthesized MIDI routes into{' '}
+                  <code className="text-[#c5a059] font-mono">MidiGainNode</code> (default 30%). Both share a single hardware clock anchored to{' '}
+                  <code className="text-[#c5a059] font-mono">AudioContext.currentTime</code> with explicit{' '}
+                  <code className="text-[#c5a059] font-mono">stretch.latency()</code> compensation.
+                </p>
+                <p className="text-[#8a857b]">
+                  Active adapter disclosure: {synchronizedPlayer.processor.getCapabilities().artifactsDisclosed}
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2.5">
+                <h4 className="text-sm font-medium text-[#ede8df]">Audio Pitch &amp; Tempo Engine Evaluation</h4>
+                <div className="divide-y divide-white/[0.05] border border-white/[0.06] rounded-md bg-[#0d0d10]">
+                  {Object.values(AUDIO_PROCESSOR_RESEARCH).map((item) => (
+                    <div key={item.name} className="p-3.5 flex flex-col gap-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-[#ede8df]">{item.name}</span>
+                        <span className="text-[11px] text-[#c5a059] font-mono">{item.licensing}</span>
+                      </div>
+                      <p className="text-[#a8a398]"><strong className="text-[#ede8df]">Strengths:</strong> {item.pros}</p>
+                      <p className="text-[#a8a398]"><strong className="text-[#ede8df]">Limitations:</strong> {item.cons}</p>
+                      <p className="text-[#8a857b]">Safari / WebKit: {item.safariStatus}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import cors, { CorsOptions } from 'cors';
+import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -56,8 +57,21 @@ import { handleWhopWebhook } from './server/whopWebhook.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function getServerPort(): number {
+  const portArgIndex = process.argv.indexOf('--port');
+  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
+    const p = parseInt(process.argv[portArgIndex + 1], 10);
+    if (!isNaN(p) && p > 0) return p;
+  }
+  if (process.env.PORT && process.env.PORT !== '8080') {
+    const p = parseInt(process.env.PORT, 10);
+    if (!isNaN(p) && p > 0) return p;
+  }
+  return 3000;
+}
+
+const PORT = getServerPort();
 const app = express();
-const PORT = parseInt(process.env.PORT || '3000', 10);
 
 // Allowed origins configuration
 const allowedOrigins = [
@@ -463,12 +477,75 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     return;
   }
 
-  console.log(`[Server:Submit] Created transcription job ${started.jobId} for "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB, ${seconds.toFixed(1)}s, ${started.cost} credits). Responding immediately.`);
+  console.log(`[Server:Submit] Created transcription job ${started.jobId} for "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB, ${seconds.toFixed(1)}s, ${started.cost} credits).`);
 
-  // Respond to client immediately with internal job id and status 'uploading'
+  // Generate unique song ID and persist original audio to Cloudflare R2
+  const songId = crypto.randomUUID();
+  const audioExt = (path.extname(processedName) || path.extname(originalFilename) || '.mp3').replace('.', '') || 'mp3';
+  const objectKey = `users/${userId}/songs/${songId}/original.${audioExt}`;
+
+  let r2KeyStored: string | null = null;
+  const r2 = getR2Client();
+  if (r2) {
+    try {
+      await r2.send(new PutObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+        Key: objectKey,
+        Body: processedBuffer,
+        ContentType: processedMime,
+      }));
+      r2KeyStored = objectKey;
+      console.log(`[Server:R2] Persisted original audio to R2: "${objectKey}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
+    } catch (r2Err: any) {
+      console.error(`[Server:R2] Failed to save original audio to R2:`, r2Err?.message);
+    }
+  } else {
+    console.warn(`[Server:R2] R2 client unavailable (missing R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY). Song ${songId} saved without original audio.`);
+  }
+
+  // Create persistent song row in Supabase songs table
+  const supabase = getSupabaseAdmin();
+  const cleanTitle = originalFilename.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
+  let persistedSongId: string | null = null;
+  if (supabase) {
+    try {
+      const { error: songInsertErr } = await supabase.from('songs').insert({
+        id: songId,
+        user_id: userId,
+        job_id: started.jobId,
+        title: cleanTitle,
+        original_audio_object_key: r2KeyStored,
+        original_filename: originalFilename,
+        duration_seconds: seconds,
+        settings: {
+          originalAudioVolume: 1.0,
+          midiVolume: 0.3,
+          syncEnabled: true,
+          transpose: 0,
+          tempoRatio: 1.0,
+          mutedOriginal: false,
+          mutedMidi: false,
+        },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      if (songInsertErr) {
+        console.error(`[Server:Songs] Failed to insert songs row for song ${songId} (job ${started.jobId}):`, songInsertErr.message, songInsertErr.details || '', songInsertErr.hint || '');
+      } else {
+        persistedSongId = songId;
+        console.log(`[Server:Songs] Created song ${songId} for user ${userId} (job ${started.jobId}, hasAudio=${Boolean(r2KeyStored)})`);
+      }
+    } catch (songDbErr: any) {
+      console.error(`[Server:Songs] Exception inserting songs row:`, songDbErr?.message);
+    }
+  }
+
+  // Respond to client immediately with internal job id, song id, and status 'uploading'
   res.json({
     success: true,
     jobId: started.jobId,
+    songId: persistedSongId,
+    hasOriginalAudio: Boolean(r2KeyStored),
     status: 'uploading',
     fileName: processedName,
     audioDurationSeconds: seconds,
@@ -642,9 +719,29 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       }
 
       if (updatedJob?.status === 'succeeded') {
+        let linkedSongId: string | null = null;
+        let hasOriginalAudio = false;
+        const sb = getSupabaseAdmin();
+        if (sb) {
+          try {
+            const { data: songRow } = await sb
+              .from('songs')
+              .select('id, original_audio_object_key')
+              .eq('job_id', job.id)
+              .eq('user_id', userId)
+              .maybeSingle();
+            if (songRow) {
+              linkedSongId = songRow.id;
+              hasOriginalAudio = Boolean(songRow.original_audio_object_key);
+            }
+          } catch (_) {}
+        }
+
         res.json({
           success: true,
           jobId: statusResult.jobId || jobId,
+          songId: linkedSongId,
+          hasOriginalAudio,
           status: 'succeeded',
           progress: 100,
           message: statusResult.message || '',
@@ -657,9 +754,30 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       }
     }
 
+    let linkedSongId: string | null = null;
+    let hasOriginalAudio = false;
+    if (statusResult.status === 'succeeded') {
+      const sb = getSupabaseAdmin();
+      if (sb) {
+        try {
+          const { data: songRow } = await sb
+            .from('songs')
+            .select('id, original_audio_object_key')
+            .eq('job_id', job.id)
+            .eq('user_id', userId)
+            .maybeSingle();
+          if (songRow) {
+            linkedSongId = songRow.id;
+            hasOriginalAudio = Boolean(songRow.original_audio_object_key);
+          }
+        } catch (_) {}
+      }
+    }
+
     res.json({
       success: true,
       jobId: statusResult.jobId || jobId,
+      ...(linkedSongId ? { songId: linkedSongId, hasOriginalAudio } : {}),
       status: statusResult.status,
       progress: statusResult.progress ?? (statusResult.status === 'succeeded' ? 100 : 50),
       message: statusResult.message || '',
@@ -948,6 +1066,318 @@ app.post('/api/transcribe/sample', requireUser, (_req: Request, res: Response) =
   });
 });
 
+// ==========================================
+// PERSISTENT SONGS & AUDIO STORAGE ENDPOINTS
+// ==========================================
+
+// 5a. List user's persistent songs
+app.get('/api/songs', requireUser, async (_req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: songsData, error: songsErr } = await supabase
+      .from('songs')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (songsErr) {
+      console.error('[Server:Songs] Error fetching songs:', songsErr.message);
+      res.status(500).json({ success: false, error: "We couldn't load your songs." });
+      return;
+    }
+
+    const songsList = songsData || [];
+    const jobIds = songsList.map((s: any) => s.job_id).filter(Boolean);
+    const midiByJob = new Map<string, any>();
+
+    if (jobIds.length > 0) {
+      const { data: midiData } = await supabase
+        .from('midi_files')
+        .select('job_id, storage_path, size_bytes, note_count')
+        .in('job_id', jobIds);
+      (midiData || []).forEach((m: any) => midiByJob.set(m.job_id, m));
+    }
+
+    const songs = songsList.map((s: any) => {
+      const midi = midiByJob.get(s.job_id);
+      return {
+        id: s.id,
+        jobId: s.job_id,
+        title: s.title,
+        durationSeconds: Number(s.duration_seconds) || 0,
+        originalFilename: s.original_filename,
+        hasOriginalAudio: Boolean(s.original_audio_object_key),
+        hasMidi: Boolean(midi),
+        noteCount: midi?.note_count || null,
+        midiStoragePath: midi?.storage_path || null,
+        settings: s.settings || {},
+        createdAt: s.created_at,
+        updatedAt: s.updated_at,
+      };
+    });
+
+    res.json({ success: true, songs });
+  } catch (err: any) {
+    console.error('[Server:Songs] Exception fetching songs:', err?.message);
+    res.status(500).json({ success: false, error: "We couldn't load your songs." });
+  }
+});
+
+// 5b. Get single song metadata
+app.get('/api/songs/:id', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const songId = req.params.id;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: song, error } = await supabase
+      .from('songs')
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (error || !song) {
+      res.status(404).json({ success: false, error: 'Song not found.' });
+      return;
+    }
+
+    if (song.user_id !== userId) {
+      res.status(403).json({ success: false, error: 'Access denied.' });
+      return;
+    }
+
+    let midi = null;
+    if (song.job_id) {
+      const { data: midiData } = await supabase
+        .from('midi_files')
+        .select('*')
+        .eq('job_id', song.job_id)
+        .maybeSingle();
+      midi = midiData;
+    }
+
+    res.json({
+      success: true,
+      song: {
+        id: song.id,
+        jobId: song.job_id,
+        title: song.title,
+        durationSeconds: Number(song.duration_seconds) || 0,
+        originalFilename: song.original_filename,
+        hasOriginalAudio: Boolean(song.original_audio_object_key),
+        settings: song.settings || {},
+        createdAt: song.created_at,
+        updatedAt: song.updated_at,
+        midi,
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Error fetching song.' });
+  }
+});
+
+// 5c. Get fresh presigned URL for song's original audio from Cloudflare R2 (max 60 min expiry)
+app.get('/api/songs/:id/audio-url', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const songId = req.params.id;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: song, error } = await supabase
+      .from('songs')
+      .select('user_id, original_audio_object_key, original_filename')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (error || !song) {
+      res.status(404).json({ success: false, error: 'Song not found.' });
+      return;
+    }
+
+    if (song.user_id !== userId) {
+      res.status(403).json({ success: false, error: 'Access denied.' });
+      return;
+    }
+
+    if (!song.original_audio_object_key) {
+      res.status(404).json({ success: false, error: 'No original audio recording found for this song.' });
+      return;
+    }
+
+    const r2 = getR2Client();
+    if (!r2) {
+      res.status(503).json({ success: false, error: 'Cloudflare R2 storage service unavailable.' });
+      return;
+    }
+
+    const command = new GetObjectCommand({
+      Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+      Key: song.original_audio_object_key,
+    });
+
+    // 3600 seconds = 60 minutes expiry maximum
+    const audioUrl = await getSignedUrl(r2, command, { expiresIn: 3600 });
+
+    res.json({
+      success: true,
+      audioUrl,
+      expiresIn: 3600,
+      objectKey: song.original_audio_object_key,
+      filename: song.original_filename,
+    });
+  } catch (err: any) {
+    console.error('[Server:AudioUrl] Error generating audio URL:', err?.message);
+    res.status(500).json({ success: false, error: 'Failed to generate audio playback URL.' });
+  }
+});
+
+// 5d. Persist playback settings (volume, sync, transpose, tempo) in songs.settings JSONB
+app.put('/api/songs/:id/settings', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const songId = req.params.id;
+  const { settings } = req.body || {};
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: existing, error: findErr } = await supabase
+      .from('songs')
+      .select('user_id, settings')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (findErr || !existing) {
+      res.status(404).json({ success: false, error: 'Song not found.' });
+      return;
+    }
+
+    if (existing.user_id !== userId) {
+      res.status(403).json({ success: false, error: 'Access denied.' });
+      return;
+    }
+
+    const mergedSettings = { ...(existing.settings || {}), ...(settings || {}) };
+    const { error: updateErr } = await supabase
+      .from('songs')
+      .update({
+        settings: mergedSettings,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', songId);
+
+    if (updateErr) {
+      res.status(500).json({ success: false, error: 'Failed to update song settings.' });
+      return;
+    }
+
+    res.json({ success: true, settings: mergedSettings });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Error updating settings.' });
+  }
+});
+
+// 5e. Delete song (removes R2 audio object, Supabase midi file, and database records)
+app.delete('/api/songs/:id', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const songId = req.params.id;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: song, error: findErr } = await supabase
+      .from('songs')
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (findErr || !song) {
+      res.status(404).json({ success: false, error: 'Song not found.' });
+      return;
+    }
+
+    if (song.user_id !== userId) {
+      res.status(403).json({ success: false, error: 'Access denied.' });
+      return;
+    }
+
+    // 1. Delete original audio object from Cloudflare R2 if present
+    if (song.original_audio_object_key) {
+      const r2 = getR2Client();
+      if (r2) {
+        try {
+          await r2.send(new DeleteObjectCommand({
+            Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
+            Key: song.original_audio_object_key,
+          }));
+          console.log(`[Server:DeleteSong] Deleted R2 object ${song.original_audio_object_key}`);
+        } catch (r2Err: any) {
+          console.warn(`[Server:DeleteSong] R2 object deletion warning for ${song.original_audio_object_key}:`, r2Err?.message);
+        }
+      }
+    }
+
+    // 2. Delete MIDI file from Supabase storage and midi_files table if job_id exists
+    if (song.job_id) {
+      try {
+        const { data: midiRow } = await supabase
+          .from('midi_files')
+          .select('storage_path')
+          .eq('job_id', song.job_id)
+          .maybeSingle();
+
+        if (midiRow?.storage_path) {
+          await supabase.storage
+            .from('midi-files')
+            .remove([midiRow.storage_path]);
+        }
+
+        await supabase
+          .from('midi_files')
+          .delete()
+          .eq('job_id', song.job_id);
+      } catch (midiDelErr: any) {
+        console.warn(`[Server:DeleteSong] MIDI cleanup warning:`, midiDelErr?.message);
+      }
+    }
+
+    // 3. Delete song row from songs table
+    const { error: delErr } = await supabase
+      .from('songs')
+      .delete()
+      .eq('id', songId);
+
+    if (delErr) {
+      res.status(500).json({ success: false, error: 'Failed to delete song record.' });
+      return;
+    }
+
+    res.json({ success: true, message: 'Song and associated audio/MIDI deleted successfully.' });
+  } catch (err: any) {
+    console.error('[Server:DeleteSong] Error:', err?.message);
+    res.status(500).json({ success: false, error: 'Failed to delete song.' });
+  }
+});
+
 // Explicit 404 JSON handler for /api/* to ensure API calls never fall through to HTML SPA router
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({
@@ -1006,7 +1436,7 @@ async function startServer() {
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
+  const port = PORT;
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server running on ${port}`);
     console.log('ffmpeg binary found:', Boolean(ffmpegPath && fs.existsSync(ffmpegPath as string)));

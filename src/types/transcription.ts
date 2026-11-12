@@ -77,6 +77,7 @@ export interface NormalizedTranscription {
   metadata?: {
     model?: string;
     jobId?: string;
+    songId?: string;
     confidence?: number;
     notesCount?: number;
     chordsCount?: number;

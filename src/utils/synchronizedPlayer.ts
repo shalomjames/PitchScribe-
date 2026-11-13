@@ -129,50 +129,21 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 }
 
 /**
- * Connects any native Web Audio source node (Signalsmith AudioWorkletNode or fallback AudioBufferSourceNode)
- * cleanly to the end-to-end audio graph:
- *   SourceNode -> originalAudioGainNode -> masterGain -> AudioContext.destination
+ * Connects any native Web Audio source node to a target AudioNode destination cleanly.
  */
-function connectSourceToOriginalBus(ctx: AudioContext, sourceNode: AudioNode): boolean {
-  const gainNode = synthInstance.getOriginalAudioGainNode();
-  const masterGain = synthInstance.getMasterGain();
-
-  if (gainNode) {
-    // Ensure originalAudioGainNode -> masterGain -> destination wiring is intact
-    if (masterGain) {
-      try {
-        gainNode.connect(masterGain);
-      } catch (_) {}
-    }
-
-    const nativeGain = ((gainNode as any).input || gainNode) as AudioNode;
-    try {
-      sourceNode.connect(nativeGain);
-      return true;
-    } catch (nativeErr) {
-      try {
-        Tone.connect(sourceNode, gainNode);
-        return true;
-      } catch (toneErr) {
-        console.warn('[SynchronizedPlayer] Failed to connect source to originalAudioGainNode:', nativeErr, toneErr);
-      }
-    }
-  }
-
-  if (masterGain) {
-    const nativeMaster = ((masterGain as any).input || masterGain) as AudioNode;
-    try {
-      sourceNode.connect(nativeMaster);
-      return true;
-    } catch (_) {}
-  }
-
+function connectSourceToDestination(sourceNode: AudioNode, destination: AudioNode): boolean {
+  const nativeDest = ((destination as any).input || destination) as AudioNode;
   try {
-    sourceNode.connect(ctx.destination);
+    sourceNode.connect(nativeDest);
     return true;
-  } catch (err) {
-    console.error('[SynchronizedPlayer] Failed to connect audio source to AudioContext.destination:', err);
-    return false;
+  } catch (nativeErr) {
+    try {
+      Tone.connect(sourceNode, destination);
+      return true;
+    } catch (toneErr) {
+      console.warn('[SynchronizedPlayer] Failed to connect audio source to destination:', nativeErr, toneErr);
+      return false;
+    }
   }
 }
 
@@ -194,17 +165,38 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
   private tempoRatio: number = 1.0;
   private isBufferLoaded: boolean = false;
   private ready: boolean = false;
+  private bypassed: boolean = true;
+  private pendingBypassTimerId: number | null = null;
   private failed: boolean = false;
   private failureReason: string | null = null;
 
   constructor(private player: SynchronizedAudioPlayer) {}
 
+  public static requiresProcessing(semitones: number, tempoRatio: number): boolean {
+    return semitones !== 0 || Math.abs(tempoRatio - 1.0) > 0.0001;
+  }
+
+  public isBypassed(): boolean {
+    return this.bypassed;
+  }
+
+  public setBypass(bypass: boolean): void {
+    this.bypassed = bypass;
+  }
+
+  public clearPendingBypassCleanup(): void {
+    if (this.pendingBypassTimerId !== null) {
+      clearTimeout(this.pendingBypassTimerId);
+      this.pendingBypassTimerId = null;
+    }
+  }
+
   public getLatencySeconds(): number {
-    return this.ready && !this.failed ? this.latencySec : 0;
+    return !this.bypassed && this.ready && !this.failed ? this.latencySec : 0;
   }
 
   public isReady(): boolean {
-    return Boolean(this.stretchNode && this.isBufferLoaded && this.ready && !this.failed);
+    return Boolean(!this.bypassed && this.stretchNode && this.isBufferLoaded && this.ready && !this.failed);
   }
 
   public isFallbackActive(): boolean {
@@ -216,6 +208,7 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
   }
 
   public async ensureReady(): Promise<number> {
+    if (this.bypassed) return 0;
     if (this.initPromise) {
       return await this.initPromise;
     }
@@ -260,9 +253,13 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
    * Requires AudioContext to be running (resumed on user gesture) unless already unlocked.
    */
   public async loadBufferForSession(sessionId: string, buffer: AudioBuffer): Promise<number> {
+    this.clearPendingBypassCleanup();
+    this.bypassed = false;
+
     if (this.activeSessionId !== sessionId) {
       // New song session: reset any previous failure state and dispose old session node
       this.dispose();
+      this.bypassed = false;
       this.failed = false;
       this.failureReason = null;
     } else if (this.failed) {
@@ -321,14 +318,19 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
             this.markFailed('AudioWorklet processor runtime error', ev, true);
           };
 
-          const connected = connectSourceToOriginalBus(ctx, node);
+          const { stretchBus } = this.player.getOriginalBusGainNodes(ctx);
+          const connected = connectSourceToDestination(node, stretchBus);
           if (!connected) {
             try { node.disconnect(); } catch (_) {}
-            this.markFailed('Failed to route SignalsmithStretch node to OriginalAudioGainNode');
+            this.markFailed('Failed to route SignalsmithStretch node to stretchBus');
             return 0;
           }
 
           this.stretchNode = node;
+        } else {
+          // Ensure node is still connected to the active stretchBus after any bypass state
+          const { stretchBus } = this.player.getOriginalBusGainNodes(ctx);
+          connectSourceToDestination(this.stretchNode, stretchBus);
         }
 
         // Drop any previous audio buffers and push fresh copies (preserving cachedAudioBuffer)
@@ -500,33 +502,83 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
   }
 
   /**
-   * Releases the AudioWorklet node & buffers when switching songs or destroying player
+   * Immediately stops and disconnects the AudioWorklet node when entering bypass mode
+   * so the browser stops invoking AudioWorkletProcessor.process() (zero CPU overhead).
    */
-  public dispose(): void {
+  public enterBypassNow(): void {
+    this.clearPendingBypassCleanup();
+    this.bypassed = true;
     this.isBufferLoaded = false;
     this.ready = false;
-    this.failed = false;
-    this.failureReason = null;
-    this.activeSessionId = null;
+    this.initPromise = null;
+    this.initSessionId = null;
+
     if (this.stretchNode) {
+      const node = this.stretchNode;
+      this.stretchNode = null;
       try {
-        this.stretchNode.onprocessorerror = null;
+        node.onprocessorerror = null;
       } catch (_) {}
       try {
         const ctx = this.player.getAudioContext();
-        void this.stretchNode.schedule({ output: ctx.currentTime, active: false });
+        void node.schedule({ output: ctx.currentTime, active: false });
       } catch (_) {}
       try {
-        void this.stretchNode.dropBuffers();
+        void node.dropBuffers();
       } catch (_) {}
       try {
-        this.stretchNode.disconnect();
+        node.disconnect();
       } catch (_) {}
-      this.stretchNode = null;
     }
   }
 
+  /**
+   * Schedules Signalsmith shutdown & disconnection right after a 50ms crossfade completes.
+   */
+  public scheduleBypassAfterFade(fadeEndCtxTime: number, shouldStillBypass: () => boolean): void {
+    this.clearPendingBypassCleanup();
+    this.bypassed = true;
+    this.ready = false;
+
+    const ctx = this.player.getAudioContext();
+    if (this.stretchNode) {
+      try {
+        void this.stretchNode.schedule({ output: fadeEndCtxTime, active: false });
+      } catch (_) {}
+    }
+
+    const delayMs = Math.max(20, (fadeEndCtxTime - ctx.currentTime) * 1000 + 25);
+    this.pendingBypassTimerId = window.setTimeout(() => {
+      this.pendingBypassTimerId = null;
+      if (shouldStillBypass()) {
+        this.enterBypassNow();
+      }
+    }, delayMs);
+  }
+
+  /**
+   * Releases the AudioWorklet node & buffers when switching songs or destroying player
+   */
+  public dispose(): void {
+    this.enterBypassNow();
+    this.failed = false;
+    this.failureReason = null;
+    this.activeSessionId = null;
+  }
+
   public getCapabilities(): AudioPitchTempoCapabilities {
+    if (this.bypassed) {
+      return {
+        algorithm: 'Direct Web Audio Bypass (0 semitones, 1.0x speed)',
+        licensing: AUDIO_PROCESSOR_RESEARCH.nativeVarispeed.licensing,
+        browserCompatibility: AUDIO_PROCESSOR_RESEARCH.nativeVarispeed.safariStatus,
+        formantPreservation: true,
+        latencySeconds: 0,
+        artifactsDisclosed: 'Signalsmith Stretch AudioWorklet is bypassed at default pitch & tempo (zero WASM CPU overhead).',
+        recommendation: AUDIO_PROCESSOR_RESEARCH.signalsmithStretch.recommendation,
+      };
+    }
+
     if (this.failed) {
       return {
         algorithm: 'Direct Web Audio BufferSource Fallback (Signalsmith unavailable)',
@@ -596,8 +648,14 @@ export class SynchronizedAudioPlayer {
   private audioLoadingPromise: Promise<boolean> | null = null;
   private audioLoadingUrl: string | null = null;
 
-  // Fallback Direct AudioBufferSourceNode (used automatically if Signalsmith fails)
-  private fallbackSourceNode: AudioBufferSourceNode | null = null;
+  // Direct Bypass Sub-bus & Signalsmith Processed Sub-bus -> originalAudioGainNode
+  private directBusGain: GainNode | null = null;
+  private stretchBusGain: GainNode | null = null;
+  private busContext: AudioContext | null = null;
+  private directSourceNode: AudioBufferSourceNode | null = null;
+  private pendingDirectStopTimerId: number | null = null;
+  private activeMode: 'bypass' | 'signalsmith' = 'bypass';
+  private modeSwitchToken: number = 0;
 
   // Play request cancellation token so pause() aborts in-flight async play()
   private playAttemptToken: number = 0;
@@ -622,6 +680,56 @@ export class SynchronizedAudioPlayer {
       this.rawContext = synthInstance.getAudioContext();
     }
     return this.rawContext;
+  }
+
+  public getOriginalBusGainNodes(ctx: AudioContext): { directBus: GainNode; stretchBus: GainNode } {
+    const originalGain = synthInstance.getOriginalAudioGainNode();
+    const masterGain = synthInstance.getMasterGain();
+
+    if (originalGain && masterGain) {
+      try {
+        originalGain.connect(masterGain);
+      } catch (_) {}
+    }
+
+    const destination: AudioNode = originalGain
+      ? (((originalGain as any).input || originalGain) as AudioNode)
+      : masterGain
+      ? (((masterGain as any).input || masterGain) as AudioNode)
+      : ctx.destination;
+
+    if (!this.directBusGain || !this.stretchBusGain || this.busContext !== ctx) {
+      if (this.directBusGain) {
+        try { this.directBusGain.disconnect(); } catch (_) {}
+      }
+      if (this.stretchBusGain) {
+        try { this.stretchBusGain.disconnect(); } catch (_) {}
+      }
+
+      this.directBusGain = ctx.createGain();
+      this.directBusGain.gain.value = 1.0;
+      connectSourceToDestination(this.directBusGain, destination);
+
+      this.stretchBusGain = ctx.createGain();
+      this.stretchBusGain.gain.value = 0.0;
+      connectSourceToDestination(this.stretchBusGain, destination);
+
+      this.busContext = ctx;
+    }
+
+    return {
+      directBus: this.directBusGain,
+      stretchBus: this.stretchBusGain,
+    };
+  }
+
+  private setBusGainsImmediate(ctx: AudioContext, mode: 'bypass' | 'signalsmith'): void {
+    const { directBus, stretchBus } = this.getOriginalBusGainNodes(ctx);
+    const now = ctx.currentTime;
+    directBus.gain.cancelScheduledValues(now);
+    directBus.gain.setValueAtTime(mode === 'bypass' ? 1.0 : 0.0, now);
+    stretchBus.gain.cancelScheduledValues(now);
+    stretchBus.gain.setValueAtTime(mode === 'signalsmith' ? 1.0 : 0.0, now);
   }
 
   public subscribe(listener: PlaybackStateListener): () => void {
@@ -659,48 +767,70 @@ export class SynchronizedAudioPlayer {
   }
 
   /**
-   * Starts direct Web Audio fallback playback (`AudioBufferSourceNode -> originalAudioGainNode`)
-   * when Signalsmith AudioWorklet cannot initialize or encounters a runtime processor error.
+   * Starts direct native Web Audio playback (`AudioBufferSourceNode -> directBusGain -> originalAudioGainNode`)
+   * with zero AudioWorklet CPU overhead when pitch === 0 and tempo === 1.0x (or as fallback).
    */
-  private startFallbackAudio(offsetSec: number, atContextTime: number): void {
-    this.stopFallbackAudio();
+  private startDirectAudio(offsetSec: number, atContextTime: number, playbackRate: number = 1.0): void {
+    this.stopDirectAudio();
     if (!this.cachedAudioBuffer || !this.syncEnabled) return;
 
     try {
       const ctx = this.getAudioContext();
+      const { directBus } = this.getOriginalBusGainNodes(ctx);
       const src = ctx.createBufferSource();
       src.buffer = this.cachedAudioBuffer;
-      src.playbackRate.setValueAtTime(this.tempoRatio, ctx.currentTime);
+      src.playbackRate.setValueAtTime(playbackRate, ctx.currentTime);
 
-      const connected = connectSourceToOriginalBus(ctx, src);
+      const connected = connectSourceToDestination(src, directBus);
       if (!connected) return;
 
       const safeOffset = Math.max(0, Math.min(this.cachedAudioBuffer.duration, offsetSec));
       if (safeOffset >= this.cachedAudioBuffer.duration) return;
 
       src.onended = () => {
-        if (this.fallbackSourceNode === src) {
-          this.fallbackSourceNode = null;
+        if (this.directSourceNode === src) {
+          this.directSourceNode = null;
         }
+        try { src.disconnect(); } catch (_) {}
       };
 
       src.start(Math.max(ctx.currentTime, atContextTime), safeOffset);
-      this.fallbackSourceNode = src;
+      this.directSourceNode = src;
     } catch (err: any) {
-      console.error('[SynchronizedPlayer] Direct fallback playback failed:', err?.message);
+      console.error('[SynchronizedPlayer] Direct audio playback failed:', err?.message);
     }
   }
 
-  private stopFallbackAudio(): void {
-    if (this.fallbackSourceNode) {
+  private stopDirectAudio(atContextTime?: number): void {
+    if (this.pendingDirectStopTimerId !== null) {
+      clearTimeout(this.pendingDirectStopTimerId);
+      this.pendingDirectStopTimerId = null;
+    }
+    if (!this.directSourceNode) return;
+
+    const src = this.directSourceNode;
+    this.directSourceNode = null;
+
+    if (typeof atContextTime === 'number') {
+      const ctx = this.getAudioContext();
+      const stopAt = Math.max(ctx.currentTime, atContextTime);
       try {
-        this.fallbackSourceNode.onended = null;
-        this.fallbackSourceNode.stop();
+        src.stop(stopAt);
+      } catch (_) {}
+      const delayMs = Math.max(20, (stopAt - ctx.currentTime) * 1000 + 25);
+      this.pendingDirectStopTimerId = window.setTimeout(() => {
+        this.pendingDirectStopTimerId = null;
+        try { src.onended = null; } catch (_) {}
+        try { src.disconnect(); } catch (_) {}
+      }, delayMs);
+    } else {
+      try {
+        src.onended = null;
+        src.stop();
       } catch (_) {}
       try {
-        this.fallbackSourceNode.disconnect();
+        src.disconnect();
       } catch (_) {}
-      this.fallbackSourceNode = null;
     }
   }
 
@@ -714,7 +844,9 @@ export class SynchronizedAudioPlayer {
     this.prevClockSegment = null;
     this.anchorTimelineSec = currentPos;
     this.anchorContextTime = ctx.currentTime;
-    this.startFallbackAudio(currentPos, ctx.currentTime);
+    this.activeMode = 'bypass';
+    this.setBusGainsImmediate(ctx, 'bypass');
+    this.startDirectAudio(currentPos, ctx.currentTime, this.tempoRatio);
     this.notifyState();
   }
 
@@ -788,8 +920,10 @@ export class SynchronizedAudioPlayer {
     initialSettings?: any;
   }): Promise<void> {
     this.playAttemptToken++;
+    this.modeSwitchToken++;
     this.pause();
-    this.stopFallbackAudio();
+    this.stopDirectAudio();
+    this.activeMode = 'bypass';
 
     const isNewSongSession = this.currentSongId !== params.songId;
     if (isNewSongSession) {
@@ -797,6 +931,8 @@ export class SynchronizedAudioPlayer {
       this.cachedAudioBuffer = null;
       this.audioLoadingPromise = null;
       this.audioLoadingUrl = null;
+    } else {
+      this.processor.enterBypassNow();
     }
 
     this.currentSongId = params.songId;
@@ -808,6 +944,10 @@ export class SynchronizedAudioPlayer {
       return end > max ? end : max;
     }, 0);
     this.durationSec = Math.max(params.durationSec || 0, maxNoteEndSec);
+
+    // Every song starts in bypass mode at default pitch/tempo unless saved settings require otherwise
+    this.transpose = 0;
+    this.tempoRatio = 1.0;
 
     // Apply settings if present
     if (params.initialSettings) {
@@ -949,6 +1089,7 @@ export class SynchronizedAudioPlayer {
    */
   public async play(startSec?: number): Promise<void> {
     const attemptToken = ++this.playAttemptToken;
+    this.modeSwitchToken++;
 
     if (typeof startSec === 'number') {
       this.anchorTimelineSec = Math.max(0, Math.min(this.durationSec || 9999, startSec));
@@ -980,8 +1121,17 @@ export class SynchronizedAudioPlayer {
       void this.ensureFreshAudioUrl();
     }
 
-    // 3. Ensure Signalsmith node & latency measurement are completely ready (or failed -> fallback) before starting clock
-    if (this.cachedAudioBuffer) {
+    if (this.anchorTimelineSec >= this.durationSec && this.durationSec > 0) {
+      this.anchorTimelineSec = 0;
+    }
+
+    this.stopDirectAudio();
+
+    const needsStretch = SignalsmithAudioProcessor.requiresProcessing(this.transpose, this.tempoRatio);
+
+    // 3. Only initialize & route through Signalsmith when pitch !== 0 or tempo !== 1.0x
+    if (needsStretch && this.cachedAudioBuffer && this.syncEnabled) {
+      this.processor.setBypass(false);
       if (!this.processor.isReady() && !this.processor.isFallbackActive()) {
         await this.processor.loadBufferForSession(
           this.currentSongId || 'active-session',
@@ -992,55 +1142,56 @@ export class SynchronizedAudioPlayer {
         await this.processor.ensureReady();
         if (attemptToken !== this.playAttemptToken) return;
       }
-    }
 
-    if (this.anchorTimelineSec >= this.durationSec && this.durationSec > 0) {
-      this.anchorTimelineSec = 0;
-    }
+      if (this.processor.isReady() && !this.processor.isFallbackActive()) {
+        const latencySec = this.processor.getLatencySeconds();
+        const scheduledStartCtxTime = ctx.currentTime + latencySec;
 
-    this.stopFallbackAudio();
+        this.prevClockSegment = null;
+        this.anchorContextTime = scheduledStartCtxTime;
+        this.lastScheduledTimelineSec = this.anchorTimelineSec;
+        this.activeMode = 'signalsmith';
+        this.setBusGainsImmediate(ctx, 'signalsmith');
 
-    const useSignalsmith = Boolean(
-      this.cachedAudioBuffer &&
-      this.syncEnabled &&
-      this.processor.isReady() &&
-      !this.processor.isFallbackActive()
-    );
+        const started = await this.processor.startPlaybackAsync(
+          this.anchorTimelineSec,
+          scheduledStartCtxTime,
+          this.tempoRatio,
+          this.transpose
+        );
+        if (attemptToken !== this.playAttemptToken) {
+          this.processor.stopPlayback(ctx.currentTime);
+          return;
+        }
 
-    if (useSignalsmith) {
-      const latencySec = this.processor.getLatencySeconds();
-      const scheduledStartCtxTime = ctx.currentTime + latencySec;
-
-      this.prevClockSegment = null;
-      this.anchorContextTime = scheduledStartCtxTime;
-      this.lastScheduledTimelineSec = this.anchorTimelineSec;
-
-      const started = await this.processor.startPlaybackAsync(
-        this.anchorTimelineSec,
-        scheduledStartCtxTime,
-        this.tempoRatio,
-        this.transpose
-      );
-      if (attemptToken !== this.playAttemptToken) {
-        this.processor.stopPlayback(ctx.currentTime);
-        return;
-      }
-
-      if (!started && this.cachedAudioBuffer && this.syncEnabled) {
-        // Signalsmith failed right at schedule time: fall back immediately to direct BufferSource
+        if (!started) {
+          const now = ctx.currentTime;
+          this.anchorContextTime = now;
+          this.activeMode = 'bypass';
+          this.setBusGainsImmediate(ctx, 'bypass');
+          this.startDirectAudio(this.anchorTimelineSec, now, this.tempoRatio);
+        }
+      } else {
         const now = ctx.currentTime;
+        this.prevClockSegment = null;
         this.anchorContextTime = now;
-        this.startFallbackAudio(this.anchorTimelineSec, now);
+        this.lastScheduledTimelineSec = this.anchorTimelineSec;
+        this.activeMode = 'bypass';
+        this.setBusGainsImmediate(ctx, 'bypass');
+        this.startDirectAudio(this.anchorTimelineSec, now, this.tempoRatio);
       }
     } else {
-      this.processor.stopPlayback(ctx.currentTime);
+      // Bypass mode: direct AudioBufferSourceNode -> originalAudioGainNode (zero WASM CPU overhead)
+      this.processor.enterBypassNow();
       const now = ctx.currentTime;
       this.prevClockSegment = null;
       this.anchorContextTime = now;
       this.lastScheduledTimelineSec = this.anchorTimelineSec;
+      this.activeMode = 'bypass';
+      this.setBusGainsImmediate(ctx, 'bypass');
 
       if (this.cachedAudioBuffer && this.syncEnabled) {
-        this.startFallbackAudio(this.anchorTimelineSec, now);
+        this.startDirectAudio(this.anchorTimelineSec, now, this.tempoRatio);
       }
     }
 
@@ -1056,8 +1207,9 @@ export class SynchronizedAudioPlayer {
    */
   public pause(): void {
     this.playAttemptToken++;
+    this.modeSwitchToken++;
     if (!this.isPlaying) {
-      this.stopFallbackAudio();
+      this.stopDirectAudio();
       return;
     }
 
@@ -1067,7 +1219,10 @@ export class SynchronizedAudioPlayer {
     this.isPlaying = false;
 
     this.processor.stopPlayback(this.getAudioContext().currentTime);
-    this.stopFallbackAudio();
+    if (this.activeMode === 'bypass') {
+      this.processor.enterBypassNow();
+    }
+    this.stopDirectAudio();
     this.stopSchedulerLoop();
     synthInstance.silenceAll();
 
@@ -1081,14 +1236,17 @@ export class SynchronizedAudioPlayer {
     const clampedSec = Math.max(0, Math.min(this.durationSec || 9999, targetSec));
     const wasPlaying = this.isPlaying;
     const ctx = this.getAudioContext();
+    this.modeSwitchToken++;
 
     if (wasPlaying) {
       this.processor.stopPlayback(ctx.currentTime);
-      this.stopFallbackAudio();
+      this.stopDirectAudio();
       this.stopSchedulerLoop();
       synthInstance.silenceAll();
 
+      const needsStretch = SignalsmithAudioProcessor.requiresProcessing(this.transpose, this.tempoRatio);
       const useSignalsmith = Boolean(
+        needsStretch &&
         this.cachedAudioBuffer &&
         this.syncEnabled &&
         this.processor.isReady() &&
@@ -1103,14 +1261,20 @@ export class SynchronizedAudioPlayer {
       this.lastScheduledTimelineSec = clampedSec;
 
       if (useSignalsmith) {
+        this.activeMode = 'signalsmith';
+        this.setBusGainsImmediate(ctx, 'signalsmith');
         this.processor.startPlayback(
           clampedSec,
           scheduledStartCtxTime,
           this.tempoRatio,
           this.transpose
         );
-      } else if (this.cachedAudioBuffer && this.syncEnabled) {
-        this.startFallbackAudio(clampedSec, scheduledStartCtxTime);
+      } else {
+        this.activeMode = 'bypass';
+        this.setBusGainsImmediate(ctx, 'bypass');
+        if (this.cachedAudioBuffer && this.syncEnabled) {
+          this.startDirectAudio(clampedSec, scheduledStartCtxTime, this.tempoRatio);
+        }
       }
       this.startSchedulerLoop();
     } else {
@@ -1191,9 +1355,11 @@ export class SynchronizedAudioPlayer {
             const scaledDurSec = noteDurSec / activeRate;
 
             const transposedPitch = Math.max(21, Math.min(108, note.note + this.transpose));
-            try {
-              synthInstance.playNote(transposedPitch, delaySec, scaledDurSec, note.velocity);
-            } catch (_) {}
+            if (!synthInstance.isMidiMuted() && synthInstance.getMidiVolume() > 0.001) {
+              try {
+                synthInstance.playNote(transposedPitch, delaySec, scaledDurSec, note.velocity);
+              } catch (_) {}
+            }
           }
         }
 
@@ -1214,18 +1380,28 @@ export class SynchronizedAudioPlayer {
   }
 
   /**
-   * Toggles Synchronized Audio + MIDI vs MIDI Only without tearing down Signalsmith Stretch
+   * Toggles Synchronized Audio + MIDI vs MIDI Only.
+   * Respects bypass mode at default pitch/tempo and activates Signalsmith only when needed.
    */
   public setSyncEnabled(enabled: boolean): void {
     this.syncEnabled = enabled;
+    this.modeSwitchToken++;
     if (this.isPlaying) {
       const ctx = this.getAudioContext();
+      const needsStretch = SignalsmithAudioProcessor.requiresProcessing(this.transpose, this.tempoRatio);
       if (enabled && this.cachedAudioBuffer) {
-        if (this.processor.isReady() && !this.processor.isFallbackActive()) {
+        if (!needsStretch) {
+          this.processor.enterBypassNow();
+          this.activeMode = 'bypass';
+          this.setBusGainsImmediate(ctx, 'bypass');
+          this.startDirectAudio(this.getCurrentTimelineSec(), ctx.currentTime, this.tempoRatio);
+        } else if (this.processor.isReady() && !this.processor.isFallbackActive()) {
           const latencySec = this.processor.getLatencySeconds();
           const targetCtxTime = ctx.currentTime + latencySec;
           const targetTimelineSec = this.getTimelineSecAtContextTime(targetCtxTime);
-          this.stopFallbackAudio();
+          this.stopDirectAudio();
+          this.activeMode = 'signalsmith';
+          this.setBusGainsImmediate(ctx, 'signalsmith');
           this.processor.startPlayback(
             targetTimelineSec,
             targetCtxTime,
@@ -1233,15 +1409,222 @@ export class SynchronizedAudioPlayer {
             this.transpose
           );
         } else {
-          this.processor.stopPlayback(ctx.currentTime);
-          this.startFallbackAudio(this.getCurrentTimelineSec(), ctx.currentTime);
+          void this.reconcileAudioMode('transpose', this.tempoRatio);
         }
       } else {
         this.processor.stopPlayback(ctx.currentTime);
-        this.stopFallbackAudio();
+        this.processor.enterBypassNow();
+        this.activeMode = 'bypass';
+        this.stopDirectAudio();
       }
     }
     this.notifyState();
+  }
+
+  /**
+   * Seamlessly switches between zero-overhead Direct Bypass mode (transpose === 0 && tempo === 1.0)
+   * and Signalsmith AudioWorklet mode using a 50ms crossfade, keeping master clock drift at zero.
+   */
+  private async reconcileAudioMode(reason: 'transpose' | 'tempo', prevTempoRatio: number): Promise<void> {
+    const needsStretch = SignalsmithAudioProcessor.requiresProcessing(this.transpose, this.tempoRatio);
+    const CROSSFADE_SEC = 0.05;
+
+    if (!this.isPlaying) {
+      this.modeSwitchToken++;
+      if (!needsStretch) {
+        this.activeMode = 'bypass';
+        this.processor.enterBypassNow();
+      } else {
+        this.processor.setBypass(false);
+        this.processor.setTransposeSemitones(this.transpose);
+        this.processor.setTempo(this.tempoRatio);
+      }
+      return;
+    }
+
+    const ctx = this.getAudioContext();
+
+    // No original audio buffer or MIDI-only mode: keep clock smooth and keep Signalsmith off
+    if (!this.cachedAudioBuffer || !this.syncEnabled) {
+      if (reason === 'tempo') {
+        const now = ctx.currentTime;
+        const posNow = this.getTimelineSecAtContextTime(now);
+        this.prevClockSegment = null;
+        this.anchorContextTime = now;
+        this.anchorTimelineSec = posNow;
+      }
+      if (!needsStretch) {
+        this.activeMode = 'bypass';
+        this.processor.enterBypassNow();
+      }
+      return;
+    }
+
+    // 1. Currently in Bypass -> Stay in Bypass
+    if (this.activeMode === 'bypass' && !needsStretch) {
+      return;
+    }
+
+    // 2. Currently in Bypass -> Activate Signalsmith with 50ms crossfade
+    if (this.activeMode === 'bypass' && needsStretch) {
+      const switchToken = ++this.modeSwitchToken;
+      this.processor.setBypass(false);
+
+      await this.processor.loadBufferForSession(
+        this.currentSongId || 'active-session',
+        this.cachedAudioBuffer
+      );
+
+      if (switchToken !== this.modeSwitchToken || !this.isPlaying || !this.syncEnabled) {
+        return;
+      }
+
+      if (!SignalsmithAudioProcessor.requiresProcessing(this.transpose, this.tempoRatio)) {
+        this.processor.enterBypassNow();
+        return;
+      }
+
+      if (!this.processor.isReady() || this.processor.isFallbackActive()) {
+        // Fallback if Signalsmith couldn't initialize
+        const now = ctx.currentTime;
+        const posNow = this.getTimelineSecAtContextTime(now);
+        this.prevClockSegment = null;
+        this.anchorContextTime = now;
+        this.anchorTimelineSec = posNow;
+        if (this.directSourceNode) {
+          try {
+            this.directSourceNode.playbackRate.setValueAtTime(this.tempoRatio, now);
+          } catch (_) {}
+        }
+        return;
+      }
+
+      const now = ctx.currentTime;
+      const latencySec = this.processor.getLatencySeconds();
+      const switchCtxTime = Math.max(this.anchorContextTime, now + latencySec);
+      const posNow = this.getTimelineSecAtContextTime(now);
+      const rateBeforeSwitch = reason === 'tempo' ? prevTempoRatio : this.getRateAtContextTime(now);
+      const posAtSwitch = posNow + Math.max(0, switchCtxTime - now) * rateBeforeSwitch;
+
+      if (switchCtxTime > now) {
+        this.prevClockSegment = {
+          startContextTime: now,
+          endContextTime: switchCtxTime,
+          startTimelineSec: posNow,
+          rate: rateBeforeSwitch,
+        };
+      } else {
+        this.prevClockSegment = null;
+      }
+
+      this.anchorContextTime = switchCtxTime;
+      this.anchorTimelineSec = posAtSwitch;
+
+      const started = await this.processor.startPlaybackAsync(
+        posAtSwitch,
+        switchCtxTime,
+        this.tempoRatio,
+        this.transpose
+      );
+      if (!started || switchToken !== this.modeSwitchToken || !this.isPlaying || !this.syncEnabled) {
+        if (started) this.processor.stopPlayback(ctx.currentTime);
+        return;
+      }
+
+      const { directBus, stretchBus } = this.getOriginalBusGainNodes(ctx);
+      directBus.gain.cancelScheduledValues(now);
+      directBus.gain.setValueAtTime(1.0, switchCtxTime);
+      directBus.gain.linearRampToValueAtTime(0.0, switchCtxTime + CROSSFADE_SEC);
+
+      stretchBus.gain.cancelScheduledValues(now);
+      stretchBus.gain.setValueAtTime(0.0, switchCtxTime);
+      stretchBus.gain.linearRampToValueAtTime(1.0, switchCtxTime + CROSSFADE_SEC);
+
+      this.activeMode = 'signalsmith';
+      this.stopDirectAudio(switchCtxTime + CROSSFADE_SEC + 0.01);
+      return;
+    }
+
+    // 3. Currently in Signalsmith -> Stay in Signalsmith
+    if (this.activeMode === 'signalsmith' && needsStretch) {
+      if (reason === 'tempo') {
+        const now = ctx.currentTime;
+        const latencySec = this.processor.getLatencySeconds();
+        const transitionCtxTime = Math.max(this.anchorContextTime, now + latencySec);
+        const posNow = this.getTimelineSecAtContextTime(now);
+        const rateBeforeSwitch = this.prevClockSegment && now < this.prevClockSegment.endContextTime
+          ? this.prevClockSegment.rate
+          : prevTempoRatio;
+        const posAtTransition = posNow + Math.max(0, transitionCtxTime - now) * rateBeforeSwitch;
+
+        if (transitionCtxTime > now) {
+          this.prevClockSegment = {
+            startContextTime: now,
+            endContextTime: transitionCtxTime,
+            startTimelineSec: posNow,
+            rate: rateBeforeSwitch,
+          };
+        } else {
+          this.prevClockSegment = null;
+        }
+
+        this.anchorContextTime = transitionCtxTime;
+        this.anchorTimelineSec = posAtTransition;
+
+        this.processor.scheduleTempoTransition(
+          transitionCtxTime,
+          posAtTransition,
+          this.tempoRatio,
+          this.transpose
+        );
+      } else {
+        this.processor.setTransposeSemitones(this.transpose);
+      }
+      return;
+    }
+
+    // 4. Currently in Signalsmith -> Return to Direct Bypass (key === 0 && tempo === 1.0x) with 50ms crossfade
+    if (this.activeMode === 'signalsmith' && !needsStretch) {
+      const switchToken = ++this.modeSwitchToken;
+      const now = ctx.currentTime;
+      const switchCtxTime = Math.max(this.anchorContextTime, now + 0.04);
+      const posNow = this.getTimelineSecAtContextTime(now);
+      const rateBeforeSwitch = this.prevClockSegment && now < this.prevClockSegment.endContextTime
+        ? this.prevClockSegment.rate
+        : prevTempoRatio;
+      const posAtSwitch = posNow + Math.max(0, switchCtxTime - now) * rateBeforeSwitch;
+
+      if (switchCtxTime > now) {
+        this.prevClockSegment = {
+          startContextTime: now,
+          endContextTime: switchCtxTime,
+          startTimelineSec: posNow,
+          rate: rateBeforeSwitch,
+        };
+      } else {
+        this.prevClockSegment = null;
+      }
+
+      this.anchorContextTime = switchCtxTime;
+      this.anchorTimelineSec = posAtSwitch;
+
+      this.startDirectAudio(posAtSwitch, switchCtxTime, 1.0);
+
+      const { directBus, stretchBus } = this.getOriginalBusGainNodes(ctx);
+      stretchBus.gain.cancelScheduledValues(now);
+      stretchBus.gain.setValueAtTime(1.0, switchCtxTime);
+      stretchBus.gain.linearRampToValueAtTime(0.0, switchCtxTime + CROSSFADE_SEC);
+
+      directBus.gain.cancelScheduledValues(now);
+      directBus.gain.setValueAtTime(0.0, switchCtxTime);
+      directBus.gain.linearRampToValueAtTime(1.0, switchCtxTime + CROSSFADE_SEC);
+
+      this.activeMode = 'bypass';
+      this.processor.scheduleBypassAfterFade(
+        switchCtxTime + CROSSFADE_SEC + 0.01,
+        () => switchToken === this.modeSwitchToken && this.activeMode === 'bypass'
+      );
+    }
   }
 
   /**
@@ -1250,55 +1633,9 @@ export class SynchronizedAudioPlayer {
   public setTempo(ratio: number): void {
     const clamped = Math.max(0.25, Math.min(2.0, ratio));
     if (Math.abs(clamped - this.tempoRatio) < 0.0001) return;
-
-    if (this.isPlaying) {
-      const ctx = this.getAudioContext();
-      const now = ctx.currentTime;
-      const useSignalsmith = Boolean(
-        this.cachedAudioBuffer &&
-        this.processor.isReady() &&
-        !this.processor.isFallbackActive()
-      );
-      const latencySec = useSignalsmith ? this.processor.getLatencySeconds() : 0;
-      const transitionCtxTime = Math.max(this.anchorContextTime, now + latencySec);
-      const posNow = this.getTimelineSecAtContextTime(now);
-      const rateNow = this.getRateAtContextTime(now);
-      const posAtTransition = posNow + Math.max(0, transitionCtxTime - now) * rateNow;
-
-      if (transitionCtxTime > now) {
-        this.prevClockSegment = {
-          startContextTime: now,
-          endContextTime: transitionCtxTime,
-          startTimelineSec: posNow,
-          rate: rateNow,
-        };
-      } else {
-        this.prevClockSegment = null;
-      }
-
-      this.anchorContextTime = transitionCtxTime;
-      this.anchorTimelineSec = posAtTransition;
-      this.tempoRatio = clamped;
-
-      if (useSignalsmith && this.syncEnabled) {
-        this.processor.scheduleTempoTransition(
-          transitionCtxTime,
-          posAtTransition,
-          clamped,
-          this.transpose
-        );
-      } else {
-        this.processor.setTempo(clamped);
-        if (this.fallbackSourceNode) {
-          try {
-            this.fallbackSourceNode.playbackRate.setValueAtTime(clamped, now);
-          } catch (_) {}
-        }
-      }
-    } else {
-      this.tempoRatio = clamped;
-      this.processor.setTempo(clamped);
-    }
+    const prevTempo = this.tempoRatio;
+    this.tempoRatio = clamped;
+    void this.reconcileAudioMode('tempo', prevTempo);
     this.notifyState();
   }
 
@@ -1306,8 +1643,9 @@ export class SynchronizedAudioPlayer {
    * Sets Transposition in semitones (-12 to +12) on BOTH MIDI and Original Audio simultaneously
    */
   public setTranspose(semitones: number): void {
+    if (this.transpose === semitones) return;
     this.transpose = semitones;
-    this.processor.setTransposeSemitones(semitones);
+    void this.reconcileAudioMode('transpose', this.tempoRatio);
     this.notifyState();
   }
 
@@ -1336,8 +1674,17 @@ export class SynchronizedAudioPlayer {
 
   public destroy(): void {
     this.pause();
-    this.stopFallbackAudio();
+    this.stopDirectAudio();
     this.processor.dispose();
+    if (this.directBusGain) {
+      try { this.directBusGain.disconnect(); } catch (_) {}
+      this.directBusGain = null;
+    }
+    if (this.stretchBusGain) {
+      try { this.stretchBusGain.disconnect(); } catch (_) {}
+      this.stretchBusGain = null;
+    }
+    this.busContext = null;
     this.cachedAudioBuffer = null;
     this.midiNotes = [];
     this.stateListeners.clear();

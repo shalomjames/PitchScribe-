@@ -248,6 +248,7 @@ export class SampledAudioEngine {
 
   // Independent Sub-buses for Unified Synchronized Playback
   private midiGainNode: Tone.Gain | null = null;
+  private isMidiBusConnected: boolean = false;
   private originalAudioGainNode: Tone.Gain | null = null;
   public midiVolume: number = 0.30;          // Default 30% transcribed MIDI volume
   public originalAudioVolume: number = 1.00;  // Default 100% original audio volume
@@ -392,11 +393,13 @@ export class SampledAudioEngine {
           } catch (_) {}
         }
         Tone.getContext().lookAhead = 0.05;
+        try {
+          Tone.getTransport().stop();
+          Tone.getTransport().cancel();
+        } catch (_) {}
       }
 
       const rawCtx = Tone.getContext().rawContext as AudioContext;
-      this.analyserNode = rawCtx.createAnalyser();
-      this.analyserNode.fftSize = 256;
 
       // Master volume gain node
       this.masterGain = new Tone.Gain(this.volume);
@@ -446,8 +449,8 @@ export class SampledAudioEngine {
       this.convolverNode.connect(wetNative);
       this.wetGain.connect(this.midiGainNode);
 
-      // Connect MIDI sub-bus to Master Output
-      this.midiGainNode.connect(this.masterGain);
+      // Connect MIDI sub-bus to Master Output only when unmuted and > 0 volume
+      this.syncMidiBusConnection();
 
       // Independent Original Audio Sub-bus -> Master Output
       this.originalAudioGainNode = new Tone.Gain(this.originalAudioMuted ? 0 : this.originalAudioVolume);
@@ -463,7 +466,19 @@ export class SampledAudioEngine {
       });
       this.updateLayerGains();
 
-      // Fallback synthesizer connected to toneFilter
+      // Connect sampler layers
+      this.samplers.forEach((layers, instId) => {
+        this.connectSamplerLayers(instId, layers);
+      });
+    } catch (err) {
+      console.error('Error creating Audio Graph:', err);
+    }
+  }
+
+  private getOrCreateFallbackSynth(): Tone.PolySynth | null {
+    if (this.fallbackSynth) return this.fallbackSynth;
+    if (!this.toneFilterNode) return null;
+    try {
       this.fallbackSynth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: 'triangle' },
         envelope: { attack: 0.002, decay: 0.4, sustain: 0.3, release: 0.8 },
@@ -471,16 +486,28 @@ export class SampledAudioEngine {
       this.fallbackSynth.maxPolyphony = 64;
       this.fallbackSynth.volume.value = -4;
       this.fallbackSynth.connect(this.toneFilterNode);
+      return this.fallbackSynth;
+    } catch (_) {
+      return null;
+    }
+  }
 
-      // Master output to Analyser
-      Tone.connect(this.masterGain, this.analyserNode);
-
-      // Connect sampler layers
-      this.samplers.forEach((layers, instId) => {
-        this.connectSamplerLayers(instId, layers);
-      });
-    } catch (err) {
-      console.error('Error creating Audio Graph:', err);
+  private syncMidiBusConnection(): void {
+    if (!this.midiGainNode || !this.masterGain) return;
+    const shouldConnect = !this.midiMuted && this.midiVolume > 0.001;
+    if (shouldConnect && !this.isMidiBusConnected) {
+      try {
+        this.midiGainNode.connect(this.masterGain);
+        this.isMidiBusConnected = true;
+      } catch (_) {}
+    } else if (!shouldConnect && this.isMidiBusConnected) {
+      try {
+        this.midiGainNode.disconnect(this.masterGain);
+      } catch (_) {
+        try { this.midiGainNode.disconnect(); } catch (_) {}
+      }
+      this.isMidiBusConnected = false;
+      this.silenceAll();
     }
   }
 
@@ -960,6 +987,7 @@ export class SampledAudioEngine {
     if (this.midiGainNode && !this.midiMuted) {
       this.midiGainNode.gain.rampTo(this.midiVolume, 0.05);
     }
+    this.syncMidiBusConnection();
   }
 
   /**
@@ -980,6 +1008,7 @@ export class SampledAudioEngine {
     if (this.midiGainNode) {
       this.midiGainNode.gain.rampTo(muted ? 0 : this.midiVolume, 0.05);
     }
+    this.syncMidiBusConnection();
   }
 
   /**
@@ -1090,6 +1119,9 @@ export class SampledAudioEngine {
     durationSec: number,
     velocity: number = 75
   ): boolean {
+    if (this.midiMuted || this.midiVolume <= 0.001) {
+      return false;
+    }
     if (!this.isInitialized) {
       this.init();
     }
@@ -1132,12 +1164,15 @@ export class SampledAudioEngine {
       }
     }
 
-    // Fallback synthesizer
-    if (!played && this.fallbackSynth) {
-      try {
-        this.fallbackSynth.triggerAttackRelease(noteName, effectiveDuration, startTime, gainAmplitude);
-        played = true;
-      } catch (_) {}
+    // Fallback synthesizer (created lazily only if samplers aren't loaded)
+    if (!played) {
+      const fb = this.getOrCreateFallbackSynth();
+      if (fb) {
+        try {
+          fb.triggerAttackRelease(noteName, effectiveDuration, startTime, gainAmplitude);
+          played = true;
+        } catch (_) {}
+      }
     }
 
     return played;
@@ -1192,10 +1227,13 @@ export class SampledAudioEngine {
       }
     }
 
-    if (!played && this.fallbackSynth) {
-      try {
-        this.fallbackSynth.triggerAttack(noteName, now, gainAmplitude);
-      } catch (_) {}
+    if (!played) {
+      const fb = this.getOrCreateFallbackSynth();
+      if (fb) {
+        try {
+          fb.triggerAttack(noteName, now, gainAmplitude);
+        } catch (_) {}
+      }
     }
   }
 

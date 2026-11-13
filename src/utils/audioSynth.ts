@@ -272,6 +272,7 @@ export class SampledAudioEngine {
   private heldNotes: Set<number> = new Set();
   private sustainedNotes: Set<number> = new Set();
   private testTimerIds: number[] = [];
+  private roomImpulseLoaded: boolean = false;
 
   constructor() {
     this.loadingStates.set('grand', false);
@@ -279,18 +280,13 @@ export class SampledAudioEngine {
     this.loadingStates.set('upright', false);
     this.loadingStates.set('rhodes', false);
     this.loadingStates.set('wurlitzer', false);
-    this.setupAudioGraph();
-    this.preloadAll();
   }
 
-  public preloadAll(): void {
+  public preloadAll(instrumentId: InstrumentType = this.currentInstrument): void {
     this.setupAudioGraph();
-    const allInstruments: InstrumentType[] = ['grand', 'felt', 'upright', 'rhodes'];
-    allInstruments.forEach((inst) => {
-      if (!this.samplers.has(inst)) {
-        this.loadInstrument(inst);
-      }
-    });
+    if (!this.samplers.has(instrumentId)) {
+      void this.loadInstrument(instrumentId);
+    }
   }
 
   public getAudioContextState(): string {
@@ -428,7 +424,10 @@ export class SampledAudioEngine {
 
       this.convolverNode = rawCtx.createConvolver();
       this.convolverNode.buffer = this.createSyntheticImpulseResponse(rawCtx, 1.8, 2.2);
-      this.loadRoomImpulseResponse(rawCtx, '/assets/audio/reverb/medium-room.wav');
+      if (!this.roomImpulseLoaded) {
+        this.roomImpulseLoaded = true;
+        void this.loadRoomImpulseResponse(rawCtx, '/assets/audio/reverb/medium-room.wav');
+      }
 
       this.dryGain = new Tone.Gain(this.calibrationEnabled ? this.reverbDry : 0.89);
       this.wetGain = new Tone.Gain(this.calibrationEnabled ? this.reverbWet : 0.30);
@@ -691,6 +690,7 @@ export class SampledAudioEngine {
    * Load and cache multi-velocity instrument sample sets
    */
   public async loadInstrument(instrumentId: InstrumentType): Promise<VelocityLayers> {
+    this.setupAudioGraph();
     const canonicalId: InstrumentType = instrumentId === 'wurlitzer' ? 'rhodes' : instrumentId;
     if (this.samplers.has(canonicalId)) {
       return this.samplers.get(canonicalId)!;

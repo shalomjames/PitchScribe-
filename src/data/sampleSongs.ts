@@ -33,6 +33,7 @@ export interface Song {
   tracks?: SongTrack[];
   audioUrl?: string;
   rawMidiUrl?: string;
+  sheetMusicPdfUrl?: string;
   songDbId?: string;
   jobId?: string;
   settings?: {

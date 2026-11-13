@@ -28,7 +28,23 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss(), suppressHmrPlugin()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+              { name: 'vendor-audio', test: /node_modules[\\/](tone|standardized-audio-context)[\\/]/ },
+              { name: 'vendor-supabase', test: /node_modules[\\/]@supabase[\\/]/ },
+              { name: 'vendor-motion', test: /node_modules[\\/](framer-motion|motion-dom|motion-utils)[\\/]/ },
+              { name: 'vendor-icons', test: /node_modules[\\/]lucide-react[\\/]/ },
+              { name: 'signalsmith-stretch', test: /node_modules[\\/]signalsmith-stretch[\\/]/ },
+            ],
+          },
+        },
       },
     },
     server: {

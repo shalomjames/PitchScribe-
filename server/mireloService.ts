@@ -133,7 +133,23 @@ export function findMireloMidiArtifactCandidates(raw: any): ArtifactCandidate[] 
       if (typeof val === 'string') {
         const trimmed = val.trim();
         if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || (trimmed.startsWith('/') && trimmed.length > 2)) {
-          if (!trimmed.endsWith('.png') && !trimmed.endsWith('.jpg') && !trimmed.endsWith('.svg') && !trimmed.endsWith('.html')) {
+          let pathnameLower = trimmed.toLowerCase();
+          try {
+            pathnameLower = new URL(trimmed.startsWith('http') ? trimmed : `https://api.mirelo.ai${trimmed}`).pathname.toLowerCase();
+          } catch (_) {}
+          const pathKeyLower = p.toLowerCase();
+          const isNonMidiArtifact =
+            pathnameLower.endsWith('.png') ||
+            pathnameLower.endsWith('.jpg') ||
+            pathnameLower.endsWith('.jpeg') ||
+            pathnameLower.endsWith('.svg') ||
+            pathnameLower.endsWith('.html') ||
+            pathnameLower.endsWith('.pdf') ||
+            pathnameLower.endsWith('.xml') ||
+            pathnameLower.endsWith('.musicxml') ||
+            pathKeyLower.includes('score_pdf') ||
+            pathKeyLower.includes('sheet_music');
+          if (!isNonMidiArtifact) {
             candidates.push({ type: 'url', value: trimmed, path: p });
           }
         } else if (trimmed.startsWith('data:audio/midi;base64,') || (trimmed.startsWith('TVRo') && trimmed.length > 20)) {
@@ -168,53 +184,94 @@ export function findMireloMidiArtifactCandidates(raw: any): ArtifactCandidate[] 
   return result;
 }
 
-export function logMireloTimingSubdivision(context: string, responseObj: any): void {
-  if (!responseObj || typeof responseObj !== 'object') return;
+/**
+ * Extracts the sheet music PDF URL from Mirelo's transcription response.
+ * Prioritizes full score PDFs over individual instrument parts, and handles missing URLs gracefully.
+ */
+export function extractSheetMusicPdfUrlFromRawResponse(raw: any): string | null {
+  if (!raw || typeof raw !== 'object') return null;
 
-  let timing = responseObj.timing || responseObj.result?.timing || responseObj.data?.timing;
+  const pdfCandidates: Array<{ url: string; priority: number }> = [];
+  const visited = new Set<any>();
 
-  if (!timing && typeof responseObj === 'object') {
-    for (const key of Object.keys(responseObj)) {
-      if (responseObj[key] && typeof responseObj[key] === 'object' && responseObj[key].timing) {
-        timing = responseObj[key].timing;
-        break;
+  const scoreCandidate = (url: string, keyPath: string): number => {
+    const lowerUrl = url.toLowerCase();
+    const lowerPath = keyPath.toLowerCase();
+    let pathname = lowerUrl;
+    try {
+      pathname = new URL(url).pathname.toLowerCase();
+    } catch (_) {}
+
+    if (
+      pathname.endsWith('.mid') ||
+      pathname.endsWith('.midi') ||
+      pathname.endsWith('.xml') ||
+      pathname.endsWith('.musicxml') ||
+      pathname.endsWith('.png') ||
+      pathname.endsWith('.jpg') ||
+      pathname.endsWith('.mp3') ||
+      pathname.endsWith('.wav')
+    ) {
+      return -1;
+    }
+
+    const isPdfExt = pathname.endsWith('.pdf');
+    const isPdfPath = lowerPath.includes('pdf') || lowerPath.includes('score_pdf') || lowerPath.includes('sheet_music');
+    if (!isPdfExt && !isPdfPath) return -1;
+
+    let priority = 10;
+    if (isPdfExt) priority += 20;
+    if (lowerPath.includes('score_pdf') || lowerPath.includes('sheet_music_pdf')) priority += 30;
+    if (lowerPath.includes('full_score') || lowerPath.includes('full') || lowerUrl.includes('full_score') || lowerUrl.includes('full-score')) priority += 40;
+    if (lowerPath.endsWith('.score') || lowerPath.endsWith('.pdf') || lowerPath.endsWith('.url')) priority += 10;
+    if (lowerPath.includes('piano') || lowerPath.includes('keyboard')) priority += 5;
+    if (lowerPath.includes('tab') || lowerPath.includes('guitar') || lowerPath.includes('drum')) priority -= 5;
+    return priority;
+  };
+
+  const scan = (obj: any, currentPath: string, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) return;
+    visited.add(obj);
+
+    if (Array.isArray(obj)) {
+      obj.forEach((item, idx) => {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+            const pScore = scoreCandidate(trimmed, `${currentPath}[${idx}]`);
+            if (pScore > 0) pdfCandidates.push({ url: trimmed, priority: pScore });
+          }
+        } else if (item && typeof item === 'object') {
+          scan(item, `${currentPath}[${idx}]`, depth + 1);
+        }
+      });
+      return;
+    }
+
+    for (const key of Object.keys(obj)) {
+      const val = obj[key];
+      const nextPath = currentPath ? `${currentPath}.${key}` : key;
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+          const pScore = scoreCandidate(trimmed, nextPath);
+          if (pScore > 0) pdfCandidates.push({ url: trimmed, priority: pScore });
+        }
+      } else if (val && typeof val === 'object') {
+        scan(val, nextPath, depth + 1);
       }
     }
-  }
+  };
 
-  let tempo = responseObj.tempo || responseObj.result?.tempo || responseObj.data?.tempo;
+  scan(raw, 'raw');
 
-  if (!tempo && typeof responseObj === 'object') {
-    for (const key of Object.keys(responseObj)) {
-      if (responseObj[key] && typeof responseObj[key] === 'object' && responseObj[key].tempo) {
-        tempo = responseObj[key].tempo;
-        break;
-      }
-    }
-  }
+  if (pdfCandidates.length === 0) return null;
+  pdfCandidates.sort((a, b) => b.priority - a.priority);
+  return pdfCandidates[0].url;
+}
 
-  const timingApplied = timing?.applied;
-  const subdivisionApplied = timing?.subdivision?.applied;
-  const subdivisionConfidence = timing?.subdivision?.confidence;
-  const tempoBpm = tempo?.bpm ?? (typeof tempo === 'number' ? tempo : responseObj.time_grid?.tempo_bpm ?? responseObj.result?.time_grid?.tempo_bpm ?? responseObj.bpm ?? responseObj.result?.bpm);
-
-  console.log(
-    `[Mirelo:JobResponse] [${context}] timing.applied: ${
-      timingApplied !== undefined ? JSON.stringify(timingApplied) : 'undefined'
-    }, timing.subdivision?.applied: ${
-      subdivisionApplied !== undefined ? JSON.stringify(subdivisionApplied) : 'undefined'
-    }, timing.subdivision?.confidence: ${
-      subdivisionConfidence !== undefined ? JSON.stringify(subdivisionConfidence) : 'undefined'
-    }, tempo.bpm: ${
-      tempoBpm !== undefined ? JSON.stringify(tempoBpm) : 'undefined'
-    }`
-  );
-  if (timing) {
-    console.log(`[Mirelo:Timing] [${context}] timing object:`, JSON.stringify(timing));
-  }
-  if (tempo) {
-    console.log(`[Mirelo:Tempo] [${context}] tempo object:`, JSON.stringify(tempo));
-  }
+export function logMireloTimingSubdivision(_context: string, _responseObj: any): void {
+  // Structured timing and tempo metadata is parsed directly in normalizeMireloResponse.
 }
 
 export function extractMidiUrlFromRawResponse(raw: any): string | null {
@@ -250,7 +307,6 @@ export function getMireloMidiBuffer(rawJobId: string): Buffer | null {
   // Fallback: If not found or invalid, check if completedJobsCache has normalized notes to encode on-the-fly
   const completed = completedJobsCache.get(jobId);
   if (completed) {
-    console.log(`[Mirelo:Buffer] Encoding binary .mid buffer from completed cache notes for job ${jobId}...`);
     try {
       const encodableTracks: EncodableTrack[] = (completed.tracks && completed.tracks.length > 0)
         ? completed.tracks.map((t, idx) => ({
@@ -318,9 +374,6 @@ export async function retrieveAndProcessMireloMidi(
   const rawKeys = Object.keys(rawResult || {});
   const candidates = findMireloMidiArtifactCandidates(rawResult);
 
-  console.log(`[Mirelo:Artifact] Job ${jobId}: Found ${candidates.length} candidate artifacts in response:`, 
-    candidates.map(c => `${c.path} (${c.type})`).join(', ') || 'None');
-
   let chosenCandidate: ArtifactCandidate | null = null;
   let binaryBuffer: Buffer | null = null;
   let httpStatus: number | null = null;
@@ -359,8 +412,6 @@ export async function retrieveAndProcessMireloMidi(
         midiDomain = 'Mirelo Storage';
       }
 
-      console.log(`[Mirelo:Fetch] Downloading candidate MIDI from ${candidate.path}: ${url}`);
-
       // Strategy: Presigned S3/GCS URLs will fail with HTTP 400 if Bearer Authorization header is passed.
       // 1. First fetch without Auth header
       let res: Response | null = null;
@@ -373,7 +424,6 @@ export async function retrieveAndProcessMireloMidi(
       // 2. If 401 / 403 or failed, and apiKey is available, try with Auth header
       if ((!res || res.status === 401 || res.status === 403) && apiKey) {
         try {
-          console.log(`[Mirelo:Fetch] Retrying with Authorization header...`);
           res = await fetch(url, {
             headers: { 'Authorization': `Bearer ${apiKey}` },
           });
@@ -477,8 +527,6 @@ export async function retrieveAndProcessMireloMidi(
             durationMs: Math.round(n.duration),
             velocity: n.velocity,
           }));
-
-          console.log(`[Mirelo:ParserSuccess] Successfully verified and parsed official Standard MIDI File! ${parsed.notes.length} notes across ${parsed.numTracks} tracks (${binaryBuffer.length} bytes).`);
         } else {
           parserError = 'Downloaded MIDI artifact contained 0 notes.';
         }
@@ -658,14 +706,12 @@ export async function submitMireloJob(
 
   // Compute audio content hash for deduplication
   const audioHash = crypto.createHash('sha256').update(audioBuffer).digest('hex');
-  console.log(`[Mirelo:Submit] Audio hash: ${audioHash.slice(0, 12)}... for "${safeFileName}" (${(audioBuffer.length / 1024 / 1024).toFixed(2)} MB)`);
 
   if (audioHashToJobId.has(audioHash)) {
     const existingJobId = audioHashToJobId.get(audioHash)!;
     const existingState = jobStateMap.get(existingJobId);
 
     if (existingState === 'succeeded' && completedJobsCache.has(existingJobId)) {
-      console.log(`[Mirelo:Deduplication] Audio already transcribed as job ${existingJobId}. Returning cached result.`);
       const cached = completedJobsCache.get(existingJobId)!;
       return {
         jobId: existingJobId,
@@ -677,7 +723,6 @@ export async function submitMireloJob(
     }
 
     if (existingState === 'processing' || existingState === 'pending') {
-      console.log(`[Mirelo:Deduplication] Audio is currently processing as job ${existingJobId}. Attaching to existing job.`);
       return {
         jobId: existingJobId,
         status: 'processing',
@@ -699,8 +744,6 @@ export async function submitMireloJob(
 
   for (let attempt = 1; attempt <= maxUploadAttempts; attempt++) {
     try {
-      console.log(`[Mirelo:Upload] Creating asset ticket on ${baseUrl}/v3/assets (attempt ${attempt}/${maxUploadAttempts})...`);
-
       const assetTicketRes = await fetch(`${baseUrl}/v3/assets`, {
         method: 'POST',
         headers: {
@@ -731,9 +774,7 @@ export async function submitMireloJob(
         uploadUrl = `${baseUrl.replace(/\/+$/, '')}${uploadUrl}`;
       }
 
-      console.log(`[Mirelo:Upload] Uploading audio bytes (${(audioBuffer.length / 1024).toFixed(1)} KB) directly to S3 for asset ${ticketData.id}...`);
       await uploadBufferToS3(uploadUrl, ticketData.fields || {}, audioBuffer, safeFileName, cleanMime);
-      console.log(`[Mirelo:Upload] Audio bytes successfully uploaded to Mirelo asset ${ticketData.id}.`);
       break;
     } catch (err: any) {
       lastUploadErr = err.message || 'Upload failed';
@@ -750,7 +791,6 @@ export async function submitMireloJob(
   }
 
   // Step 2.5: Detect recommended instruments to prevent unplaying instruments from pulling notes onto wrong parts
-  console.log(`[Mirelo:Instruments] Calling instrument detection endpoint for asset ${ticketData.id}...`);
   let recommendedInstruments: any[] | null = null;
   let instrumentDetectionId: string | null = null;
 
@@ -781,7 +821,6 @@ export async function submitMireloJob(
 
       if (instRes.ok) {
         const instData: any = await instRes.json();
-        console.log(`[Mirelo:Instruments] Instrument detection succeeded via ${instEp}:`, JSON.stringify(instData));
         recommendedInstruments = instData.recommended_instruments || instData.instruments || instData.detected_instruments || null;
         instrumentDetectionId = instData.instrument_detection_id || instData.id || instData.detection_id || null;
         break;
@@ -795,7 +834,6 @@ export async function submitMireloJob(
   }
 
   // Step 3: Submit Job with timing = "performance", tempo = { mode: "fixed" }, subdivision = "automatic" and detected instruments
-  console.log(`[Mirelo:JobSubmit] Submitting Audio-to-MIDI Pro job for asset_id: ${ticketData.id} (timing: performance, tempo.mode: fixed, subdivision: automatic, instruments: ${recommendedInstruments ? recommendedInstruments.length : 'auto'})...`);
 
   const primaryPayload: Record<string, any> = {
     audio: {
@@ -808,6 +846,8 @@ export async function submitMireloJob(
     tempo: {
       mode: 'fixed',
     },
+    score_pdfs: true,
+    optimize_musicxml: true,
   };
 
   if (recommendedInstruments && Array.isArray(recommendedInstruments) && recommendedInstruments.length > 0) {
@@ -831,8 +871,6 @@ export async function submitMireloJob(
       },
       body: JSON.stringify(primaryPayload),
     });
-
-    console.log(`[Mirelo:JobSubmit] POST ${primaryEndpoint} returned HTTP ${res.status}. Exact payload sent:`, JSON.stringify(primaryPayload));
 
     if (res.ok) {
       jobSubmitRes = res;
@@ -876,6 +914,8 @@ export async function submitMireloJob(
         timing: 'performance',
         subdivision: 'automatic',
         tempo: { mode: 'fixed' },
+        score_pdfs: true,
+        optimize_musicxml: true,
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
@@ -884,6 +924,8 @@ export async function submitMireloJob(
         timing: 'performance',
         subdivision: 'automatic',
         tempo: { mode: 'fixed' },
+        score_pdfs: true,
+        optimize_musicxml: true,
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
@@ -892,6 +934,8 @@ export async function submitMireloJob(
         timing: 'performance',
         subdivision: 'automatic',
         tempo: { mode: 'fixed' },
+        score_pdfs: true,
+        optimize_musicxml: true,
         ...(recommendedInstruments ? { instruments: recommendedInstruments } : {}),
         ...(instrumentDetectionId ? { instrument_detection_id: instrumentDetectionId } : {}),
       },
@@ -909,8 +953,6 @@ export async function submitMireloJob(
             },
             body: JSON.stringify(payload),
           });
-
-          console.log(`[Mirelo:JobSubmit] POST ${endpoint} returned HTTP ${res.status}. Exact payload sent:`, JSON.stringify(payload));
 
           if (res.ok) {
             jobSubmitRes = res;
@@ -934,8 +976,7 @@ export async function submitMireloJob(
   }
 
   const jobData = await jobSubmitRes.json();
-  console.log(`[Mirelo:JobSubmit] Job submission accepted with HTTP ${jobSubmitRes.status}. Exact payload sent:`, JSON.stringify(submittedPayload));
-  console.log('[Mirelo:JobSubmit] Job created response:', JSON.stringify(jobData));
+  void submittedPayload;
   logMireloTimingSubdivision('JobSubmit', jobData);
 
   const assignedJobId = String(jobData.job_id || jobData.id || jobData.task_id || `job_${ticketData.id}`);
@@ -1071,7 +1112,6 @@ export async function getMireloJobStatus(
         message: 'Transcription ready',
       };
     } else {
-      console.log(`[Mirelo:CacheEvict] Evicting empty cache for job ${jobId} (notes=${cachedData.notes?.length || 0}, buf=${cachedBuf?.length || 0} bytes)...`);
       completedJobsCache.delete(jobId);
       rawMidiBufferCache.delete(jobId);
       midiDebugCache.delete(jobId);
@@ -1142,7 +1182,6 @@ export async function getMireloJobStatus(
 
   // Success handling: Only mark succeeded if status is one of: succeeded, completed, success, done
   if (status === 'succeeded' || status === 'completed' || status === 'success' || status === 'done') {
-    console.log(`[Mirelo:Status] Job ${jobId} succeeded! Processing MIDI & diagnostic data...`);
     logMireloTimingSubdivision(`JobStatus:${jobId}`, pollData);
     const rawResult = pollData.result || pollData;
     const executionTimeMs = meta?.createdAt ? Date.now() - meta.createdAt : 0;
@@ -1320,7 +1359,6 @@ export async function normalizeMireloResponse(
   fileName: string,
   executionTimeMs: number
 ): Promise<NormalizedTranscription> {
-  console.log('[Mirelo:Normalize] Raw response keys:', Object.keys(raw || {}));
   logMireloTimingSubdivision('Normalize', raw);
 
   const tracks: NormalizedTrack[] = [];
@@ -1338,11 +1376,11 @@ export async function normalizeMireloResponse(
     || (raw.duration_seconds ? Math.round(Number(raw.duration_seconds) * 1000) : 0);
 
   const midiUrl = extractMidiUrlFromRawResponse(raw);
+  const sheetMusicPdfUrl = extractSheetMusicPdfUrlFromRawResponse(raw);
 
-  const { notes: rawNotesArray, sourcePath: notesSourcePath } = extractAllRawNotes(raw);
+  const { notes: rawNotesArray } = extractAllRawNotes(raw);
 
   if (rawNotesArray && rawNotesArray.length > 0) {
-    console.log(`[Mirelo:Normalize] Parsing ${rawNotesArray.length} structured notes from ${notesSourcePath}...`);
     const instrumentMap = new Map<string, NormalizedNote[]>();
 
     for (const n of rawNotesArray) {
@@ -1498,6 +1536,7 @@ export async function normalizeMireloResponse(
     notes: allNotes,
     chords,
     rawMidiUrl: midiUrl || undefined,
+    sheetMusicPdfUrl: sheetMusicPdfUrl || undefined,
     transcriptionTimeMs: executionTimeMs,
     metadata: {
       model: 'Mirelo Audio-to-MIDI Pro',

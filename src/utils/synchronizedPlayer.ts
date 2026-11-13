@@ -16,7 +16,7 @@
  */
 
 import * as Tone from 'tone';
-import SignalsmithStretch, { SignalsmithStretchNode } from 'signalsmith-stretch';
+import type { SignalsmithStretchNode } from 'signalsmith-stretch';
 import { synthInstance } from './audioSynth';
 import { MIDINote } from '../data/sampleSongs';
 import { authFetch } from '../lib/authFetch';
@@ -303,6 +303,7 @@ export class SignalsmithAudioProcessor implements AudioPitchTempoProcessor {
         const normalizedBuffer = await ensureBufferSampleRate(buffer, ctx.sampleRate);
 
         if (!this.stretchNode) {
+          const { default: SignalsmithStretch } = await import('signalsmith-stretch');
           // CRITICAL: numberOfInputs MUST be >= 1 (default is 1) because SignalsmithStretch's
           // WasmProcessor.process() reads `inputList[0].length` even in inactive/buffer mode.
           // Passing numberOfInputs: 0 makes inputList[0] === undefined and crashes the worklet!
@@ -858,13 +859,11 @@ export class SynchronizedAudioPlayer {
     }
 
     try {
-      console.log(`[SynchronizedPlayer] Refreshing presigned R2 URL for song ${this.currentSongId}...`);
       const resp = await authFetch(`/api/songs/${this.currentSongId}/audio-url`);
       const data = await resp.json();
       if (data.success && data.audioUrl) {
         this.currentAudioUrl = data.audioUrl;
         this.audioUrlAcquiredAt = Date.now();
-        console.log(`[SynchronizedPlayer] Fresh presigned URL acquired successfully.`);
         return data.audioUrl;
       }
     } catch (err: any) {
@@ -906,11 +905,7 @@ export class SynchronizedAudioPlayer {
           this.durationSec = decoded.duration;
         }
 
-        if (ctx.state === 'running') {
-          const sessionKey = this.currentSongId || url;
-          await this.processor.loadBufferForSession(sessionKey, decoded);
-        }
-
+        // Signalsmith WASM/AudioWorklet loads lazily when play() is invoked on user gesture.
         this.notifyState();
         return true;
       } catch (err: any) {
@@ -942,11 +937,6 @@ export class SynchronizedAudioPlayer {
     this.cachedAudioBuffer = buffer;
     if (buffer.duration > this.durationSec) {
       this.durationSec = buffer.duration;
-    }
-    const ctx = this.getAudioContext();
-    if (ctx.state === 'running') {
-      const sessionKey = this.currentSongId || 'direct-buffer';
-      await this.processor.loadBufferForSession(sessionKey, buffer);
     }
     this.notifyState();
   }

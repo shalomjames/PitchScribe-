@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
+import compression from 'compression';
 import cors, { CorsOptions } from 'cors';
 import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
@@ -23,6 +24,20 @@ import { NormalizedTranscription } from './src/types/transcription.js';
 import { requireUser, getSupabaseAdmin } from './server/auth.js';
 import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import {
+  getAudioSeconds,
+  costForSeconds,
+  startJob,
+  attachMireloJob,
+  failJob,
+  completeJob,
+  getOwnedJob,
+  sweepStaleJobs,
+  getUserClipLimit,
+  formatLimitDuration,
+} from './server/jobs.js';
+import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
+import { handleWhopWebhook } from './server/whopWebhook.js';
 
 function getR2Client(): S3Client | null {
   const accountId = process.env.R2_ACCOUNT_ID;
@@ -38,21 +53,31 @@ function getR2Client(): S3Client | null {
     credentials: { accessKeyId, secretAccessKey },
   });
 }
-import {
-  getAudioSeconds,
-  costForSeconds,
-  startJob,
-  attachMireloJob,
-  failJob,
-  completeJob,
-  getOwnedJob,
-  sweepStaleJobs,
-  getUserClipLimit,
-  formatLimitDuration,
-  ensureSignupTrialCredits,
-} from './server/jobs.js';
-import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
-import { handleWhopWebhook } from './server/whopWebhook.js';
+
+async function persistSongSheetMusicPdf(
+  userId: string,
+  jobId: string,
+  pdfUrl?: string | null
+): Promise<void> {
+  if (!pdfUrl) return;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return;
+  try {
+    const { error } = await supabase
+      .from('songs')
+      .update({
+        sheet_music_pdf_url: pdfUrl,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('job_id', jobId)
+      .eq('user_id', userId);
+    if (error) {
+      console.warn(`[Server:Songs] Could not save sheet_music_pdf_url for job ${jobId}:`, error.message);
+    }
+  } catch (err: any) {
+    console.warn(`[Server:Songs] Exception saving sheet_music_pdf_url for job ${jobId}:`, err?.message);
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -108,6 +133,9 @@ const corsOptions: CorsOptions = {
   credentials: true,
   allowedHeaders: ['Content-Type', 'Authorization'],
 };
+
+// Enable gzip compression for JS, WASM, CSS, JSON responses
+app.use(compression({ threshold: 1024 }));
 
 // Mount CORS middleware at the very top of the middleware chain
 app.use(cors(corsOptions));
@@ -171,7 +199,6 @@ app.get('/api/transcribe/config', (_req: Request, res: Response) => {
 app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
   const userId = res.locals.user.id;
   try {
-    await ensureSignupTrialCredits(userId);
     const limits = await getUserClipLimit(userId);
     res.json({
       success: true,
@@ -237,8 +264,6 @@ app.get('/api/upload/signed-url', requireUser, async (req: Request, res: Respons
     });
 
     const signedUrl = await getSignedUrl(r2, command, { expiresIn: 3600 });
-
-    console.log(`[Server:Upload] Issuing R2 signed URL for "${storagePath}" → host: ${new URL(signedUrl).hostname}`);
 
     res.json({ success: true, signedUrl, storagePath });
   } catch (err: any) {
@@ -388,7 +413,6 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
   // Always normalize audio through ffmpeg: converts to mono MP3 192kbps.
   // Mirelo recommends compressed formats; this also prevents near-limit failures for large WAV files.
   try {
-    console.log(`[Server:Submit] Normalizing audio with ffmpeg (isVideo=${isVideo}, trimStart=${trimStartSec ?? 'none'}, trimEnd=${trimEndSec ?? 'none'})...`);
     const extracted = await extractAudioWithFfmpeg(tempFilePath, originalFilename, {
       trimStartSec,
       trimEndSec,
@@ -396,7 +420,6 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     processedBuffer = extracted.buffer;
     processedName = extracted.filename;
     processedMime = extracted.mimetype;
-    console.log(`[Server:Submit] ffmpeg normalized to "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
   } catch (extractErr: any) {
     try { await fs.promises.unlink(tempFilePath); } catch (_) {}
     console.error('[Server:Submit] ffmpeg normalization failed:', extractErr?.message);
@@ -477,8 +500,6 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     return;
   }
 
-  console.log(`[Server:Submit] Created transcription job ${started.jobId} for "${processedName}" (${(processedBuffer.length / 1024).toFixed(1)} KB, ${seconds.toFixed(1)}s, ${started.cost} credits).`);
-
   // Generate unique song ID and persist original audio to Cloudflare R2
   const songId = crypto.randomUUID();
   const audioExt = (path.extname(processedName) || path.extname(originalFilename) || '.mp3').replace('.', '') || 'mp3';
@@ -495,7 +516,6 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
         ContentType: processedMime,
       }));
       r2KeyStored = objectKey;
-      console.log(`[Server:R2] Persisted original audio to R2: "${objectKey}" (${(processedBuffer.length / 1024).toFixed(1)} KB)`);
     } catch (r2Err: any) {
       console.error(`[Server:R2] Failed to save original audio to R2:`, r2Err?.message);
     }
@@ -533,7 +553,6 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
         console.error(`[Server:Songs] Failed to insert songs row for song ${songId} (job ${started.jobId}):`, songInsertErr.message, songInsertErr.details || '', songInsertErr.hint || '');
       } else {
         persistedSongId = songId;
-        console.log(`[Server:Songs] Created song ${songId} for user ${userId} (job ${started.jobId}, hasAudio=${Boolean(r2KeyStored)})`);
       }
     } catch (songDbErr: any) {
       console.error(`[Server:Songs] Exception inserting songs row:`, songDbErr?.message);
@@ -574,6 +593,7 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
         if (buffer && row) {
           try {
             await completeJob(row, buffer);
+            await persistSongSheetMusicPdf(userId, row.id, jobResult.data?.sheetMusicPdfUrl);
           } catch (compErr: any) {
             console.error(`[Server:Background] Failed to complete cached Mirelo job ${jobResult.jobId}:`, compErr?.message);
           }
@@ -719,20 +739,25 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       }
 
       if (updatedJob?.status === 'succeeded') {
+        const pdfUrl = statusResult.data?.sheetMusicPdfUrl || null;
+        await persistSongSheetMusicPdf(userId, job.id, pdfUrl);
+
         let linkedSongId: string | null = null;
         let hasOriginalAudio = false;
+        let storedPdfUrl: string | null = pdfUrl;
         const sb = getSupabaseAdmin();
         if (sb) {
           try {
             const { data: songRow } = await sb
               .from('songs')
-              .select('id, original_audio_object_key')
+              .select('id, original_audio_object_key, sheet_music_pdf_url')
               .eq('job_id', job.id)
               .eq('user_id', userId)
               .maybeSingle();
             if (songRow) {
               linkedSongId = songRow.id;
               hasOriginalAudio = Boolean(songRow.original_audio_object_key);
+              storedPdfUrl = songRow.sheet_music_pdf_url || pdfUrl;
             }
           } catch (_) {}
         }
@@ -742,6 +767,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
           jobId: statusResult.jobId || jobId,
           songId: linkedSongId,
           hasOriginalAudio,
+          sheetMusicPdfUrl: storedPdfUrl,
           status: 'succeeded',
           progress: 100,
           message: statusResult.message || '',
@@ -756,19 +782,24 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
 
     let linkedSongId: string | null = null;
     let hasOriginalAudio = false;
+    let storedPdfUrl: string | null = statusResult.data?.sheetMusicPdfUrl || null;
     if (statusResult.status === 'succeeded') {
+      if (storedPdfUrl) {
+        await persistSongSheetMusicPdf(userId, job.id, storedPdfUrl);
+      }
       const sb = getSupabaseAdmin();
       if (sb) {
         try {
           const { data: songRow } = await sb
             .from('songs')
-            .select('id, original_audio_object_key')
+            .select('id, original_audio_object_key, sheet_music_pdf_url')
             .eq('job_id', job.id)
             .eq('user_id', userId)
             .maybeSingle();
           if (songRow) {
             linkedSongId = songRow.id;
             hasOriginalAudio = Boolean(songRow.original_audio_object_key);
+            storedPdfUrl = songRow.sheet_music_pdf_url || storedPdfUrl;
           }
         } catch (_) {}
       }
@@ -778,6 +809,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
       success: true,
       jobId: statusResult.jobId || jobId,
       ...(linkedSongId ? { songId: linkedSongId, hasOriginalAudio } : {}),
+      ...(storedPdfUrl ? { sheetMusicPdfUrl: storedPdfUrl } : {}),
       status: statusResult.status,
       progress: statusResult.progress ?? (statusResult.status === 'succeeded' ? 100 : 50),
       message: statusResult.message || '',
@@ -981,8 +1013,6 @@ app.post('/api/transcribe', requireUser, upload.single('audio'), async (_req: Re
 // 3. Development / Testing Sample Endpoint
 // Allows instant end-to-end testing of falling notes, chord display, and track selector
 app.post('/api/transcribe/sample', requireUser, (_req: Request, res: Response) => {
-  console.log('[Server] Generating sample multi-track piano arpeggio with chords...');
-
   const sampleNotes = [
     // Chord 1: C Major (0.0s - 2.0s)
     { note: 48, time: 100, duration: 1800, velocity: 85, trackName: 'Acoustic Piano', instrument: 'Piano' }, // C3
@@ -1113,6 +1143,7 @@ app.get('/api/songs', requireUser, async (_req: Request, res: Response) => {
         durationSeconds: Number(s.duration_seconds) || 0,
         originalFilename: s.original_filename,
         hasOriginalAudio: Boolean(s.original_audio_object_key),
+        sheetMusicPdfUrl: s.sheet_music_pdf_url || null,
         hasMidi: Boolean(midi),
         noteCount: midi?.note_count || null,
         midiStoragePath: midi?.storage_path || null,
@@ -1175,6 +1206,7 @@ app.get('/api/songs/:id', requireUser, async (req: Request, res: Response) => {
         durationSeconds: Number(song.duration_seconds) || 0,
         originalFilename: song.original_filename,
         hasOriginalAudio: Boolean(song.original_audio_object_key),
+        sheetMusicPdfUrl: song.sheet_music_pdf_url || null,
         settings: song.settings || {},
         createdAt: song.created_at,
         updatedAt: song.updated_at,
@@ -1329,7 +1361,6 @@ app.delete('/api/songs/:id', requireUser, async (req: Request, res: Response) =>
             Bucket: process.env.R2_BUCKET_NAME || 'pitchscribe-uploads',
             Key: song.original_audio_object_key,
           }));
-          console.log(`[Server:DeleteSong] Deleted R2 object ${song.original_audio_object_key}`);
         } catch (r2Err: any) {
           console.warn(`[Server:DeleteSong] R2 object deletion warning for ${song.original_audio_object_key}:`, r2Err?.message);
         }
@@ -1430,8 +1461,21 @@ async function startServer() {
 
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.use('/assets', express.static(path.resolve(__dirname, 'dist', 'assets'), {
+      maxAge: '1y',
+      immutable: true,
+    }));
+    app.use(express.static(path.resolve(__dirname, 'dist'), {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        } else if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }));
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });
   }
@@ -1439,7 +1483,6 @@ async function startServer() {
   const port = PORT;
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server running on ${port}`);
-    console.log('ffmpeg binary found:', Boolean(ffmpegPath && fs.existsSync(ffmpegPath as string)));
 
     // Initial sweep for stale jobs
     (async () => {

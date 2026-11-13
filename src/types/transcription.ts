@@ -70,6 +70,7 @@ export interface NormalizedTranscription {
   notes: NormalizedNote[]; // Consolidated/playable MIDI notes
   chords: NormalizedChord[]; // Detected musical harmony
   rawMidiUrl?: string;
+  sheetMusicPdfUrl?: string;
   audioUrl?: string; // Authoritative original audio recording URL (Object URL or stream)
   transcriptionTimeMs?: number;
   midiDebug?: MireloMidiDebugInfo;

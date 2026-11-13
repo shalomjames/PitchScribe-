@@ -76,43 +76,6 @@ export function formatLimitDuration(seconds: number): string {
 }
 
 /**
- * Ensures a new user has received their 200 signup trial credits.
- * Checks credit_ledger for reason: 'signup_trial'; if absent, inserts 200 credits.
- * Idempotent and safe against race conditions.
- */
-export async function ensureSignupTrialCredits(userId: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
-  if (!supabase || !userId) return;
-
-  try {
-    const { data: existing } = await supabase
-      .from('credit_ledger')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('reason', 'signup_trial')
-      .maybeSingle();
-
-    if (!existing) {
-      const { error: insertErr } = await supabase
-        .from('credit_ledger')
-        .insert({
-          user_id: userId,
-          delta: 200,
-          reason: 'signup_trial',
-        });
-
-      if (insertErr) {
-        console.warn('[Credits] Signup trial credit insert note:', insertErr.message);
-      } else {
-        console.log(`[Credits] Successfully credited 200 signup_trial credits to user ${userId}`);
-      }
-    }
-  } catch (err: any) {
-    console.warn('[Credits] Exception ensuring signup trial credits:', err?.message);
-  }
-}
-
-/**
  * Returns the clip duration limit (in seconds) and active tier for a user.
  * Users on the free tier (no active subscription row in billing_customers) are limited to 60s (1 minute).
  * Paid users (active status in billing_customers) receive their plan limit from billing_plans.

@@ -37,6 +37,8 @@ import {
   SkipBack,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  Waves,
   Gauge,
   Download,
   CreditCard,
@@ -46,7 +48,7 @@ import {
   FileText,
   Scissors,
   Trash2,
-  HelpCircle
+  ExternalLink
 } from 'lucide-react';
 import { SAMPLE_SONGS, Song, MIDINote } from './data/sampleSongs';
 import { parseMIDIFile } from './utils/midiParser';
@@ -57,7 +59,7 @@ import {
   CalibrationPresetId, 
   CALIBRATION_PRESETS 
 } from './utils/audioSynth';
-import { synchronizedPlayer, AUDIO_PROCESSOR_RESEARCH } from './utils/synchronizedPlayer';
+import { synchronizedPlayer } from './utils/synchronizedPlayer';
 import { 
   NormalizedTranscription, 
   NormalizedTrack, 
@@ -83,16 +85,18 @@ import {
 import { createMIDIFileBuffer } from './utils/midiEncoder';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
-import { AuthScreen } from './components/AuthScreen';
-import { ResetPasswordScreen } from './components/ResetPasswordScreen';
-import LandingPage from './components/LandingPage';
-import { PricingScreen } from './components/PricingScreen';
-import { OnboardingFlow } from './components/OnboardingFlow';
-import { ManagePlanScreen } from './components/ManagePlanScreen';
-import { LegalScreen, LegalDocSlug } from './components/LegalScreen';
+import type { LegalDocSlug } from './components/LegalScreen';
 import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
 import { BRAND } from './config/brand';
+
+const AuthScreen = React.lazy(() => import('./components/AuthScreen').then(m => ({ default: m.AuthScreen })));
+const ResetPasswordScreen = React.lazy(() => import('./components/ResetPasswordScreen').then(m => ({ default: m.ResetPasswordScreen })));
+const LandingPage = React.lazy(() => import('./components/LandingPage'));
+const PricingScreen = React.lazy(() => import('./components/PricingScreen').then(m => ({ default: m.PricingScreen })));
+const OnboardingFlow = React.lazy(() => import('./components/OnboardingFlow').then(m => ({ default: m.OnboardingFlow })));
+const ManagePlanScreen = React.lazy(() => import('./components/ManagePlanScreen').then(m => ({ default: m.ManagePlanScreen })));
+const LegalScreen = React.lazy(() => import('./components/LegalScreen').then(m => ({ default: m.LegalScreen })));
 
 export interface LibraryMidiItem {
   songId?: string; // songs.id from database
@@ -106,7 +110,30 @@ export interface LibraryMidiItem {
   storagePath: string;
   sizeBytes: number;
   hasOriginalAudio?: boolean;
+  sheetMusicPdfUrl?: string | null;
   settings?: any;
+}
+
+function formatAudioDuration(seconds: number): string {
+  if (!seconds || isNaN(seconds) || seconds <= 0) return '0:00';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatCompletedDate(isoString?: string): string {
+  if (!isoString) return '';
+  try {
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: d.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+    });
+  } catch {
+    return '';
+  }
 }
 
 // Visual themes refined for quiet, sophisticated piano studio aesthetics
@@ -292,6 +319,135 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   );
 });
 
+const LibrarySongRow = React.memo(function LibrarySongRow({
+  item,
+  isThisRowWorking,
+  workingAction,
+  isAnyRowWorking,
+  isConfirmingDelete,
+  rowErrorMessage,
+  onOpen,
+  onDownload,
+  onDelete,
+  onStartConfirmDelete,
+  onCancelConfirmDelete,
+}: {
+  item: LibraryMidiItem;
+  isThisRowWorking: boolean;
+  workingAction: 'open' | 'download' | 'delete' | null;
+  isAnyRowWorking: boolean;
+  isConfirmingDelete: boolean;
+  rowErrorMessage: string | null;
+  onOpen: (item: LibraryMidiItem) => void;
+  onDownload: (item: LibraryMidiItem) => void;
+  onDelete: (item: LibraryMidiItem) => void;
+  onStartConfirmDelete: (jobId: string) => void;
+  onCancelConfirmDelete: () => void;
+}) {
+  const parts: string[] = [];
+  if (item.noteCount) parts.push(`${item.noteCount} notes`);
+  if (item.tempoBpm) parts.push(`${item.tempoBpm} BPM`);
+  parts.push(formatAudioDuration(item.audioSeconds));
+  parts.push(item.hasOriginalAudio ? 'Audio + MIDI' : 'MIDI Only');
+  const dateStr = formatCompletedDate(item.completedAt);
+  if (dateStr) parts.push(dateStr);
+
+  return (
+    <div className="py-3 px-1 min-h-[44px] flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors rounded">
+      <div className="flex flex-col gap-1 min-w-0 flex-1">
+        <span className="font-editorial text-base text-[#ede8df] truncate" title={item.cleanTitle}>
+          {item.cleanTitle}
+        </span>
+        <span className="text-xs text-[#787369] font-sans tabular-nums">
+          {parts.join(' · ')}
+        </span>
+        {rowErrorMessage && (
+          <p className="text-xs text-[#e06c75] font-sans mt-0.5">
+            {rowErrorMessage}
+          </p>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => onOpen(item)}
+          disabled={isAnyRowWorking}
+          className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold rounded shadow transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          {isThisRowWorking && workingAction === 'open' ? (
+            <>
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              <span>Opening...</span>
+            </>
+          ) : (
+            <>
+              <span>Open in Studio</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onDownload(item)}
+          disabled={isAnyRowWorking}
+          className="flex-1 sm:flex-initial min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans font-medium rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+          title="Download MIDI (.mid file)"
+        >
+          {isThisRowWorking && workingAction === 'download' ? (
+            <>
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              <span>Downloading...</span>
+            </>
+          ) : (
+            <>
+              <Download className="w-3.5 h-3.5 text-[#c5a059]" />
+              <span>Download MIDI</span>
+            </>
+          )}
+        </button>
+
+        {isConfirmingDelete ? (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onDelete(item)}
+              disabled={isAnyRowWorking}
+              className="min-h-[44px] px-3 py-2 bg-[#c45258] hover:bg-[#d8646a] text-white text-xs font-sans font-semibold rounded transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              Confirm Delete
+            </button>
+            <button
+              type="button"
+              onClick={onCancelConfirmDelete}
+              disabled={isAnyRowWorking}
+              className="min-h-[44px] px-2.5 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#a8a398] hover:text-[#ede8df] text-xs font-sans rounded transition-all cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onStartConfirmDelete(item.jobId)}
+            disabled={isAnyRowWorking}
+            className="min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#2a181c] border border-white/[0.08] hover:border-[#c45258]/40 text-[#8a857b] hover:text-[#e06c75] text-xs font-sans rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shrink-0"
+            title="Delete song permanently (removes R2 audio & MIDI)"
+            aria-label={`Delete ${item.cleanTitle}`}
+          >
+            {isThisRowWorking && workingAction === 'delete' ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#e06c75]" />
+            ) : (
+              <Trash2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
 const isRhythmTrack = (track: { name?: string; notes?: any[] }): boolean => {
   if (!track) return false;
   const name = (track.name || '').toLowerCase();
@@ -423,7 +579,11 @@ export default function App() {
   const [isOriginalAudioMuted, setIsOriginalAudioMuted] = useState(false);
   const [isMidiMuted, setIsMidiMuted] = useState(false);
   const [syncMode, setSyncMode] = useState<'sync' | 'midi-only'>('sync');
-  const [isSyncSpecsOpen, setIsSyncSpecsOpen] = useState(false);
+  const [playerViewMode, setPlayerViewMode] = useState<'notes' | 'sheet-music'>('notes');
+  const [sheetMusicLoadError, setSheetMusicLoadError] = useState<boolean>(false);
+  const [isMixerOpen, setIsMixerOpen] = useState(false);
+  const [isStepInspectionOpen, setIsStepInspectionOpen] = useState(false);
+  const [isAdvancedAcousticsOpen, setIsAdvancedAcousticsOpen] = useState(false);
   const [instrument, setInstrument] = useState<InstrumentType>('grand');
   const [secondaryInstrument, setSecondaryInstrument] = useState<InstrumentType | null>(null);
   const [layerBalance, setLayerBalance] = useState<number>(0.5); // 0 = 100% primary, 1 = 100% secondary, 0.5 = 50/50 balance
@@ -573,16 +733,28 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDropRef = useRef<HTMLDivElement | null>(null);
-  const oscilloscopeRef = useRef<HTMLCanvasElement | null>(null);
   const currentTimeMsRef = useRef<number>(0);
 
   // High-frequency direct DOM refs for buttery 60fps playback without React re-renders
   const timelineProgressRef = useRef<HTMLDivElement | null>(null);
   const timelineThumbRef = useRef<HTMLDivElement | null>(null);
+  const scrubberInputRef = useRef<HTMLInputElement | null>(null);
   const timelineTimeTextRef = useRef<HTMLSpanElement | null>(null);
   const statusTimeTextRef = useRef<HTMLSpanElement | null>(null);
   const statusSecondsTextRef = useRef<HTMLSpanElement | null>(null);
-  const lastStateUpdateTimeRef = useRef<number>(0);
+  const headerChordTextRef = useRef<HTMLSpanElement | null>(null);
+  const statusChordTextRef = useRef<HTMLSpanElement | null>(null);
+  const statusActiveCountRef = useRef<HTMLSpanElement | null>(null);
+  const statusActiveNotesListRef = useRef<HTMLSpanElement | null>(null);
+  const lastDisplayedChordRef = useRef<string>('—');
+  const lastDisplayedNotesKeyRef = useRef<string>('');
+  const playerViewModeRef = useRef<'notes' | 'sheet-music'>(playerViewMode);
+  playerViewModeRef.current = playerViewMode;
+  useEffect(() => {
+    if (playerViewMode === 'notes') {
+      renderTriggerRef.current?.();
+    }
+  }, [playerViewMode]);
   const lastActiveVisualKeysRef = useRef<Set<number>>(new Set());
   const renderTriggerRef = useRef<(() => void) | null>(null);
 
@@ -590,6 +762,9 @@ export default function App() {
   useEffect(() => {
     if (!isPlaying) {
       currentTimeMsRef.current = currentTimeMs;
+      if (scrubberInputRef.current) {
+        scrubberInputRef.current.value = String(Math.round(currentTimeMs));
+      }
     }
   }, [currentTimeMs, isPlaying]);
 
@@ -717,12 +892,13 @@ export default function App() {
     return Math.min(15000, maxDur);
   }, [activeNotes]);
 
-  // Live Active Diagnostics (efficient windowed search on sorted notes)
-  const currentAudioClockMs = currentTimeMs;
+  const allChords = useMemo(() => {
+    return activeSong?.chords || activeTranscription?.chords || [];
+  }, [activeSong?.chords, activeTranscription?.chords]);
 
   const currentlyActiveNotes = useMemo(() => {
     if (activeNotes.length === 0) return [];
-    const curTime = currentAudioClockMs;
+    const curTime = currentTimeMs;
     const result: MIDINote[] = [];
     let low = 0, high = activeNotes.length;
     while (low < high) {
@@ -738,15 +914,26 @@ export default function App() {
       }
     }
     return result;
-  }, [activeNotes, currentAudioClockMs, maxNoteDuration]);
-
-  const allChords = useMemo(() => {
-    return activeSong?.chords || activeTranscription?.chords || [];
-  }, [activeSong?.chords, activeTranscription?.chords]);
+  }, [activeNotes, currentTimeMs, maxNoteDuration]);
 
   const currentlyActiveChord = useMemo(() => {
-    return allChords.find(c => currentAudioClockMs >= c.time && currentAudioClockMs < (c.time + c.duration)) || null;
-  }, [allChords, currentAudioClockMs]);
+    return allChords.find(c => currentTimeMs >= c.time && currentTimeMs < (c.time + c.duration)) || null;
+  }, [allChords, currentTimeMs]);
+
+  const timelineNoteTicks = useMemo(() => {
+    if (activeNotes.length === 0 || activeNotes.length >= 500) return [];
+    const dur = effectiveDurationMs || 1;
+    return activeNotes.slice(0, 150).map((n) => Math.min(100, Math.max(0, (n.time / dur) * 100)));
+  }, [activeNotes, effectiveDurationMs]);
+
+  const timelineChordTicks = useMemo(() => {
+    if (allChords.length === 0) return [];
+    const dur = effectiveDurationMs || 1;
+    return allChords.map((c) => ({
+      leftPct: Math.min(100, Math.max(0, (c.time / dur) * 100)),
+      title: `Chord: ${c.chord} at ${(c.time / 1000).toFixed(2)}s`,
+    }));
+  }, [allChords, effectiveDurationMs]);
 
   // Handle parsing & loading real binary .mid file
   const handleParseAndLoadMidiFile = async (midiUrlToUse?: string) => {
@@ -990,7 +1177,7 @@ export default function App() {
 
   // Step & Jump Inspection Handlers
   const handleStepForward100ms = () => {
-    const newMs = Math.min(effectiveDurationMs, currentTimeMs + 100);
+    const newMs = Math.min(effectiveDurationMs, currentTimeMsRef.current + 100);
     setCurrentTimeMs(newMs);
     currentTimeMsRef.current = newMs;
     notesScheduledTracker.current.clear();
@@ -999,7 +1186,7 @@ export default function App() {
   };
 
   const handleStepBackward100ms = () => {
-    const newMs = Math.max(0, currentTimeMs - 100);
+    const newMs = Math.max(0, currentTimeMsRef.current - 100);
     setCurrentTimeMs(newMs);
     currentTimeMsRef.current = newMs;
     notesScheduledTracker.current.clear();
@@ -1009,7 +1196,8 @@ export default function App() {
 
   const handleJumpNextChord = () => {
     if (allChords.length === 0) return;
-    const target = allChords.find(c => c.time > currentTimeMs + 25);
+    const curMs = currentTimeMsRef.current;
+    const target = allChords.find(c => c.time > curMs + 25);
     if (target) {
       setCurrentTimeMs(target.time);
       currentTimeMsRef.current = target.time;
@@ -1021,9 +1209,10 @@ export default function App() {
 
   const handleJumpPrevChord = () => {
     if (allChords.length === 0) return;
+    const curMs = currentTimeMsRef.current;
     let targetTime = 0;
     for (let i = allChords.length - 1; i >= 0; i--) {
-      if (allChords[i].time < currentTimeMs - 25) {
+      if (allChords[i].time < curMs - 25) {
         targetTime = allChords[i].time;
         break;
       }
@@ -1037,7 +1226,8 @@ export default function App() {
 
   const handleJumpNextNote = () => {
     if (activeNotes.length === 0) return;
-    const target = activeNotes.find(n => n.time > currentTimeMs + 15);
+    const curMs = currentTimeMsRef.current;
+    const target = activeNotes.find(n => n.time > curMs + 15);
     if (target) {
       setCurrentTimeMs(target.time);
       currentTimeMsRef.current = target.time;
@@ -1049,9 +1239,10 @@ export default function App() {
 
   const handleJumpPrevNote = () => {
     if (activeNotes.length === 0) return;
+    const curMs = currentTimeMsRef.current;
     let targetTime = 0;
     for (let i = activeNotes.length - 1; i >= 0; i--) {
-      if (activeNotes[i].time < currentTimeMs - 15) {
+      if (activeNotes[i].time < curMs - 15) {
         targetTime = activeNotes[i].time;
         break;
       }
@@ -1120,49 +1311,7 @@ export default function App() {
     };
   }, [diagnosticTargetNotes, activeSong, activeTranscription, selectedTrackIds, audioDurationSec]);
 
-  // Log detailed Mirelo diagnostic validation report to console
-  useEffect(() => {
-    if (diagnosticTargetNotes.length === 0) return;
-
-    const first10Table = diagnosticStats.first10.map((n, i) => ({
-      '#': i + 1,
-      'Pitch': n.note,
-      'Name': midiToNoteName(n.note),
-      'Start (ms)': n.time,
-      'Start (s)': (n.time / 1000).toFixed(2),
-      'Duration (ms)': n.duration,
-      'Duration (s)': (n.duration / 1000).toFixed(2),
-      'Velocity': n.velocity,
-    }));
-
-    const last5Table = diagnosticStats.last5.map((n, i) => ({
-      '#': diagnosticStats.totalNotes - diagnosticStats.last5.length + i + 1,
-      'Pitch': n.note,
-      'Name': midiToNoteName(n.note),
-      'Start (ms)': n.time,
-      'Start (s)': (n.time / 1000).toFixed(2),
-      'Duration (ms)': n.duration,
-      'Duration (s)': (n.duration / 1000).toFixed(2),
-      'Velocity': n.velocity,
-    }));
-
-    console.log('%c[Mirelo Experimental Diagnostics Report]', 'color: #c5a059; font-weight: bold; font-size: 14px;');
-    console.table({
-      'Number of Tracks': diagnosticStats.numTracks,
-      'Selected Track': diagnosticStats.selectedTrack,
-      'Total Notes': diagnosticStats.totalNotes,
-      'Min Pitch': `${diagnosticStats.minPitch} (${midiToNoteName(diagnosticStats.minPitch)})`,
-      'Max Pitch': `${diagnosticStats.maxPitch} (${midiToNoteName(diagnosticStats.maxPitch)})`,
-      'Min Start Time': `${diagnosticStats.minStart} ms (${(diagnosticStats.minStart / 1000).toFixed(2)}s)`,
-      'Max Start Time': `${diagnosticStats.maxStart} ms (${(diagnosticStats.maxStart / 1000).toFixed(2)}s)`,
-      'Original Audio Duration': `${diagnosticStats.originalAudioDurationMs} ms (${(diagnosticStats.originalAudioDurationMs / 1000).toFixed(2)}s)`,
-      'Mirelo Duration': `${diagnosticStats.mireloDurationMs} ms (${(diagnosticStats.mireloDurationMs / 1000).toFixed(2)}s)`,
-      'Total Chords': diagnosticStats.totalChords,
-      'Performance Assessment': diagnosticStats.isRealisticPerformance ? 'Realistic musical score verified' : 'Requires inspection',
-    });
-    console.log('First 10 Notes:', first10Table);
-    console.log('Last 5 Notes:', last5Table);
-  }, [diagnosticStats, diagnosticTargetNotes]);
+  // Keep diagnosticStats available for optional debug inspector without allocating console tables on song change
 
   // Experimental Test Runner States
   const [testStatus, setTestStatus] = useState<string>('Ready for test');
@@ -1263,9 +1412,8 @@ export default function App() {
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
 
-  // Subscribe to sample loading states and preload all instruments
+  // Subscribe to sample loading states and unlock audio on user gesture; tear down player on unmount
   useEffect(() => {
-    synthInstance.preloadAll();
     const unsubscribe = synthInstance.subscribeLoading((loading, id) => {
       setIsLoadingSamples(loading);
       setLoadingInstrument(id);
@@ -1287,8 +1435,19 @@ export default function App() {
       window.removeEventListener('pointerdown', unlockOnGesture);
       window.removeEventListener('keydown', unlockOnGesture);
       window.removeEventListener('touchstart', unlockOnGesture);
+      synchronizedPlayer.destroy();
+      synthInstance.stopManualNotesSequence();
     };
   }, []);
+
+  // Only load the currently selected instrument samples once authenticated (other instruments load on-demand)
+  const hasPreloadedInstrumentRef = useRef(false);
+  useEffect(() => {
+    if (session?.user?.id && !hasPreloadedInstrumentRef.current) {
+      hasPreloadedInstrumentRef.current = true;
+      void synthInstance.loadInstrument(instrument);
+    }
+  }, [session?.user?.id, instrument]);
 
   // Synchronize synth settings
   useEffect(() => {
@@ -1649,13 +1808,27 @@ export default function App() {
     return getNoteLayout(minPitch, maxPitch);
   }, [minPitch, maxPitch]);
 
-  // High-performance O(1) pitch lookup map for canvas columns
-  const keysLayoutMap = useMemo(() => {
+  // High-performance O(1) pitch lookup map and precomputed lane divider indices for canvas columns
+  const { keysLayoutMap, regularWhiteLaneIndices, octaveWhiteLaneIndices } = useMemo(() => {
     const map = new Map<number, PianoKeyInfo>();
+    const regular: number[] = [];
+    const octave: number[] = [];
     for (let i = 0; i < keysLayout.length; i++) {
-      map.set(keysLayout[i].note, keysLayout[i]);
+      const k = keysLayout[i];
+      map.set(k.note, k);
+      if (!k.isBlack) {
+        if (k.label.startsWith('C')) {
+          octave.push(k.whiteIndex);
+        } else {
+          regular.push(k.whiteIndex);
+        }
+      }
     }
-    return map;
+    return {
+      keysLayoutMap: map,
+      regularWhiteLaneIndices: regular,
+      octaveWhiteLaneIndices: octave,
+    };
   }, [keysLayout]);
 
   const getNoteColumnX = (pitch: number, canvasWidth: number) => {
@@ -1696,78 +1869,6 @@ export default function App() {
       });
     }
   };
-
-  // High-efficiency oscilloscope: only animates when audio is actively playing, zero allocation per frame
-  useEffect(() => {
-    let oscFrameId: number | null = null;
-    const canvas = oscilloscopeRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const drawBaseline = () => {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.strokeStyle = '#202025';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(0, canvas.height / 2);
-      ctx.lineTo(canvas.width, canvas.height / 2);
-      ctx.stroke();
-    };
-
-    if (!isPlaying) {
-      drawBaseline();
-      return () => {
-        if (oscFrameId !== null) cancelAnimationFrame(oscFrameId);
-      };
-    }
-
-    const analyser = synthInstance.getAnalyser();
-    const bufferLength = analyser ? analyser.frequencyBinCount : 256;
-    const dataArray = new Uint8Array(bufferLength);
-
-    const drawOsc = () => {
-      const currentAnalyser = synthInstance.getAnalyser();
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      if (!currentAnalyser) {
-        drawBaseline();
-        return;
-      }
-
-      currentAnalyser.getByteTimeDomainData(dataArray);
-
-      ctx.lineWidth = 1.25;
-      ctx.strokeStyle = '#c5a059';
-      ctx.beginPath();
-
-      const sliceWidth = canvas.width / bufferLength;
-      let x = 0;
-
-      for (let i = 0; i < bufferLength; i++) {
-        const v = dataArray[i] / 128.0;
-        const y = (v * canvas.height) / 2;
-
-        if (i === 0) {
-          ctx.moveTo(x, y);
-        } else {
-          ctx.lineTo(x, y);
-        }
-
-        x += sliceWidth;
-      }
-
-      ctx.lineTo(canvas.width, canvas.height / 2);
-      ctx.stroke();
-
-      oscFrameId = requestAnimationFrame(drawOsc);
-    };
-
-    oscFrameId = requestAnimationFrame(drawOsc);
-    return () => {
-      if (oscFrameId !== null) cancelAnimationFrame(oscFrameId);
-    };
-  }, [isPlaying]);
 
   // Dedicated Canvas Resize Observer with requestAnimationFrame decoupling
   useEffect(() => {
@@ -1825,11 +1926,51 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const syncTimelineAndStatusDom = (timeMs: number) => {
+      if (timelineProgressRef.current && effectiveDurationMs > 0) {
+        const pct = Math.min(100, Math.max(0, (timeMs / effectiveDurationMs) * 100));
+        timelineProgressRef.current.style.width = `${pct}%`;
+        if (timelineThumbRef.current) {
+          timelineThumbRef.current.style.left = `calc(${pct}% - 6px)`;
+        }
+      }
+      if (scrubberInputRef.current) {
+        scrubberInputRef.current.value = String(Math.round(timeMs));
+      }
+      const formattedTime = formatTimeWithMs(timeMs);
+      if (timelineTimeTextRef.current) {
+        timelineTimeTextRef.current.textContent = formattedTime;
+      }
+      if (statusTimeTextRef.current) {
+        statusTimeTextRef.current.textContent = formattedTime;
+      }
+      if (statusSecondsTextRef.current) {
+        statusSecondsTextRef.current.textContent = `(${(timeMs / 1000).toFixed(3)}s)`;
+      }
+
+      if (allChords.length > 0) {
+        const curChord = allChords.find(c => timeMs >= c.time && timeMs < c.time + c.duration);
+        const chordText = curChord ? curChord.chord : '—';
+        if (chordText !== lastDisplayedChordRef.current) {
+          lastDisplayedChordRef.current = chordText;
+          if (statusChordTextRef.current) {
+            statusChordTextRef.current.textContent = chordText;
+          }
+          if (headerChordTextRef.current) {
+            headerChordTextRef.current.textContent = curChord ? curChord.chord : (allChords[0]?.chord || '—');
+          }
+        }
+      } else if (lastDisplayedChordRef.current !== '—') {
+        lastDisplayedChordRef.current = '—';
+        if (statusChordTextRef.current) statusChordTextRef.current.textContent = '—';
+        if (headerChordTextRef.current) headerChordTextRef.current.textContent = '—';
+      }
+    };
+
     const renderLoop = () => {
       let currentPlaybackTimeMs = currentTimeMsRef.current;
 
       if (isPlaying) {
-        const nowMs = performance.now();
         // Single Master Clock anchored exclusively to AudioContext.currentTime via synchronizedPlayer
         let nextTimeMs = synchronizedPlayer.getCurrentTimelineSec() * 1000;
 
@@ -1856,105 +1997,16 @@ export default function App() {
         }
 
         currentTimeMsRef.current = nextTimeMs;
-
-        // High-frequency direct DOM updates for timeline without triggering React re-renders
-        if (timelineProgressRef.current && effectiveDurationMs > 0) {
-          const pct = Math.min(100, Math.max(0, (nextTimeMs / effectiveDurationMs) * 100));
-          timelineProgressRef.current.style.width = `${pct}%`;
-          if (timelineThumbRef.current) {
-            timelineThumbRef.current.style.left = `calc(${pct}% - 6px)`;
-          }
-        }
-        const formattedTime = formatTimeWithMs(nextTimeMs);
-        if (timelineTimeTextRef.current) {
-          timelineTimeTextRef.current.textContent = formattedTime;
-        }
-        if (statusTimeTextRef.current) {
-          statusTimeTextRef.current.textContent = formattedTime;
-        }
-        if (statusSecondsTextRef.current) {
-          statusSecondsTextRef.current.textContent = `(${(nextTimeMs / 1000).toFixed(3)}s)`;
-        }
-
-        // Throttle React state updates to ~4Hz (every 250ms) to update low-frequency UI like chord display
-        if (nowMs - lastStateUpdateTimeRef.current >= 250) {
-          lastStateUpdateTimeRef.current = nowMs;
-          setCurrentTimeMs(nextTimeMs);
-        }
+        syncTimelineAndStatusDom(nextTimeMs);
       } else {
         previousTimeRef.current = null;
       }
 
       currentPlaybackTimeMs = currentTimeMsRef.current;
 
-      // --- CANVAS WATERFALL RENDERING ---
-      ctx.fillStyle = '#08080a';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
       const dpr = window.devicePixelRatio || 1;
       const playheadY = canvas.height - 4 * dpr;
-
-      // 1. Subtle rhythmic beat grid lines (batched single stroke)
-      const beatIntervalMs = (60000 / (Math.max(30, activeSong ? activeSong.bpm : 120) * tempoScale));
-      const beatPx = beatIntervalMs * waterfallSpeed * dpr;
-      if (beatPx > 20) {
-        const beatOffset = (currentPlaybackTimeMs * waterfallSpeed * dpr) % beatPx;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.015)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let y = playheadY - beatOffset; y >= 0; y -= beatPx) {
-          ctx.moveTo(0, y);
-          ctx.lineTo(canvas.width, y);
-        }
-        ctx.stroke();
-      }
-
-      // 2. Draw subtle background vertical lane dividers (batched into 2 path passes)
-      const colWidth = canvas.width / numWhiteKeys;
-      ctx.lineWidth = 1;
-
-      // Regular white key dividers
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.012)';
-      ctx.beginPath();
-      keysLayout.forEach((key) => {
-        if (!key.isBlack && !key.label.startsWith('C')) {
-          const x = key.whiteIndex * colWidth + colWidth - 1;
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, canvas.height);
-        }
-      });
-      ctx.stroke();
-
-      // Octave C key dividers
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
-      ctx.beginPath();
-      keysLayout.forEach((key) => {
-        if (!key.isBlack && key.label.startsWith('C')) {
-          const x = key.whiteIndex * colWidth + colWidth - 1;
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, canvas.height);
-        }
-      });
-      ctx.stroke();
-
-      // 3. Playhead collision strike line (Authoritative contact line with piano)
-      ctx.strokeStyle = 'rgba(216, 186, 127, 0.75)';
-      ctx.lineWidth = 1.5 * dpr;
-      ctx.beginPath();
-      ctx.moveTo(0, playheadY);
-      ctx.lineTo(canvas.width, playheadY);
-      ctx.stroke();
-
-      ctx.fillStyle = '#d8ba7f';
-      ctx.beginPath();
-      ctx.arc(6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
-      ctx.arc(canvas.width - 6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
-      ctx.fill();
-
-      const notesHittingThisFrame = new Set<number>();
       const speedDpr = waterfallSpeed * dpr;
-
-      // 4. Draw falling notes (using binary search windowed scan)
       const maxVisibleTime = currentPlaybackTimeMs + (playheadY + 20) / speedDpr;
       const minVisibleTime = currentPlaybackTimeMs - (canvas.height - playheadY + 20) / speedDpr - maxNoteDuration;
 
@@ -1965,72 +2017,166 @@ export default function App() {
         else vHigh = mid;
       }
 
-      for (let i = vLow; i < activeNotes.length; i++) {
-        const note = activeNotes[i];
-        if (note.time > maxVisibleTime) {
-          break; // subsequent notes are off screen at the top
-        }
+      const notesHittingThisFrame = new Set<number>();
+      const isCanvasHidden = playerViewModeRef.current === 'sheet-music' || (typeof document !== 'undefined' && document.hidden);
 
-        const bottomY = playheadY - (note.time - currentPlaybackTimeMs) * speedDpr;
-        const topY = bottomY - note.duration * speedDpr;
-
-        if (bottomY < -20 || topY > canvas.height + 20) continue;
-
-        const isActive = currentPlaybackTimeMs >= note.time && currentPlaybackTimeMs < (note.time + note.duration);
-
-        if (isActive) {
-          notesHittingThisFrame.add(note.note);
-          if (isPlaying && Math.random() > 0.88) {
-            spawnImpactParticles(note.note);
+      if (isCanvasHidden) {
+        // Sheet music view or background tab: skip expensive 2D canvas drawing while keeping key/status sync lightweight
+        for (let i = vLow; i < activeNotes.length; i++) {
+          const note = activeNotes[i];
+          if (note.time > currentPlaybackTimeMs) break;
+          if (currentPlaybackTimeMs < note.time + note.duration) {
+            notesHittingThisFrame.add(note.note);
           }
         }
+      } else {
+        // --- CANVAS WATERFALL RENDERING ---
+        ctx.fillStyle = '#08080a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        const { x, width } = getNoteColumnX(note.note, canvas.width);
-        const drawWidth = Math.max(1, width - 2);
-        const noteHeight = Math.max(4 * dpr, bottomY - topY);
-        const maxRadius = Math.max(0, Math.min(drawWidth / 2, noteHeight / 2));
-        const radius = Math.max(0, Math.min(3 * dpr, maxRadius));
-
-        if (isActive) {
-          // Subtle warm glow halo without expensive canvas shadowBlur
-          ctx.fillStyle = activeTheme.glow;
-          ctx.globalAlpha = 0.35;
+        // 1. Subtle rhythmic beat grid lines (batched single stroke)
+        const beatIntervalMs = (60000 / (Math.max(30, activeSong ? activeSong.bpm : 120) * tempoScale));
+        const beatPx = beatIntervalMs * waterfallSpeed * dpr;
+        if (beatPx > 20) {
+          const beatOffset = (currentPlaybackTimeMs * waterfallSpeed * dpr) % beatPx;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.015)';
+          ctx.lineWidth = 1;
           ctx.beginPath();
-          if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2, radius + 1);
-          } else {
-            ctx.rect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2);
+          for (let y = playheadY - beatOffset; y >= 0; y -= beatPx) {
+            ctx.moveTo(0, y);
+            ctx.lineTo(canvas.width, y);
           }
-          ctx.fill();
-          ctx.globalAlpha = 1.0;
+          ctx.stroke();
         }
 
+        // 2. Draw subtle background vertical lane dividers using precomputed indices
+        const colWidth = canvas.width / numWhiteKeys;
+        ctx.lineWidth = 1;
+
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.012)';
         ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(x + 1, topY, drawWidth, noteHeight, radius);
-        } else {
-          ctx.rect(x + 1, topY, drawWidth, noteHeight);
+        for (let idx = 0; idx < regularWhiteLaneIndices.length; idx++) {
+          const x = regularWhiteLaneIndices[idx] * colWidth + colWidth - 1;
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, canvas.height);
         }
+        ctx.stroke();
 
-        ctx.fillStyle = isActive ? '#f5e4bb' : (activeTheme.primary + 'c0');
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+        ctx.beginPath();
+        for (let idx = 0; idx < octaveWhiteLaneIndices.length; idx++) {
+          const x = octaveWhiteLaneIndices[idx] * colWidth + colWidth - 1;
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, canvas.height);
+        }
+        ctx.stroke();
+
+        // 3. Playhead collision strike line
+        ctx.strokeStyle = 'rgba(216, 186, 127, 0.75)';
+        ctx.lineWidth = 1.5 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(0, playheadY);
+        ctx.lineTo(canvas.width, playheadY);
+        ctx.stroke();
+
+        ctx.fillStyle = '#d8ba7f';
+        ctx.beginPath();
+        ctx.arc(6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
+        ctx.arc(canvas.width - 6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
         ctx.fill();
 
-        if (isActive) {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-          ctx.fillRect(x + 2, topY + 1.5, drawWidth - 2, 2 * dpr);
+        // 4. Draw falling notes (using binary search windowed scan)
+        for (let i = vLow; i < activeNotes.length; i++) {
+          const note = activeNotes[i];
+          if (note.time > maxVisibleTime) {
+            break;
+          }
+
+          const bottomY = playheadY - (note.time - currentPlaybackTimeMs) * speedDpr;
+          const topY = bottomY - note.duration * speedDpr;
+
+          if (bottomY < -20 || topY > canvas.height + 20) continue;
+
+          const isActive = currentPlaybackTimeMs >= note.time && currentPlaybackTimeMs < (note.time + note.duration);
+
+          if (isActive) {
+            notesHittingThisFrame.add(note.note);
+            if (isPlaying && Math.random() > 0.88) {
+              spawnImpactParticles(note.note);
+            }
+          }
+
+          const { x, width } = getNoteColumnX(note.note, canvas.width);
+          const drawWidth = Math.max(1, width - 2);
+          const noteHeight = Math.max(4 * dpr, bottomY - topY);
+          const maxRadius = Math.max(0, Math.min(drawWidth / 2, noteHeight / 2));
+          const radius = Math.max(0, Math.min(3 * dpr, maxRadius));
+
+          if (isActive) {
+            ctx.fillStyle = activeTheme.glow;
+            ctx.globalAlpha = 0.35;
+            ctx.beginPath();
+            if (typeof ctx.roundRect === 'function') {
+              ctx.roundRect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2, radius + 1);
+            } else {
+              ctx.rect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2);
+            }
+            ctx.fill();
+            ctx.globalAlpha = 1.0;
+          }
+
+          ctx.beginPath();
+          if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(x + 1, topY, drawWidth, noteHeight, radius);
+          } else {
+            ctx.rect(x + 1, topY, drawWidth, noteHeight);
+          }
+
+          ctx.fillStyle = isActive ? '#f5e4bb' : (activeTheme.primary + 'c0');
+          ctx.fill();
+
+          if (isActive) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+            ctx.fillRect(x + 2, topY + 1.5, drawWidth - 2, 2 * dpr);
+          }
+
+          if (showNoteLabels && noteHeight > 14 * dpr && drawWidth > 14 * dpr) {
+            const noteName = midiToNoteName(note.note);
+            ctx.fillStyle = isActive ? '#261b07' : 'rgba(255, 255, 255, 0.72)';
+            ctx.font = `600 ${Math.min(9 * dpr, drawWidth * 0.42)}px ui-sans-serif, system-ui, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(noteName, x + 1 + drawWidth / 2, topY + noteHeight / 2);
+          }
         }
 
-        if (showNoteLabels && noteHeight > 14 * dpr && drawWidth > 14 * dpr) {
-          const noteName = midiToNoteName(note.note);
-          ctx.fillStyle = isActive ? '#261b07' : 'rgba(255, 255, 255, 0.72)';
-          ctx.font = `600 ${Math.min(9 * dpr, drawWidth * 0.42)}px ui-sans-serif, system-ui, sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(noteName, x + 1 + drawWidth / 2, topY + noteHeight / 2);
+        // 5. Update and render warm ambient particles (batched zero-allocation draw)
+        const particles = particlesRef.current;
+        if (particles.length > 0) {
+          ctx.fillStyle = activeTheme.primary;
+          for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            p.vy += 0.03;
+            p.alpha -= 0.024;
+
+            if (p.alpha <= 0) {
+              particles.splice(i, 1);
+              continue;
+            }
+
+            ctx.globalAlpha = Math.max(0, p.alpha);
+            ctx.beginPath();
+            const particleRadius = Math.max(0.5, (p.size || 1) * dpr);
+            ctx.arc(p.x, p.y, particleRadius, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1.0;
         }
       }
 
-      // Synchronize note hits with virtual visual key highlights only when changed
+      // Synchronize note hits with virtual visual key highlights & status readout via refs only when changed
       if (isPlaying) {
         const lastKeys = lastActiveVisualKeysRef.current;
         const compKeys = activeComputerKeys.current;
@@ -2054,34 +2200,23 @@ export default function App() {
           lastActiveVisualKeysRef.current = merged;
           dispatchActiveVisualKeys(merged);
         }
-      }
 
-      // 5. Update and render warm ambient particles (batched zero-allocation draw)
-      const particles = particlesRef.current;
-      if (particles.length > 0) {
-        ctx.fillStyle = activeTheme.primary;
-        for (let i = particles.length - 1; i >= 0; i--) {
-          const p = particles[i];
-          p.x += p.vx;
-          p.y += p.vy;
-          p.vy += 0.03;
-          p.alpha -= 0.024;
-
-          if (p.alpha <= 0) {
-            particles.splice(i, 1);
-            continue;
+        const noteKey = Array.from(notesHittingThisFrame).join(',');
+        if (noteKey !== lastDisplayedNotesKeyRef.current) {
+          lastDisplayedNotesKeyRef.current = noteKey;
+          if (statusActiveCountRef.current) {
+            statusActiveCountRef.current.textContent = String(notesHittingThisFrame.size);
+            statusActiveCountRef.current.className = `font-semibold ${notesHittingThisFrame.size > 0 ? 'text-[#a3d99b]' : 'text-[#787369]'}`;
           }
-
-          ctx.globalAlpha = Math.max(0, p.alpha);
-          ctx.beginPath();
-          const particleRadius = Math.max(0.5, (p.size || 1) * dpr);
-          ctx.arc(p.x, p.y, particleRadius, 0, Math.PI * 2);
-          ctx.fill();
+          if (statusActiveNotesListRef.current) {
+            statusActiveNotesListRef.current.textContent = notesHittingThisFrame.size > 0
+              ? `(${Array.from(notesHittingThisFrame).map(n => midiToNoteName(n)).join(', ')})`
+              : '';
+          }
         }
-        ctx.globalAlpha = 1.0;
       }
 
-      // Pause loop if not playing and particles are depleted
+      // Pause loop cleanly if not playing and particles are depleted
       if (!isPlaying && particlesRef.current.length === 0) {
         requestRef.current = null;
         return;
@@ -2096,6 +2231,13 @@ export default function App() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && playerViewModeRef.current !== 'sheet-music') {
+        renderTriggerRef.current?.();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     if (requestRef.current !== null) {
       cancelAnimationFrame(requestRef.current);
       requestRef.current = null;
@@ -2103,23 +2245,24 @@ export default function App() {
     requestRef.current = requestAnimationFrame(renderLoop);
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (requestRef.current !== null) {
         cancelAnimationFrame(requestRef.current);
         requestRef.current = null;
       }
       renderTriggerRef.current = null;
     };
-  }, [activeTab, isPlaying, activeSong, activeNotes, keysLayout, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, tempoScale, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
+  }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, tempoScale, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
 
   const handleSongChange = (songId: string) => {
     setSelectedSongId(songId);
+    setSheetMusicLoadError(false);
     setTranspose(0);
     setIsPlaying(false);
     synchronizedPlayer.pause();
     synchronizedPlayer.seek(0);
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
-    lastStateUpdateTimeRef.current = performance.now();
     lastScheduledTimeMs.current = 0;
     notesScheduledTracker.current.clear();
     synthInstance.silenceAll();
@@ -2129,8 +2272,9 @@ export default function App() {
     setLoopB(null);
     if (timelineProgressRef.current) timelineProgressRef.current.style.width = '0%';
     if (timelineThumbRef.current) timelineThumbRef.current.style.left = '-6px';
-    if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.00';
-    if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.00';
+    if (scrubberInputRef.current) scrubberInputRef.current.value = '0';
+    if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.000';
+    if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
@@ -2147,6 +2291,7 @@ export default function App() {
       synthInstance.silenceAll();
       lastActiveVisualKeysRef.current = new Set(activeComputerKeys.current);
       dispatchActiveVisualKeys(new Set(activeComputerKeys.current));
+      setCurrentTimeMs(currentTimeMsRef.current);
       if (renderTriggerRef.current) renderTriggerRef.current();
     } else {
       // If at or near the end of the song, restart from beginning
@@ -2178,13 +2323,13 @@ export default function App() {
     synthInstance.silenceAll();
     setCurrentTimeMs(0);
     currentTimeMsRef.current = 0;
-    lastStateUpdateTimeRef.current = performance.now();
     lastActiveVisualKeysRef.current = new Set(activeComputerKeys.current);
     dispatchActiveVisualKeys(new Set(activeComputerKeys.current));
     if (timelineProgressRef.current) timelineProgressRef.current.style.width = '0%';
     if (timelineThumbRef.current) timelineThumbRef.current.style.left = '-6px';
-    if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.00';
-    if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.00';
+    if (scrubberInputRef.current) scrubberInputRef.current.value = '0';
+    if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.000';
+    if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
@@ -2193,7 +2338,6 @@ export default function App() {
     setCurrentTimeMs(timeVal);
     currentTimeMsRef.current = timeVal;
     synchronizedPlayer.seek(timeVal / 1000);
-    lastStateUpdateTimeRef.current = performance.now();
     lastScheduledTimeMs.current = timeVal;
     notesScheduledTracker.current.clear();
     synthInstance.silenceAll();
@@ -2203,6 +2347,9 @@ export default function App() {
       if (timelineThumbRef.current) {
         timelineThumbRef.current.style.left = `calc(${pct}% - 6px)`;
       }
+    }
+    if (scrubberInputRef.current) {
+      scrubberInputRef.current.value = String(Math.round(timeVal));
     }
     const formatted = formatTimeWithMs(timeVal);
     if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = formatted;
@@ -2378,12 +2525,6 @@ export default function App() {
     const rawJobId = explicitJobId || result.metadata?.jobId;
     const jobId = cleanJobId(rawJobId);
 
-    console.log('transcription complete', {
-      jobId: jobId || null,
-      songId: result.metadata?.songId || null,
-      title: result.title,
-    });
-
     if (!jobId) {
       console.error('[Mirelo Direct] No valid Mirelo Job ID provided to applyCompletedTranscription');
       setTranscribeProgress(null);
@@ -2395,19 +2536,11 @@ export default function App() {
     let newSong: Song;
 
     try {
-      console.log(`[Mirelo Direct] Step 1: Requesting binary .mid artifact for real Mirelo job ID: "${jobId}"...`);
       const midRes = await authFetch(`/api/transcribe/midi-file/${encodeURIComponent(jobId)}`);
       if (!midRes.ok) throw new Error(`HTTP ${midRes.status} fetching binary .mid file for job ${jobId}`);
       const arrayBuffer = await midRes.arrayBuffer();
 
-      const hashBuffer = await crypto.subtle.digest('SHA-256', arrayBuffer);
-      const sha256 = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
-
       const parsed = parseMIDIFile(arrayBuffer, result.title);
-
-      console.log(`[Mirelo Direct] Downloaded bytes: ${arrayBuffer.byteLength}`);
-      console.log(`[Mirelo Direct] SHA-256: ${sha256}`);
-      console.log(`[Mirelo Direct] parseMIDIFile() note count: ${parsed.notes.length}`);
 
       const songDbId = result.metadata?.songId;
       let resolvedAudioUrl = result.audioUrl;
@@ -2453,6 +2586,7 @@ export default function App() {
           notes: t.notes,
         })),
         rawMidiUrl: `/api/transcribe/midi-file/${jobId}`,
+        sheetMusicPdfUrl: result.sheetMusicPdfUrl,
         audioUrl: resolvedAudioUrl,
         jobId: jobId,
       };
@@ -2465,11 +2599,6 @@ export default function App() {
         ? newSong.tracks.filter(t => defaultTrackIds.includes(t.id)).flatMap(t => t.notes)
         : newSong.notes;
       const syncId = newSong.songDbId || newSong.jobId || newSong.id;
-
-      console.log('[PostTranscription] Step 2: Loading synchronized MIDI + audio into player...', {
-        syncId,
-        hasAudioUrl: Boolean(resolvedAudioUrl),
-      });
 
       // Initialize synchronized player with Signalsmith Stretch + master hardware clock
       if (resolvedAudioUrl) {
@@ -2487,7 +2616,6 @@ export default function App() {
 
         // If local blob decoding failed (e.g. mobile video container .mov/.mp4), fall back to R2 extracted audio
         if (!synchronizedPlayer.hasLoadedAudio() && songDbId && resolvedAudioUrl.startsWith('blob:')) {
-          console.log('[PostTranscription] Local blob decode returned no audio buffer; falling back to R2 audio URL...');
           const r2AudioUrl = await fetchPresignedAudioUrl();
           if (r2AudioUrl) {
             resolvedAudioUrl = r2AudioUrl;
@@ -2524,8 +2652,6 @@ export default function App() {
           localStorage.setItem(`pitchscribe_active_song_${activeUid}`, songDbId || jobId);
         } catch (_) {}
       }
-
-      console.log(`[Mirelo Direct] Song notes.length after applyCompletedTranscription: ${newSong.notes.length}`);
     } catch (err: any) {
       console.error('[Mirelo Direct] Binary fetch failed:', err.message);
       setTranscribeProgress(null);
@@ -2555,14 +2681,6 @@ export default function App() {
     if (switchTab) {
       setActiveTab('player');
     }
-
-    console.log('song saved', {
-      songId: newSong.id,
-      songDbId: newSong.songDbId || null,
-      jobId,
-      hasAudio: synchronizedPlayer.hasLoadedAudio(),
-      switchTab,
-    });
 
     // Refresh library and credit balance when a transcription completes
     fetchLibraryMIDIsRef.current();
@@ -2632,6 +2750,7 @@ export default function App() {
                 storagePath: s.midiStoragePath || `${session.user.id}/${s.jobId}.mid`,
                 sizeBytes: 0,
                 hasOriginalAudio: Boolean(s.hasOriginalAudio),
+                sheetMusicPdfUrl: s.sheetMusicPdfUrl || null,
                 settings: s.settings || {},
               });
             }
@@ -2701,7 +2820,12 @@ export default function App() {
             if (match.songId && synchronizedPlayer.getCurrentSongId() === s.jobId) {
               synchronizedPlayer.promoteSongId(s.jobId, match.songId);
             }
-            return { ...s, songDbId: match.songId, settings: match.settings };
+            return {
+              ...s,
+              songDbId: match.songId,
+              settings: match.settings,
+              sheetMusicPdfUrl: s.sheetMusicPdfUrl || match.sheetMusicPdfUrl || undefined,
+            };
           }
           return s;
         }));
@@ -2791,9 +2915,9 @@ export default function App() {
     setRowError(null);
 
     try {
-      // 1. Always fetch fresh presigned audio URL from R2 when opening a song from My Songs
+      // 1. Fetch fresh presigned audio URL from R2 only for songs with persisted original audio
       let audioUrl: string | undefined = existingSong?.audioUrl;
-      if (item.songId) {
+      if (item.songId && item.hasOriginalAudio !== false) {
         try {
           const aResp = await authFetch(`/api/songs/${encodeURIComponent(item.songId)}/audio-url`);
           if (aResp.ok) {
@@ -2837,6 +2961,7 @@ export default function App() {
         notes: parsed.notes,
         bpm: parsed.bpm,
         audioUrl,
+        sheetMusicPdfUrl: item.sheetMusicPdfUrl || existingSong?.sheetMusicPdfUrl || undefined,
         tracks: parsed.tracks.map(t => ({
           id: t.id,
           name: t.name,
@@ -3138,7 +3263,6 @@ export default function App() {
         const savedJobId = localStorage.getItem('mirelo_active_job_id');
         const targetId = activeJobId || savedJobId;
         if (targetId && !isTranscribing) {
-          console.log(`[Lifecycle:Resume] Tab active / resumed from background. Checking Mirelo job ${targetId}...`);
           handleResumeExistingJob(targetId);
         }
       }
@@ -3668,15 +3792,17 @@ export default function App() {
 
   if (isResetPasswordRoute) {
     return (
-      <ResetPasswordScreen
-        onSuccess={() => {
-          setIsResetPasswordRoute(false);
-          setAuthView('login');
-          if (typeof window !== 'undefined') {
-            window.history.replaceState({}, document.title, '/');
-          }
-        }}
-      />
+      <Suspense fallback={<div className="min-h-screen bg-[#0C0C0C]" />}>
+        <ResetPasswordScreen
+          onSuccess={() => {
+            setIsResetPasswordRoute(false);
+            setAuthView('login');
+            if (typeof window !== 'undefined') {
+              window.history.replaceState({}, document.title, '/');
+            }
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -3892,7 +4018,7 @@ export default function App() {
                   {activeSong.chords && activeSong.chords.length > 0 && (
                     <div className="text-right flex items-center gap-1.5 bg-[#c5a059]/10 border border-[#c5a059]/20 px-2 py-0.5 rounded">
                       <span className="text-[#c5a059] uppercase text-[10px] tracking-wider font-medium">Chord</span>
-                      <span className="text-[#f5f2ec] font-editorial text-sm font-semibold">
+                      <span ref={headerChordTextRef} className="text-[#f5f2ec] font-editorial text-sm font-semibold">
                         {(() => {
                           const current = activeSong.chords.find(c => currentTimeMs >= c.time && currentTimeMs < c.time + c.duration);
                           return current ? current.chord : (activeSong.chords[0]?.chord || '—');
@@ -3916,10 +4042,64 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Unified Digital Piano Console (Falling notes + Keyboard + Integrated Controls) */}
+              {/* Unified Digital Piano Console (Falling notes / Sheet Music + Keyboard + Integrated Controls) */}
               <div className="rounded-lg border border-white/[0.07] overflow-hidden shadow-2xl bg-[#0c0c0e] flex flex-col">
+
+                {/* View Mode Toggle Bar (Notes | Sheet Music) */}
+                <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-[#101015] border-b border-white/[0.06]">
+                  <div
+                    role="tablist"
+                    aria-label="Player display mode"
+                    className="inline-grid grid-cols-2 gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={playerViewMode === 'notes'}
+                      onClick={() => {
+                        setPlayerViewMode('notes');
+                        setSheetMusicLoadError(false);
+                      }}
+                      className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                        playerViewMode === 'notes'
+                          ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                          : 'text-[#858076] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Notes
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={playerViewMode === 'sheet-music'}
+                      onClick={() => {
+                        setPlayerViewMode('sheet-music');
+                        setSheetMusicLoadError(false);
+                      }}
+                      className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                        playerViewMode === 'sheet-music'
+                          ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                          : 'text-[#858076] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Sheet Music
+                    </button>
+                  </div>
+
+                  {playerViewMode === 'sheet-music' && activeSong.sheetMusicPdfUrl && (
+                    <a
+                      href={activeSong.sheetMusicPdfUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hidden sm:flex min-h-[36px] px-3 py-1.5 rounded-full bg-[#16161a] hover:bg-[#1e1e24] border border-[#c5a059]/35 text-[#d8ba7f] hover:text-[#f5f2ec] text-xs font-sans font-medium items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-[#c5a059]" />
+                      <span>Open Sheet Music</span>
+                    </a>
+                  )}
+                </div>
                 
-                {/* 1. VISIBLE AUDIO PLAYHEAD TIMESTAMP BAR (Directly above falling-note canvas) */}
+                {/* 1. VISIBLE AUDIO PLAYHEAD TIMESTAMP BAR (Directly above falling-note canvas / sheet music) */}
                 <div className="player-statusbar flex flex-wrap items-center justify-between gap-2.5 px-4 py-2 bg-[#0d0d10] border-b border-white/[0.06] text-xs font-mono select-none">
                   <div className="flex flex-wrap items-center gap-2.5">
                     {/* Authoritative Audio Clock */}
@@ -3932,7 +4112,7 @@ export default function App() {
                     {/* Current Chord */}
                     <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#16161b] border border-white/[0.06] text-[#ede8df]">
                       <span className="text-[10px] uppercase tracking-wider text-[#787369] font-sans font-medium">Chord</span>
-                      <span className="font-semibold font-editorial text-sm text-[#c5a059]">
+                      <span ref={statusChordTextRef} className="font-semibold font-editorial text-sm text-[#c5a059]">
                         {currentlyActiveChord ? currentlyActiveChord.chord : '—'}
                       </span>
                     </div>
@@ -3940,14 +4120,12 @@ export default function App() {
                     {/* Active Notes Count & Pitches */}
                     <div className="player-extra flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#16161b] border border-white/[0.06] text-[#ede8df]">
                       <span className="text-[10px] uppercase tracking-wider text-[#787369] font-sans font-medium">Active Notes</span>
-                      <span className={`font-semibold ${currentlyActiveNotes.length > 0 ? 'text-[#a3d99b]' : 'text-[#787369]'}`}>
+                      <span ref={statusActiveCountRef} className={`font-semibold ${currentlyActiveNotes.length > 0 ? 'text-[#a3d99b]' : 'text-[#787369]'}`}>
                         {currentlyActiveNotes.length}
                       </span>
-                      {currentlyActiveNotes.length > 0 && (
-                        <span className="text-[10px] text-[#a8a398] font-sans">
-                          ({currentlyActiveNotes.map(n => midiToNoteName(n.note)).join(', ')})
-                        </span>
-                      )}
+                      <span ref={statusActiveNotesListRef} className="text-[10px] text-[#a8a398] font-sans">
+                        {currentlyActiveNotes.length > 0 ? `(${currentlyActiveNotes.map(n => midiToNoteName(n.note)).join(', ')})` : ''}
+                      </span>
                     </div>
                   </div>
 
@@ -3987,8 +4165,8 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 2. Falling Notes Waterfall Canvas (The Visual Centerpiece - Expansive Height & Zero Overlays) */}
-                <div className="player-canvas relative w-full bg-[#08080a] overflow-hidden">
+                {/* 2. Falling Notes Waterfall Canvas (kept mounted via CSS hidden so audio/RAF clock stays uninterrupted) */}
+                <div className={`player-canvas relative w-full bg-[#08080a] overflow-hidden ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}>
                   <canvas 
                     ref={canvasRef} 
                     className="w-full h-full block"
@@ -4008,6 +4186,57 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                {/* 2b. Sheet Music Viewer (shown when Sheet Music view is selected) */}
+                {playerViewMode === 'sheet-music' && (
+                  <div className="player-canvas relative w-full bg-[#0a0a0d] overflow-hidden flex flex-col">
+                    {activeSong.sheetMusicPdfUrl ? (
+                      sheetMusicLoadError ? (
+                        <div className="flex-1 flex flex-col items-center justify-center p-6">
+                          <a
+                            href={activeSong.sheetMusicPdfUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold flex items-center gap-2 transition-colors shadow-lg"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                            <span>Open Sheet Music</span>
+                          </a>
+                        </div>
+                      ) : (
+                        <>
+                          <iframe
+                            key={activeSong.sheetMusicPdfUrl}
+                            src={activeSong.sheetMusicPdfUrl}
+                            title={`${activeSong.title} Sheet Music`}
+                            onError={() => setSheetMusicLoadError(true)}
+                            className="w-full flex-1 min-h-0 border-0 bg-white"
+                          />
+                          <div className="sm:hidden flex items-center justify-center px-3 py-2 bg-[#101015] border-t border-white/[0.08] text-xs font-sans shrink-0">
+                            <a
+                              href={activeSong.sheetMusicPdfUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[36px] px-3.5 py-1.5 rounded-full bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Open Sheet Music</span>
+                            </a>
+                          </div>
+                        </>
+                      )
+                    ) : (
+                      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3.5">
+                        <div className="w-12 h-12 rounded-2xl bg-[#16161c] border border-[#c5a059]/25 flex items-center justify-center text-[#c5a059]">
+                          <FileText className="w-6 h-6" />
+                        </div>
+                        <p className="text-sm font-sans text-[#ede8df] leading-relaxed max-w-md">
+                          Transcribe a song to generate its sheet music.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Quick Diagnostics & Sound Test Bar */}
                 {isDebugMode && (
@@ -4213,40 +4442,35 @@ export default function App() {
                       )}
 
                       {/* Note Event Density Markers (Ticks) */}
-                      {activeNotes.length > 0 && activeNotes.length < 500 && (
+                      {timelineNoteTicks.length > 0 && (
                         <div className="absolute inset-x-0 h-1.5 pointer-events-none overflow-hidden rounded-full opacity-35">
-                          {activeNotes.slice(0, 150).map((n, i) => {
-                            const leftPercent = Math.min(100, Math.max(0, (n.time / (effectiveDurationMs || 1)) * 100));
-                            return (
-                              <div
-                                key={`note-tick-${i}`}
-                                style={{ left: `${leftPercent}%` }}
-                                className="absolute top-0 bottom-0 w-[1px] bg-white/40"
-                              />
-                            );
-                          })}
+                          {timelineNoteTicks.map((leftPercent, i) => (
+                            <div
+                              key={`note-tick-${i}`}
+                              style={{ left: `${leftPercent}%` }}
+                              className="absolute top-0 bottom-0 w-[1px] bg-white/40"
+                            />
+                          ))}
                         </div>
                       )}
 
                       {/* Chord Change Markers (Gold Tick Dots) */}
-                      {allChords.map((chord, idx) => {
-                        const leftPercent = Math.min(100, Math.max(0, (chord.time / (effectiveDurationMs || 1)) * 100));
-                        return (
-                          <div
-                            key={`chord-tick-${idx}`}
-                            style={{ left: `${leftPercent}%` }}
-                            className="absolute top-0.5 bottom-0.5 w-[2px] bg-[#c5a059] rounded-full z-15 pointer-events-none opacity-85 shadow-[0_0_4px_rgba(216,186,127,0.8)]"
-                            title={`Chord: ${chord.chord} at ${(chord.time / 1000).toFixed(2)}s`}
-                          />
-                        );
-                      })}
+                      {timelineChordTicks.map((ct, idx) => (
+                        <div
+                          key={`chord-tick-${idx}`}
+                          style={{ left: `${ct.leftPct}%` }}
+                          className="absolute top-0.5 bottom-0.5 w-[2px] bg-[#c5a059] rounded-full z-15 pointer-events-none opacity-85 shadow-[0_0_4px_rgba(216,186,127,0.8)]"
+                          title={ct.title}
+                        />
+                      ))}
 
                       {/* Scrubber Range Input */}
                       <input
+                        ref={scrubberInputRef}
                         type="range"
                         min={0}
                         max={effectiveDurationMs || 1000}
-                        value={currentTimeMs}
+                        defaultValue={currentTimeMs}
                         onChange={(e) => handleSeek(parseInt(e.target.value, 10))}
                         className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30"
                       />
@@ -4324,8 +4548,9 @@ export default function App() {
                       <div className="flex items-center border border-white/[0.07] bg-[#16161a] rounded-md p-0.5">
                         <button
                           onClick={() => {
-                            setLoopA(currentTimeMs);
-                            if (loopB !== null && currentTimeMs >= loopB) {
+                            const curMs = currentTimeMsRef.current;
+                            setLoopA(curMs);
+                            if (loopB !== null && curMs >= loopB) {
                               setLoopB(null);
                             }
                           }}
@@ -4336,8 +4561,9 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            if (loopA === null || currentTimeMs > loopA) {
-                              setLoopB(currentTimeMs);
+                            const curMs = currentTimeMsRef.current;
+                            if (loopA === null || curMs > loopA) {
+                              setLoopB(curMs);
                             } else {
                               alert('Loop B end point must be set after Loop A start point.');
                             }
@@ -4375,49 +4601,71 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Right: Dual Sub-bus Mixer & Sync Controls */}
-                    <div className="flex flex-wrap items-center gap-4 py-1">
+                    {/* Right: Collapsed Mixer Trigger */}
+                    <div className="flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => setIsMixerOpen(prev => !prev)}
+                        aria-label="Toggle audio mixer"
+                        aria-expanded={isMixerOpen}
+                        className={`min-h-[44px] min-w-[44px] px-3 rounded-full border flex items-center justify-center gap-2 text-xs font-sans transition-all cursor-pointer ${
+                          isMixerOpen
+                            ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#d8ba7f]'
+                            : 'bg-[#16161a] border-white/[0.08] text-[#a8a398] hover:text-[#f5f2ec] hover:border-white/[0.16]'
+                        }`}
+                        title="Audio & MIDI Mixer"
+                      >
+                        <SlidersHorizontal className="w-4 h-4 text-[#c5a059]" />
+                        <span className="hidden sm:inline">Mixer</span>
+                      </button>
+                    </div>
+
+                  </div>
+
+                  {/* Expandable Clean Mixer Panel (Hidden by default) */}
+                  {isMixerOpen && (
+                    <div className="p-4 rounded-xl bg-[#0b0b0e] border border-white/[0.08] flex flex-col gap-4 shadow-lg">
                       {/* Sync Mode Toggle */}
-                      <div className="flex items-center bg-[#0d0d10] border border-white/[0.08] p-0.5 rounded-md">
+                      <div className="grid grid-cols-2 gap-1 bg-[#141418] border border-white/[0.06] p-1 rounded-full">
                         <button
                           type="button"
                           onClick={() => setSyncMode('sync')}
-                          className={`px-2.5 py-1 text-[11px] font-sans font-medium rounded transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                          className={`min-h-[40px] px-3 py-1.5 text-xs font-sans font-medium rounded-full transition-all cursor-pointer whitespace-nowrap truncate ${
                             syncMode === 'sync'
                               ? 'bg-[#c5a059] text-[#09090b] shadow-sm'
                               : 'text-[#8a857b] hover:text-[#ede8df]'
                           }`}
-                          title="Play both original recording and transcribed MIDI simultaneously with zero drift"
                         >
                           Sync Audio + MIDI
                         </button>
                         <button
                           type="button"
                           onClick={() => setSyncMode('midi-only')}
-                          className={`px-2.5 py-1 text-[11px] font-sans font-medium rounded transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                          className={`min-h-[40px] px-3 py-1.5 text-xs font-sans font-medium rounded-full transition-all cursor-pointer whitespace-nowrap truncate ${
                             syncMode === 'midi-only'
                               ? 'bg-[#c5a059] text-[#09090b] shadow-sm'
                               : 'text-[#8a857b] hover:text-[#ede8df]'
                           }`}
-                          title="Mute original recording and play only synthesized MIDI instruments"
                         >
                           MIDI Only
                         </button>
                       </div>
 
-                      {/* Original Recording Volume */}
-                      <div className={`flex items-center gap-1.5 transition-opacity ${syncMode === 'midi-only' ? 'opacity-40 pointer-events-none' : ''}`}>
-                        <button 
-                          onClick={() => setIsOriginalAudioMuted(!isOriginalAudioMuted)} 
-                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                          title={isOriginalAudioMuted ? "Unmute Original Audio" : "Mute Original Audio"}
-                        >
-                          {isOriginalAudioMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#858076]" />}
-                        </button>
-                        <div className="flex flex-col">
-                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
-                            <span className="whitespace-nowrap shrink-0">Orig Audio</span>
-                            <span className="font-mono tabular-nums text-[9px] text-[#c9c4b9]">
+                      {/* Three Clean Sliders */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        {/* Orig Audio */}
+                        <div className={`flex flex-col gap-1.5 transition-opacity ${syncMode === 'midi-only' ? 'opacity-40 pointer-events-none' : ''}`}>
+                          <div className="flex items-center justify-between text-xs font-sans">
+                            <button
+                              type="button"
+                              onClick={() => setIsOriginalAudioMuted(!isOriginalAudioMuted)}
+                              className="flex items-center gap-1.5 text-[#a8a398] hover:text-[#ede8df] transition-colors cursor-pointer min-h-[28px]"
+                              title={isOriginalAudioMuted ? 'Unmute Original Audio' : 'Mute Original Audio'}
+                            >
+                              {isOriginalAudioMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#858076]" />}
+                              <span>Orig Audio</span>
+                            </button>
+                            <span className="font-mono tabular-nums text-[11px] text-[#c9c4b9]">
                               {isOriginalAudioMuted ? 'Muted' : `${Math.round(originalAudioVolume * 100)}%`}
                             </span>
                           </div>
@@ -4429,25 +4677,24 @@ export default function App() {
                             value={originalAudioVolume}
                             disabled={isOriginalAudioMuted || syncMode === 'midi-only'}
                             onChange={(e) => setOriginalAudioVolume(parseFloat(e.target.value))}
-                            className="w-20 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                            className="w-full h-1.5 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
                             title="Original recording volume"
                           />
                         </div>
-                      </div>
 
-                      {/* Transcribed MIDI Volume */}
-                      <div className="flex items-center gap-1.5">
-                        <button 
-                          onClick={() => setIsMidiMuted(!isMidiMuted)} 
-                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                          title={isMidiMuted ? "Unmute Transcribed MIDI" : "Mute Transcribed MIDI"}
-                        >
-                          {isMidiMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#c5a059]" />}
-                        </button>
-                        <div className="flex flex-col">
-                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
-                            <span className="whitespace-nowrap shrink-0">MIDI Synth</span>
-                            <span className="font-mono tabular-nums text-[9px] text-[#c5a059]">
+                        {/* MIDI Synth */}
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs font-sans">
+                            <button
+                              type="button"
+                              onClick={() => setIsMidiMuted(!isMidiMuted)}
+                              className="flex items-center gap-1.5 text-[#a8a398] hover:text-[#ede8df] transition-colors cursor-pointer min-h-[28px]"
+                              title={isMidiMuted ? 'Unmute MIDI Synth' : 'Mute MIDI Synth'}
+                            >
+                              {isMidiMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#c5a059]" />}
+                              <span>MIDI Synth</span>
+                            </button>
+                            <span className="font-mono tabular-nums text-[11px] text-[#c5a059]">
                               {isMidiMuted ? 'Muted' : `${Math.round(midiVolume * 100)}%`}
                             </span>
                           </div>
@@ -4459,25 +4706,24 @@ export default function App() {
                             value={midiVolume}
                             disabled={isMidiMuted}
                             onChange={(e) => setMidiVolume(parseFloat(e.target.value))}
-                            className="w-20 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                            className="w-full h-1.5 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
                             title="Transcribed MIDI synthesis volume"
                           />
                         </div>
-                      </div>
 
-                      {/* Master Volume */}
-                      <div className="flex items-center gap-1.5 pl-2 border-l border-white/[0.08]">
-                        <button 
-                          onClick={() => setIsMuted(!isMuted)} 
-                          className="text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                          title={isMuted ? "Unmute Master" : "Mute Master"}
-                        >
-                          {isMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5" />}
-                        </button>
-                        <div className="flex flex-col">
-                          <div className="flex items-center justify-between text-[10px] text-[#8a857b] font-sans">
-                            <span className="whitespace-nowrap shrink-0">Master</span>
-                            <span className="font-mono tabular-nums text-[9px] text-[#ded7c8]">
+                        {/* Master */}
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs font-sans">
+                            <button
+                              type="button"
+                              onClick={() => setIsMuted(!isMuted)}
+                              className="flex items-center gap-1.5 text-[#a8a398] hover:text-[#ede8df] transition-colors cursor-pointer min-h-[28px]"
+                              title={isMuted ? 'Unmute Master' : 'Mute Master'}
+                            >
+                              {isMuted ? <VolumeX className="w-3.5 h-3.5 text-[#c45258]" /> : <Volume2 className="w-3.5 h-3.5 text-[#ded7c8]" />}
+                              <span>Master</span>
+                            </button>
+                            <span className="font-mono tabular-nums text-[11px] text-[#ded7c8]">
                               {isMuted ? 'Muted' : `${Math.round(volume * 100)}%`}
                             </span>
                           </div>
@@ -4489,90 +4735,88 @@ export default function App() {
                             value={volume}
                             disabled={isMuted}
                             onChange={(e) => setVolume(parseFloat(e.target.value))}
-                            className="w-18 h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#ded7c8]"
+                            className="w-full h-1.5 bg-[#1a1a1f] rounded cursor-pointer accent-[#ded7c8]"
                             title="Master audio output"
                           />
                         </div>
                       </div>
-
-                      {/* Technical Specs & Research evaluation modal button */}
-                      <button
-                        type="button"
-                        onClick={() => setIsSyncSpecsOpen(true)}
-                        className="p-1.5 text-[#858076] hover:text-[#c5a059] hover:bg-white/[0.04] rounded transition-colors cursor-pointer"
-                        title="View Audio & MIDI Synchronization Architecture & Evaluation"
-                      >
-                        <HelpCircle className="w-3.5 h-3.5" />
-                      </button>
                     </div>
+                  )}
 
-                  </div>
+                  {/* 5. STEP INSPECTION COLLAPSIBLE SECTION */}
+                  <div className="pt-2 border-t border-white/[0.05] text-xs font-sans">
+                    <button
+                      type="button"
+                      onClick={() => setIsStepInspectionOpen(prev => !prev)}
+                      aria-expanded={isStepInspectionOpen}
+                      className="w-full min-h-[44px] flex items-center justify-between py-1.5 px-1 text-[#a8a398] hover:text-[#ede8df] transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2">
+                        {isStepInspectionOpen ? (
+                          <ChevronDown className="w-4 h-4 text-[#c5a059]" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-[#c5a059]" />
+                        )}
+                        <span className="text-xs font-medium text-[#ede8df]">Step Inspection</span>
+                      </div>
+                    </button>
 
-                  {/* 5. STEP / FRAME-BY-FRAME INSPECTION CONTROLS DECK */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.05] text-xs font-sans">
-                    <div className="flex items-center gap-1.5 text-[#a8a398]">
-                      <Target className="w-3.5 h-3.5 text-[#c5a059]" />
-                      <span className="text-[11px] font-medium text-[#ede8df]">Step Inspection:</span>
-                    </div>
+                    {isStepInspectionOpen && (
+                      <div className="flex flex-wrap items-center gap-2 pt-2 pb-1">
+                        <button
+                          onClick={handleStepBackward100ms}
+                          className="min-h-[40px] px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs font-mono transition-colors cursor-pointer"
+                          title="Step backward 100 milliseconds (-0.10s)"
+                        >
+                          -100ms
+                        </button>
+                        <button
+                          onClick={handleStepForward100ms}
+                          className="min-h-[40px] px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs font-mono transition-colors cursor-pointer"
+                          title="Step forward 100 milliseconds (+0.10s)"
+                        >
+                          +100ms
+                        </button>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        onClick={handleStepBackward100ms}
-                        className="px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] font-mono transition-colors cursor-pointer"
-                        title="Step backward 100 milliseconds (-0.10s)"
-                      >
-                        -100ms
-                      </button>
-                      <button
-                        onClick={handleStepForward100ms}
-                        className="px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] font-mono transition-colors cursor-pointer"
-                        title="Step forward 100 milliseconds (+0.10s)"
-                      >
-                        +100ms
-                      </button>
+                        <button
+                          onClick={handleJumpPrevNote}
+                          disabled={activeNotes.length === 0}
+                          className="min-h-[40px] flex items-center gap-1 px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs transition-colors cursor-pointer disabled:opacity-40"
+                          title="Jump to previous note start timestamp"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5 text-[#c5a059]" />
+                          <span>Prev Note</span>
+                        </button>
+                        <button
+                          onClick={handleJumpNextNote}
+                          disabled={activeNotes.length === 0}
+                          className="min-h-[40px] flex items-center gap-1 px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs transition-colors cursor-pointer disabled:opacity-40"
+                          title="Jump to next note start timestamp"
+                        >
+                          <span>Next Note</span>
+                          <ChevronRight className="w-3.5 h-3.5 text-[#c5a059]" />
+                        </button>
 
-                      <div className="h-3 w-[1px] bg-white/[0.08] mx-0.5" />
-
-                      <button
-                        onClick={handleJumpPrevNote}
-                        disabled={activeNotes.length === 0}
-                        className="flex items-center gap-1 px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] transition-colors cursor-pointer disabled:opacity-40"
-                        title="Jump to previous note start timestamp"
-                      >
-                        <ChevronLeft className="w-3 h-3 text-[#c5a059]" />
-                        <span>Prev Note</span>
-                      </button>
-                      <button
-                        onClick={handleJumpNextNote}
-                        disabled={activeNotes.length === 0}
-                        className="flex items-center gap-1 px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] transition-colors cursor-pointer disabled:opacity-40"
-                        title="Jump to next note start timestamp"
-                      >
-                        <span>Next Note</span>
-                        <ChevronRight className="w-3 h-3 text-[#c5a059]" />
-                      </button>
-
-                      <div className="h-3 w-[1px] bg-white/[0.08] mx-0.5" />
-
-                      <button
-                        onClick={handleJumpPrevChord}
-                        disabled={allChords.length === 0}
-                        className="flex items-center gap-1 px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] transition-colors cursor-pointer disabled:opacity-40"
-                        title="Jump to previous chord change timestamp"
-                      >
-                        <SkipBack className="w-3 h-3 text-[#c5a059]" />
-                        <span>Prev Chord</span>
-                      </button>
-                      <button
-                        onClick={handleJumpNextChord}
-                        disabled={allChords.length === 0}
-                        className="flex items-center gap-1 px-2 py-1 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded text-[11px] transition-colors cursor-pointer disabled:opacity-40"
-                        title="Jump to next chord change timestamp"
-                      >
-                        <span>Next Chord</span>
-                        <SkipForward className="w-3 h-3 text-[#c5a059]" />
-                      </button>
-                    </div>
+                        <button
+                          onClick={handleJumpPrevChord}
+                          disabled={allChords.length === 0}
+                          className="min-h-[40px] flex items-center gap-1 px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs transition-colors cursor-pointer disabled:opacity-40"
+                          title="Jump to previous chord change timestamp"
+                        >
+                          <SkipBack className="w-3.5 h-3.5 text-[#c5a059]" />
+                          <span>Prev Chord</span>
+                        </button>
+                        <button
+                          onClick={handleJumpNextChord}
+                          disabled={allChords.length === 0}
+                          className="min-h-[40px] flex items-center gap-1 px-3 py-1.5 bg-[#16161c] hover:bg-[#20202a] border border-white/[0.08] text-[#c9c4b9] hover:text-[#ede8df] rounded-md text-xs transition-colors cursor-pointer disabled:opacity-40"
+                          title="Jump to next chord change timestamp"
+                        >
+                          <span>Next Chord</span>
+                          <SkipForward className="w-3.5 h-3.5 text-[#c5a059]" />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                 </div>
@@ -4846,449 +5090,380 @@ export default function App() {
               <div className="h-[1px] bg-white/[0.04]" />
 
               {/* PERFORMANCE & ACOUSTICS */}
-              <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-5">
                 <div className="flex items-center justify-between border-b border-white/[0.04] pb-2">
                   <h3 className="text-xs uppercase tracking-wider text-[#858076] font-sans font-medium">Performance & Acoustics</h3>
                   <SlidersHorizontal className="w-3.5 h-3.5 text-[#787369]" />
                 </div>
 
-                {/* Sampled Instruments Voicing */}
-                <div className="flex flex-col gap-1.5">
+                {/* Simple Pill Instrument Selector */}
+                <div className="flex flex-col gap-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-[#787369] font-sans">Instrument</span>
+                    <span className="text-xs text-[#a8a398] font-sans">Instrument</span>
                     {isLoadingSamples && (
-                      <span className="text-[10px] text-[#c5a059] flex items-center gap-1.5 font-sans">
-                        <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#c5a059] animate-pulse" />
+                      <span className="text-[11px] text-[#c5a059] font-sans">
                         Loading samples...
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#16161a] rounded-md">
-                    <button
-                      onClick={() => {
-                        setInstrument('grand');
-                        if (secondaryInstrument === 'grand') setSecondaryInstrument(null);
-                      }}
-                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'grand' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Grand
-                    </button>
-                    <button
-                      onClick={() => {
-                        setInstrument('felt');
-                        if (secondaryInstrument === 'felt') setSecondaryInstrument(null);
-                      }}
-                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'felt' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Felt
-                    </button>
-                    <button
-                      onClick={() => {
-                        setInstrument('upright');
-                        if (secondaryInstrument === 'upright') setSecondaryInstrument(null);
-                      }}
-                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'upright' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Upright
-                    </button>
-                    <button
-                      onClick={() => {
-                        setInstrument('rhodes');
-                        if (secondaryInstrument === 'rhodes') setSecondaryInstrument(null);
-                      }}
-                      className={`py-1.5 px-1 text-center text-xs font-sans rounded transition-all cursor-pointer ${
-                        instrument === 'rhodes' ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.08]' : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Rhodes
-                    </button>
-                  </div>
-                  <div className="text-[10px] text-[#5e5a52] font-sans px-0.5 truncate">
-                    {instrument === 'grand'
-                      ? 'Salamander Grand Piano (Yamaha C5) • 3 Velocity Layers'
-                      : instrument === 'felt'
-                      ? 'Upright Piano KW (Acoustic Felt Strip) • 2 Velocity Layers'
-                      : instrument === 'upright'
-                      ? 'Upright Piano KW (simplesoundbank) • 2 Velocity Layers'
-                      : 'Rhodes MKII (Vintage Electric Piano) • 3 Velocity Layers'}
-                  </div>
-
-                  {/* Dual Instrument Layering */}
-                  <div className="flex flex-col gap-1.5 pt-1.5 border-t border-white/[0.04]">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Layers className="w-3 h-3 text-[#c5a059]" />
-                        <span className="text-[11px] text-[#787369] font-sans">Layer Tone</span>
-                      </div>
-                      {secondaryInstrument ? (
+                  <div className="grid grid-cols-4 gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full">
+                    {(['grand', 'felt', 'upright', 'rhodes'] as InstrumentType[]).map((instKey) => {
+                      const label = instKey === 'grand' ? 'Grand' : instKey === 'felt' ? 'Felt' : instKey === 'upright' ? 'Upright' : 'Rhodes';
+                      const active = instrument === instKey;
+                      return (
                         <button
-                          onClick={() => setSecondaryInstrument(null)}
-                          className="text-[10px] text-[#c5a059] hover:underline cursor-pointer font-sans"
+                          key={instKey}
+                          type="button"
+                          onClick={() => {
+                            setInstrument(instKey);
+                            if (secondaryInstrument === instKey) setSecondaryInstrument(null);
+                          }}
+                          className={`min-h-[40px] py-1.5 px-2 text-center text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                              : 'text-[#858076] hover:text-[#c9c4b9]'
+                          }`}
                         >
-                          Clear Layer
+                          {label}
                         </button>
-                      ) : (
-                        <span className="text-[10px] text-[#5e5a52] font-sans">Off</span>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-5 gap-1 p-1 bg-[#16161a] rounded-md">
-                      <button
-                        onClick={() => setSecondaryInstrument(null)}
-                        className={`py-1 px-1 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === null
-                            ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Off
-                      </button>
-                      <button
-                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'grand' ? null : 'grand')}
-                        disabled={instrument === 'grand'}
-                        title={instrument === 'grand' ? 'Already selected as Primary' : 'Layer Grand Piano'}
-                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === 'grand'
-                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : instrument === 'grand'
-                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Grand
-                      </button>
-                      <button
-                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'felt' ? null : 'felt')}
-                        disabled={instrument === 'felt'}
-                        title={instrument === 'felt' ? 'Already selected as Primary' : 'Layer Felt Piano'}
-                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === 'felt'
-                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : instrument === 'felt'
-                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Felt
-                      </button>
-                      <button
-                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'upright' ? null : 'upright')}
-                        disabled={instrument === 'upright'}
-                        title={instrument === 'upright' ? 'Already selected as Primary' : 'Layer Upright Piano'}
-                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === 'upright'
-                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : instrument === 'upright'
-                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Upright
-                      </button>
-                      <button
-                        onClick={() => setSecondaryInstrument(secondaryInstrument === 'rhodes' ? null : 'rhodes')}
-                        disabled={instrument === 'rhodes'}
-                        title={instrument === 'rhodes' ? 'Already selected as Primary' : 'Layer Rhodes EP'}
-                        className={`py-1 px-0.5 text-center text-[10px] font-sans rounded transition-all cursor-pointer ${
-                          secondaryInstrument === 'rhodes'
-                            ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : instrument === 'rhodes'
-                            ? 'text-[#44423d] cursor-not-allowed opacity-40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        Rhodes
-                      </button>
-                    </div>
-
-                    {/* Volume Balance Slider - only shown when layering is active */}
-                    {secondaryInstrument && (
-                      <div className="flex flex-col gap-1 p-2 bg-[#121216] rounded border border-[#c5a059]/20 mt-0.5">
-                        <div className="flex justify-between items-center text-[10px] font-sans">
-                          <span className="text-[#858076]">Layer Volume Balance</span>
-                          <span className="text-[#d8ba7f] font-mono font-medium capitalize">
-                            {Math.round((1 - layerBalance) * 100)}% {instrument} / {Math.round(layerBalance * 100)}% {secondaryInstrument}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 pt-0.5">
-                          <span className="text-[10px] text-[#787369] font-sans w-11 text-left truncate capitalize">
-                            {instrument}
-                          </span>
-                          <input
-                            type="range"
-                            min="0.1"
-                            max="0.9"
-                            step="0.05"
-                            value={layerBalance}
-                            onChange={(e) => setLayerBalance(parseFloat(e.target.value))}
-                            className="flex-1 h-1.5 bg-[#22222a] rounded-lg appearance-none cursor-pointer accent-[#c5a059]"
-                          />
-                          <span className="text-[10px] text-[#787369] font-sans w-11 text-right truncate capitalize">
-                            {secondaryInstrument}
-                          </span>
-                        </div>
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
                 </div>
 
-                {/* PIANO DYNAMICS & SOFTNESS CALIBRATION */}
-                <div className="flex flex-col gap-2.5 p-2.5 bg-[#141418] rounded-lg border border-[#c5a059]/20 shadow-sm">
-                  {/* Section Title & Real-time A/B Testing Switch */}
-                  <div className="flex flex-col gap-2">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
-                        <span className="text-xs font-sans font-medium text-[#f5f2ec]">Dynamics & Softness Calibration</span>
-                      </div>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-[#c5a059]/15 text-[#d8ba7f] border border-[#c5a059]/30">
-                        {calibrationEnabled ? 'A: Calibrated' : 'B: Original Bypass'}
-                      </span>
-                    </div>
+                {/* Simplified Sustain Toggle */}
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-xs text-[#a8a398] font-sans">Sustain</span>
+                  <button
+                    type="button"
+                    onClick={() => setSustain(!sustain)}
+                    className={`min-h-[44px] min-w-[84px] px-4 py-2 text-xs font-sans rounded-full border transition-all cursor-pointer flex items-center justify-center ${
+                      sustain
+                        ? 'bg-[#c5a059]/20 border-[#c5a059]/50 text-[#f5f2ec] font-medium'
+                        : 'bg-[#16161a] border-white/[0.08] text-[#858076] hover:text-[#c9c4b9]'
+                    }`}
+                  >
+                    {sustain ? 'ON' : 'OFF'}
+                  </button>
+                </div>
 
-                    {/* A/B Testing Button Bar */}
-                    <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#0e0e12] rounded border border-white/[0.04]">
-                      <button
-                        onClick={() => setCalibrationEnabled(true)}
-                        className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                          calibrationEnabled
-                            ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-[#c5a059]/40'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                        title="Calibrated velocity curve (25+80*(v/127)^0.7), smooth amplitude, and 20ms pre-delay reverb"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#a3d99b]" />
-                        <span>A: Calibrated</span>
-                      </button>
-                      <button
-                        onClick={() => setCalibrationEnabled(false)}
-                        className={`py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                          !calibrationEnabled
-                            ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.15]'
-                            : 'text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                        title="Bypass all calibration and use original raw MIDI velocities with 0ms pre-delay"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#858076]" />
-                        <span>B: Original Engine</span>
-                      </button>
+                {/* Simplified Reverb Control */}
+                <div className="flex flex-col gap-2 p-3 bg-[#141418] rounded-lg border border-white/[0.06]">
+                  <div className="flex justify-between items-center text-xs font-sans">
+                    <div className="flex items-center gap-2">
+                      <Waves className="w-4 h-4 text-[#c5a059]" />
+                      <span className="text-[#a8a398]">Reverb</span>
                     </div>
+                    <span className="text-[#d8ba7f] font-mono tabular-nums text-xs font-medium">
+                      {Math.round(reverbWet * 100)}%
+                    </span>
                   </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={reverbWet}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setReverbWet(val);
+                      synthInstance.setReverbWet(val);
+                    }}
+                    className="w-full h-1.5 bg-[#22222a] rounded cursor-pointer accent-[#c5a059]"
+                    aria-label="Reverb amount"
+                  />
+                </div>
 
-                  {/* 4 Playback Calibration Presets */}
-                  <div className="flex flex-col gap-1.5 pt-1 border-t border-white/[0.04]">
-                    <div className="flex justify-between items-center text-[11px] font-sans">
-                      <span className="text-[#a8a398]">Acoustic Preset</span>
-                      <span className="text-[10px] text-[#787369] font-mono">
-                        {CALIBRATION_PRESETS[calibrationPreset].tagline}
-                      </span>
+                {/* Collapsed Advanced Acoustics Toggle */}
+                <div className="pt-1 border-t border-white/[0.05]">
+                  <button
+                    type="button"
+                    onClick={() => setIsAdvancedAcousticsOpen(prev => !prev)}
+                    aria-expanded={isAdvancedAcousticsOpen}
+                    className="w-full min-h-[44px] flex items-center justify-between py-2 text-xs font-sans text-[#ede8df] hover:text-[#f5f2ec] transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2">
+                      {isAdvancedAcousticsOpen ? (
+                        <ChevronDown className="w-4 h-4 text-[#c5a059]" />
+                      ) : (
+                        <ChevronRight className="w-4 h-4 text-[#c5a059]" />
+                      )}
+                      <span className="font-medium">Advanced</span>
                     </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {(['natural', 'soft', 'warm', 'concert'] as CalibrationPresetId[]).map((pid) => {
-                        const p = CALIBRATION_PRESETS[pid];
-                        const isSelected = calibrationPreset === pid;
-                        return (
+                  </button>
+
+                  {isAdvancedAcousticsOpen && (
+                    <div className="flex flex-col gap-4 pt-2 pb-1">
+                      {/* Dual Instrument Layering (Layer Tone) */}
+                      <div className="flex flex-col gap-2 pt-1">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5">
+                            <Layers className="w-3.5 h-3.5 text-[#c5a059]" />
+                            <span className="text-xs text-[#a8a398] font-sans">Layer Tone</span>
+                          </div>
+                          {secondaryInstrument ? (
+                            <button
+                              type="button"
+                              onClick={() => setSecondaryInstrument(null)}
+                              className="text-[11px] text-[#c5a059] hover:underline cursor-pointer font-sans"
+                            >
+                              Clear Layer
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-[#5e5a52] font-sans">Off</span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-5 gap-1 p-1 bg-[#16161a] rounded-md">
                           <button
-                            key={pid}
-                            disabled={!calibrationEnabled}
-                            onClick={() => setCalibrationPreset(pid)}
-                            className={`py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
-                              isSelected && calibrationEnabled
-                                ? 'bg-[#c5a059]/20 border border-[#c5a059]/50 text-[#f5f2ec] font-medium shadow-sm'
-                                : !calibrationEnabled
-                                ? 'text-[#44423d] cursor-not-allowed opacity-40 bg-[#16161a]'
-                                : 'bg-[#16161a] text-[#858076] hover:text-[#c9c4b9] border border-white/[0.04]'
+                            type="button"
+                            onClick={() => setSecondaryInstrument(null)}
+                            className={`min-h-[38px] py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                              secondaryInstrument === null
+                                ? 'bg-[#22222a] text-[#f5f2ec] font-medium shadow-sm'
+                                : 'text-[#858076] hover:text-[#c9c4b9]'
                             }`}
                           >
-                            {p.name}
+                            Off
                           </button>
-                        );
-                      })}
-                    </div>
-                    <div className="text-[10px] text-[#787369] font-sans leading-tight px-0.5">
-                      {CALIBRATION_PRESETS[calibrationPreset].description}
-                    </div>
-                  </div>
+                          {(['grand', 'felt', 'upright', 'rhodes'] as InstrumentType[]).map((instKey) => {
+                            const label = instKey === 'grand' ? 'Grand' : instKey === 'felt' ? 'Felt' : instKey === 'upright' ? 'Upright' : 'Rhodes';
+                            const isPrimary = instrument === instKey;
+                            const isSecondary = secondaryInstrument === instKey;
+                            return (
+                              <button
+                                key={instKey}
+                                type="button"
+                                onClick={() => setSecondaryInstrument(isSecondary ? null : instKey)}
+                                disabled={isPrimary}
+                                title={isPrimary ? 'Already selected as Primary' : `Layer ${label}`}
+                                className={`min-h-[38px] py-1 px-0.5 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                                  isSecondary
+                                    ? 'bg-[#c5a059]/20 border border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
+                                    : isPrimary
+                                    ? 'text-[#44423d] cursor-not-allowed opacity-40'
+                                    : 'text-[#858076] hover:text-[#c9c4b9]'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
 
-                  {/* Real-time Dynamic Softness & Layer Monitor */}
-                  <div className="p-2 bg-[#0d0d10] rounded border border-white/[0.04] flex flex-col gap-1">
-                    <div className="flex justify-between items-center text-[10px] font-sans text-[#787369]">
-                      <span>Dynamics & Layer Monitor</span>
-                      <span className="font-mono text-[#a3d99b]">
-                        {calibrationEnabled ? 'Curve Active' : 'Raw 1:1 Bypass'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5 pt-0.5 text-center text-[10px] font-mono">
-                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
-                        <span className="text-[#635f56] block text-[9px]">Input Vel</span>
-                        <span className="text-[#c9c4b9] font-medium">
-                          {lastDynamicEvent ? lastDynamicEvent.rawVelocity : '75'}
-                        </span>
+                        {secondaryInstrument && (
+                          <div className="flex flex-col gap-1.5 p-2.5 bg-[#121216] rounded border border-[#c5a059]/20 mt-0.5">
+                            <div className="flex justify-between items-center text-[11px] font-sans">
+                              <span className="text-[#858076]">Layer Volume Balance</span>
+                              <span className="text-[#d8ba7f] font-mono font-medium capitalize">
+                                {Math.round((1 - layerBalance) * 100)}% {instrument} / {Math.round(layerBalance * 100)}% {secondaryInstrument}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <span className="text-[11px] text-[#787369] font-sans w-12 text-left truncate capitalize">
+                                {instrument}
+                              </span>
+                              <input
+                                type="range"
+                                min="0.1"
+                                max="0.9"
+                                step="0.05"
+                                value={layerBalance}
+                                onChange={(e) => setLayerBalance(parseFloat(e.target.value))}
+                                className="flex-1 h-1.5 bg-[#22222a] rounded-lg appearance-none cursor-pointer accent-[#c5a059]"
+                              />
+                              <span className="text-[11px] text-[#787369] font-sans w-12 text-right truncate capitalize">
+                                {secondaryInstrument}
+                              </span>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
-                        <span className="text-[#635f56] block text-[9px]">Output Vel</span>
-                        <span className="text-[#d8ba7f] font-medium">
-                          {lastDynamicEvent ? lastDynamicEvent.outputVelocity : (calibrationEnabled ? '79' : '75')}
-                        </span>
-                      </div>
-                      <div className="bg-[#16161c] p-1 rounded border border-white/[0.03]">
-                        <span className="text-[#635f56] block text-[9px]">Layer</span>
-                        <span className={`font-semibold uppercase ${
-                          (lastDynamicEvent?.layer || 'medium') === 'hard'
-                            ? 'text-[#f87171]'
-                            : (lastDynamicEvent?.layer || 'medium') === 'medium'
-                            ? 'text-[#a3d99b]'
-                            : 'text-[#60a5fa]'
-                        }`}>
-                          {lastDynamicEvent ? lastDynamicEvent.layer : 'medium'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
 
-                  {/* Hardware MIDI Keyboard Curve Toggle */}
-                  <div className="flex items-center justify-between pt-1 border-t border-white/[0.04]">
-                    <span className="text-[10px] text-[#787369] font-sans">
-                      Apply curve to external MIDI keyboard
-                    </span>
-                    <button
-                      onClick={() => setMidiKeyboardCurve(!midiKeyboardCurve)}
-                      className={`text-[10px] px-2 py-0.5 rounded font-sans transition-all cursor-pointer ${
-                        midiKeyboardCurve
-                          ? 'bg-[#c5a059]/25 text-[#d8ba7f] border border-[#c5a059]/40 font-medium'
-                          : 'bg-white/[0.04] text-[#635f56] hover:text-[#858076]'
-                      }`}
-                    >
-                      {midiKeyboardCurve ? 'ON (Softened)' : 'OFF (1:1 Touch)'}
-                    </button>
-                  </div>
-                </div>
+                      {/* Release Decay Slider */}
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between items-center text-xs font-sans">
+                          <span className="text-[#a8a398]">Release Decay</span>
+                          <span className="text-[#f5f2ec] font-tabular">{release.toFixed(1)}s</span>
+                        </div>
+                        <div className="h-[36px] flex items-center px-2.5 bg-[#16161a] rounded border border-white/[0.06]">
+                          <input
+                            type="range"
+                            min="0.2"
+                            max="3.0"
+                            step="0.1"
+                            value={release}
+                            onChange={(e) => setRelease(parseFloat(e.target.value))}
+                            className="w-full h-1.5 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
+                          />
+                        </div>
+                      </div>
 
-                {/* Acoustic Controls: Sustain, Release & Calibrated Reverb */}
-                <div className="flex flex-col gap-2.5">
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {/* Sustain Pedal Toggle */}
-                    <div className="flex flex-col gap-1.5">
-                      <div className="flex justify-between items-center text-xs font-sans">
-                        <span className="text-[#a8a398]">Sustain Pedal</span>
-                        <span className="text-[10px] text-[#635f56]">CC64 / Space</span>
-                      </div>
-                      <button
-                        onClick={() => setSustain(!sustain)}
-                        className={`py-1.5 px-2.5 text-xs font-sans rounded border transition-all cursor-pointer flex items-center justify-between ${
-                          sustain
-                            ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#f5f2ec] font-medium shadow-sm'
-                            : 'bg-[#16161a] border-white/[0.06] text-[#858076] hover:text-[#c9c4b9]'
-                        }`}
-                      >
-                        <span>Damper</span>
-                        <span className={`text-[10px] px-1.5 py-0.2 rounded font-sans uppercase tracking-wider font-semibold ${
-                          sustain ? 'bg-[#c5a059]/30 text-[#d8ba7f]' : 'bg-white/[0.05] text-[#6b675e]'
-                        }`}>
-                          {sustain ? 'ON' : 'OFF'}
-                        </span>
-                      </button>
-                    </div>
+                      {/* PIANO DYNAMICS & SOFTNESS CALIBRATION */}
+                      <div className="flex flex-col gap-2.5 p-3 bg-[#141418] rounded-lg border border-[#c5a059]/20 shadow-sm">
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
+                              <span className="text-xs font-sans font-medium text-[#f5f2ec]">Dynamics &amp; Softness Calibration</span>
+                            </div>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-[#c5a059]/15 text-[#d8ba7f] border border-[#c5a059]/30 shrink-0">
+                              {calibrationEnabled ? 'A: Calibrated' : 'B: Original'}
+                            </span>
+                          </div>
 
-                    {/* Release Duration Slider */}
-                    <div className="flex flex-col gap-1.5">
-                      <div className="flex justify-between items-center text-xs font-sans">
-                        <span className="text-[#a8a398]">Release Decay</span>
-                        <span className="text-[#f5f2ec] font-tabular">{release.toFixed(1)}s</span>
-                      </div>
-                      <div className="h-[31px] flex items-center px-2 bg-[#16161a] rounded border border-white/[0.06]">
-                        <input
-                          type="range"
-                          min="0.2"
-                          max="3.0"
-                          step="0.1"
-                          value={release}
-                          onChange={(e) => setRelease(parseFloat(e.target.value))}
-                          className="w-full h-1 bg-[#1a1a1f] rounded cursor-pointer accent-[#c5a059]"
-                        />
-                      </div>
-                    </div>
-                  </div>
+                          <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#0e0e12] rounded border border-white/[0.04]">
+                            <button
+                              type="button"
+                              onClick={() => setCalibrationEnabled(true)}
+                              className={`min-h-[38px] py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                                calibrationEnabled
+                                  ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-[#c5a059]/40'
+                                  : 'text-[#858076] hover:text-[#c9c4b9]'
+                              }`}
+                              title="Calibrated velocity curve (25+80*(v/127)^0.7), smooth amplitude, and 20ms pre-delay reverb"
+                            >
+                              <span>A: Calibrated</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCalibrationEnabled(false)}
+                              className={`min-h-[38px] py-1.5 px-2 text-center text-xs font-sans rounded transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                                !calibrationEnabled
+                                  ? 'bg-[#22222b] text-[#f5f2ec] font-medium shadow-sm border border-white/[0.15]'
+                                  : 'text-[#858076] hover:text-[#c9c4b9]'
+                              }`}
+                              title="Bypass all calibration and use original raw MIDI velocities with 0ms pre-delay"
+                            >
+                              <span>B: Original Engine</span>
+                            </button>
+                          </div>
+                        </div>
 
-                  {/* Calibrated Room Reverb: 20% Wet, 100% Dry, 20ms Pre-delay */}
-                  <div className="flex flex-col gap-1.5 p-2 bg-[#16161a] rounded border border-white/[0.06]">
-                    <div className="flex justify-between items-center text-xs font-sans">
-                      <div className="flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
-                        <span className="text-[#a8a398]">Convolution Reverb</span>
-                      </div>
-                      <div className="flex items-center gap-2 font-mono text-xs">
-                        <span className="text-[10px] text-[#787369]">
-                          Pre-delay: <strong className="text-[#d8ba7f]">{calibrationEnabled ? `${preDelayMs}ms` : '0ms'}</strong>
-                        </span>
-                        <span className="text-[#d8ba7f] font-medium">{Math.round(reverbWet * 100)}% wet</span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 pt-0.5">
-                      <span className="text-[10px] text-[#635f56] font-sans">Dry (100%)</span>
-                      <input
-                        type="range"
-                        min="0"
-                        max="1"
-                        step="0.01"
-                        value={reverbWet}
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value);
-                          setReverbWet(val);
-                          synthInstance.setReverbWet(val);
-                        }}
-                        className="flex-1 h-1 bg-[#22222a] rounded cursor-pointer accent-[#c5a059]"
-                      />
-                      <span className="text-[10px] text-[#c5a059] font-sans">Wet ({Math.round(reverbWet * 100)}%)</span>
-                    </div>
-                  </div>
-                </div>
+                        <div className="flex flex-col gap-1.5 pt-1 border-t border-white/[0.04]">
+                          <div className="flex justify-between items-center text-[11px] font-sans">
+                            <span className="text-[#a8a398]">Acoustic Preset</span>
+                            <span className="text-[10px] text-[#787369] font-mono">
+                              {CALIBRATION_PRESETS[calibrationPreset].tagline}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1">
+                            {(['natural', 'soft', 'warm', 'concert'] as CalibrationPresetId[]).map((pid) => {
+                              const p = CALIBRATION_PRESETS[pid];
+                              const isSelected = calibrationPreset === pid;
+                              return (
+                                <button
+                                  key={pid}
+                                  type="button"
+                                  disabled={!calibrationEnabled}
+                                  onClick={() => setCalibrationPreset(pid)}
+                                  className={`min-h-[36px] py-1 px-1 text-center text-[11px] font-sans rounded transition-all cursor-pointer ${
+                                    isSelected && calibrationEnabled
+                                      ? 'bg-[#c5a059]/20 border border-[#c5a059]/50 text-[#f5f2ec] font-medium shadow-sm'
+                                      : !calibrationEnabled
+                                      ? 'text-[#44423d] cursor-not-allowed opacity-40 bg-[#16161a]'
+                                      : 'bg-[#16161a] text-[#858076] hover:text-[#c9c4b9] border border-white/[0.04]'
+                                  }`}
+                                >
+                                  {p.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="text-[10px] text-[#787369] font-sans leading-tight px-0.5">
+                            {CALIBRATION_PRESETS[calibrationPreset].description}
+                          </div>
+                        </div>
 
-                {/* Minimalist Oscilloscope */}
-                <div className="flex flex-col gap-1">
-                  <span className="text-[11px] text-[#787369] font-sans">Harmonic Waveform</span>
-                  <div className="w-full h-11 bg-[#09090b] rounded border border-white/[0.04] overflow-hidden">
-                    <canvas ref={oscilloscopeRef} className="w-full h-full" width={300} height={44} />
-                  </div>
+                        <div className="p-2 bg-[#0d0d10] rounded border border-white/[0.04] flex flex-col gap-1">
+                          <div className="flex justify-between items-center text-[10px] font-sans text-[#787369]">
+                            <span>Dynamics &amp; Layer Monitor</span>
+                            <span className="font-mono text-[#a3d99b]">
+                              {calibrationEnabled ? 'Curve Active' : 'Raw 1:1 Bypass'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5 pt-0.5 text-center text-[10px] font-mono">
+                            <div className="bg-[#16161c] p-1.5 rounded border border-white/[0.03]">
+                              <span className="text-[#635f56] block text-[9px]">Input Vel</span>
+                              <span className="text-[#c9c4b9] font-medium">
+                                {lastDynamicEvent ? lastDynamicEvent.rawVelocity : '75'}
+                              </span>
+                            </div>
+                            <div className="bg-[#16161c] p-1.5 rounded border border-white/[0.03]">
+                              <span className="text-[#635f56] block text-[9px]">Output Vel</span>
+                              <span className="text-[#d8ba7f] font-medium">
+                                {lastDynamicEvent ? lastDynamicEvent.outputVelocity : (calibrationEnabled ? '79' : '75')}
+                              </span>
+                            </div>
+                            <div className="bg-[#16161c] p-1.5 rounded border border-white/[0.03]">
+                              <span className="text-[#635f56] block text-[9px]">Layer</span>
+                              <span className={`font-semibold uppercase ${
+                                (lastDynamicEvent?.layer || 'medium') === 'hard'
+                                  ? 'text-[#f87171]'
+                                  : (lastDynamicEvent?.layer || 'medium') === 'medium'
+                                  ? 'text-[#a3d99b]'
+                                  : 'text-[#60a5fa]'
+                              }`}>
+                                {lastDynamicEvent ? lastDynamicEvent.layer : 'medium'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Hardware MIDI Keyboard Curve Toggle */}
+                        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.04]">
+                          <span className="text-[11px] text-[#8a857b] font-sans">
+                            Apply curve to external MIDI keyboard
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setMidiKeyboardCurve(!midiKeyboardCurve)}
+                            className={`min-h-[36px] text-[11px] px-2.5 py-1 rounded font-sans transition-all cursor-pointer shrink-0 ${
+                              midiKeyboardCurve
+                                ? 'bg-[#c5a059]/25 text-[#d8ba7f] border border-[#c5a059]/40 font-medium'
+                                : 'bg-white/[0.04] text-[#858076] hover:text-[#c9c4b9]'
+                            }`}
+                          >
+                            {midiKeyboardCurve ? 'ON (Softened)' : 'OFF (1:1 Touch)'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
               <div className="h-[1px] bg-white/[0.04]" />
 
               {/* CANVAS AESTHETICS & DISPLAY */}
-              <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-4">
                 <div className="flex items-center justify-between border-b border-white/[0.04] pb-2">
-                  <h3 className="text-xs uppercase tracking-wider text-[#858076] font-sans font-medium">Aesthetics & Display</h3>
+                  <h3 className="text-xs uppercase tracking-wider text-[#858076] font-sans font-medium">Aesthetics &amp; Display</h3>
                 </div>
 
-                {/* Subtle themes */}
-                <div className="grid grid-cols-2 gap-1.5">
+                {/* Color Themes */}
+                <div className="grid grid-cols-2 gap-2">
                   {VISUAL_THEMES.map((th) => {
                     const isActive = th.id === activeTheme.id;
                     return (
                       <button
                         key={th.id}
+                        type="button"
                         onClick={() => setActiveTheme(th)}
-                        className={`flex items-center gap-2 p-2 rounded-md border text-left cursor-pointer transition-all ${
+                        className={`min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-md border text-left cursor-pointer transition-all ${
                           isActive 
-                            ? 'bg-[#18181d] border-white/[0.12]' 
-                            : 'bg-[#141417]/40 border-transparent hover:bg-[#16161a]'
+                            ? 'bg-[#18181d] border-[#c5a059]/40' 
+                            : 'bg-[#141417]/60 border-white/[0.04] hover:bg-[#16161a]'
                         }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: th.primary }} />
-                        <span className="text-xs font-sans text-[#c9c4b9]">{th.name}</span>
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: th.primary }} />
+                        <span className="text-xs font-sans text-[#c9c4b9] truncate">{th.name}</span>
                       </button>
                     );
                   })}
                 </div>
 
-                {/* Waterfall speed */}
-                <div className="flex flex-col gap-1.5 pt-0.5">
+                {/* Falling Note Speed */}
+                <div className="flex flex-col gap-2 pt-0.5">
                   <div className="flex justify-between items-center text-xs font-sans">
                     <span className="text-[#a8a398]">Falling Note Speed</span>
                     <span className="text-[#f5f2ec] font-tabular">{Math.round(waterfallSpeed * 100)}%</span>
@@ -5300,26 +5475,28 @@ export default function App() {
                     step="0.04"
                     value={waterfallSpeed}
                     onChange={(e) => setWaterfallSpeed(parseFloat(e.target.value))}
-                    className="w-full"
+                    className="w-full accent-[#c5a059]"
                   />
                 </div>
 
-                {/* Range Toggle */}
-                <div className="flex items-center justify-between pt-0.5 text-xs font-sans">
+                {/* Keyboard View */}
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-xs font-sans">
                   <span className="text-[#a8a398]">Keyboard View</span>
-                  <div className="flex items-center gap-1 border border-white/[0.06] bg-[#16161a] rounded p-0.5">
+                  <div className="flex items-center gap-1 border border-white/[0.06] bg-[#16161a] rounded-full p-1">
                     <button
+                      type="button"
                       onClick={() => setKeyboardRange('auto')}
-                      className={`px-2 py-0.5 rounded text-[11px] font-sans cursor-pointer ${
-                        keyboardRange === 'auto' ? 'bg-[#22222a] text-[#f5f2ec]' : 'text-[#787369]'
+                      className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
+                        keyboardRange === 'auto' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
                       }`}
                     >
                       Focus Range
                     </button>
                     <button
+                      type="button"
                       onClick={() => setKeyboardRange('standard')}
-                      className={`px-2 py-0.5 rounded text-[11px] font-sans cursor-pointer ${
-                        keyboardRange === 'standard' ? 'bg-[#22222a] text-[#f5f2ec]' : 'text-[#787369]'
+                      className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
+                        keyboardRange === 'standard' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
                       }`}
                     >
                       Full 5-Octave
@@ -6605,117 +6782,22 @@ export default function App() {
                 ) : (
                   /* Songs & MIDIs List */
                   <div className="flex flex-col divide-y divide-white/[0.04]">
-                    {libraryItems.map((item) => {
-                      const isThisRowWorking = workingJobId === item.jobId;
-                      const isAnyRowWorking = Boolean(workingJobId);
-
-                      return (
-                        <div
-                          key={item.songId || item.jobId}
-                          className="py-3 px-1 min-h-[44px] flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors rounded"
-                        >
-                          <div className="flex flex-col gap-1 min-w-0 flex-1">
-                            <span className="font-editorial text-base text-[#ede8df] truncate" title={item.cleanTitle}>
-                              {item.cleanTitle}
-                            </span>
-                            <span className="text-xs text-[#787369] font-sans tabular-nums">
-                              {(() => {
-                                const parts: string[] = [];
-                                if (item.noteCount) parts.push(`${item.noteCount} notes`);
-                                if (item.tempoBpm) parts.push(`${item.tempoBpm} BPM`);
-                                parts.push(formatAudioDuration(item.audioSeconds));
-                                parts.push(item.hasOriginalAudio ? 'Audio + MIDI' : 'MIDI Only');
-                                const dateStr = formatCompletedDate(item.completedAt);
-                                if (dateStr) parts.push(dateStr);
-                                return parts.join(' · ');
-                              })()}
-                            </span>
-                            {rowError?.jobId === item.jobId && (
-                              <p className="text-xs text-[#e06c75] font-sans mt-0.5">
-                                {rowError.message}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenLibraryMidiInStudio(item)}
-                              disabled={isAnyRowWorking}
-                              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold rounded shadow transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
-                            >
-                              {isThisRowWorking && workingAction === 'open' ? (
-                                <>
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                  <span>Opening...</span>
-                                </>
-                              ) : (
-                                <>
-                                  <span>Open in Studio</span>
-                                  <ArrowRight className="w-3.5 h-3.5" />
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadLibraryMidi(item)}
-                              disabled={isAnyRowWorking}
-                              className="flex-1 sm:flex-initial min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#ede8df] hover:text-[#f5f2ec] text-xs font-sans font-medium rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
-                              title="Download MIDI (.mid file)"
-                            >
-                              {isThisRowWorking && workingAction === 'download' ? (
-                                <>
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                  <span>Downloading...</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Download className="w-3.5 h-3.5 text-[#c5a059]" />
-                                  <span>Download MIDI</span>
-                                </>
-                              )}
-                            </button>
-
-                            {confirmDeleteJobId === item.jobId ? (
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteSong(item)}
-                                  disabled={isAnyRowWorking}
-                                  className="min-h-[44px] px-3 py-2 bg-[#c45258] hover:bg-[#d8646a] text-white text-xs font-sans font-semibold rounded transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-                                >
-                                  Confirm Delete
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteJobId(null)}
-                                  disabled={isAnyRowWorking}
-                                  className="min-h-[44px] px-2.5 py-2 bg-[#1a1a22] hover:bg-[#252532] border border-white/[0.08] text-[#a8a398] hover:text-[#ede8df] text-xs font-sans rounded transition-all cursor-pointer whitespace-nowrap shrink-0"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteJobId(item.jobId)}
-                                disabled={isAnyRowWorking}
-                                className="min-h-[44px] px-3 py-2 bg-[#1a1a22] hover:bg-[#2a181c] border border-white/[0.08] hover:border-[#c45258]/40 text-[#8a857b] hover:text-[#e06c75] text-xs font-sans rounded transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shrink-0"
-                                title="Delete song permanently (removes R2 audio & MIDI)"
-                                aria-label={`Delete ${item.cleanTitle}`}
-                              >
-                                {isThisRowWorking && workingAction === 'delete' ? (
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#e06c75]" />
-                                ) : (
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {libraryItems.map((item) => (
+                      <LibrarySongRow
+                        key={item.songId || item.jobId}
+                        item={item}
+                        isThisRowWorking={workingJobId === item.jobId}
+                        workingAction={workingJobId === item.jobId ? workingAction : null}
+                        isAnyRowWorking={Boolean(workingJobId)}
+                        isConfirmingDelete={confirmDeleteJobId === item.jobId}
+                        rowErrorMessage={rowError?.jobId === item.jobId ? rowError.message : null}
+                        onOpen={handleOpenLibraryMidiInStudio}
+                        onDownload={handleDownloadLibraryMidi}
+                        onDelete={handleDeleteSong}
+                        onStartConfirmDelete={setConfirmDeleteJobId}
+                        onCancelConfirmDelete={() => setConfirmDeleteJobId(null)}
+                      />
+                    ))}
                   </div>
                 )}
               </div>
@@ -6770,107 +6852,58 @@ export default function App() {
 
       </main>
 
-      {/* Quiet Studio Footer */}
-      <footer className="mt-auto py-5 border-t border-white/[0.04] bg-[#09090b] text-center text-xs font-sans text-[#5c5850] px-6">
-        <p>{BRAND.appName} — Dedicated Digital Piano Studio. Sub-millisecond Web Audio Engine & MIDI Class Compliant.</p>
-      </footer>
-
       {/* Pricing & Credits Modal Overlay */}
-      <PricingScreen
-        isOpen={isPricingOpen}
-        onClose={() => setIsPricingOpen(false)}
-        onRefreshCredits={fetchCreditBalance}
-        creditBalance={creditBalance}
-        onOpenManagePlan={() => {
-          setIsPricingOpen(false);
-          setIsManagePlanOpen(true);
-        }}
-        onOpenLegal={(slug) => {
-          setLegalSlug(slug);
-          setIsLegalOpen(true);
-        }}
-      />
+      {isPricingOpen && (
+        <Suspense fallback={null}>
+          <PricingScreen
+            isOpen={isPricingOpen}
+            onClose={() => setIsPricingOpen(false)}
+            onRefreshCredits={fetchCreditBalance}
+            creditBalance={creditBalance}
+            onOpenManagePlan={() => {
+              setIsPricingOpen(false);
+              setIsManagePlanOpen(true);
+            }}
+            onOpenLegal={(slug) => {
+              setLegalSlug(slug);
+              setIsLegalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ManagePlanErrorBoundary onClose={() => setIsManagePlanOpen(false)}>
-        <ManagePlanScreen
-          isOpen={isManagePlanOpen}
-          onClose={() => setIsManagePlanOpen(false)}
-          onOpenPricing={() => setIsPricingOpen(true)}
-          creditBalance={creditBalance}
-        />
-      </ManagePlanErrorBoundary>
+      {isManagePlanOpen && (
+        <ManagePlanErrorBoundary onClose={() => setIsManagePlanOpen(false)}>
+          <Suspense fallback={null}>
+            <ManagePlanScreen
+              isOpen={isManagePlanOpen}
+              onClose={() => setIsManagePlanOpen(false)}
+              onOpenPricing={() => setIsPricingOpen(true)}
+              creditBalance={creditBalance}
+            />
+          </Suspense>
+        </ManagePlanErrorBoundary>
+      )}
 
-      <OnboardingFlow
-        isOpen={showOnboarding}
-        onOpenPricing={() => setIsPricingOpen(true)}
-        user={session?.user}
-      />
+      {showOnboarding && (
+        <Suspense fallback={null}>
+          <OnboardingFlow
+            isOpen={showOnboarding}
+            onOpenPricing={() => setIsPricingOpen(true)}
+            user={session?.user}
+          />
+        </Suspense>
+      )}
 
       {/* Full-Screen Legal Screen Overlay */}
-      <LegalScreen
-        isOpen={isLegalOpen}
-        initialSlug={legalSlug}
-        onClose={() => setIsLegalOpen(false)}
-      />
-
-      {/* Audio & MIDI Synchronization Specs & Pitch/Tempo Architecture Modal */}
-      {isSyncSpecsOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-[#111114] border border-white/[0.08] rounded-lg max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 shadow-2xl flex flex-col gap-5">
-            <div className="flex items-start justify-between border-b border-white/[0.06] pb-4">
-              <div>
-                <h3 className="font-editorial text-2xl text-[#f5f2ec] font-normal">
-                  Synchronized Audio &amp; MIDI Architecture
-                </h3>
-                <p className="text-xs text-[#8a857b] font-sans mt-1">
-                  Master hardware clock specification and DSP time/pitch evaluation
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsSyncSpecsOpen(false)}
-                className="p-2 text-[#8a857b] hover:text-[#f5f2ec] rounded-md transition-colors cursor-pointer"
-                aria-label="Close specifications"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-col gap-4 text-xs font-sans text-[#c9c4b9] leading-relaxed">
-              <div className="bg-[#0d0d10] border border-white/[0.05] rounded-md p-4 flex flex-col gap-1.5">
-                <h4 className="text-sm font-medium text-[#ede8df]">Active Master Clock &amp; Signalsmith Stretch DSP</h4>
-                <p>
-                  Original R2 recordings route through a dedicated{' '}
-                  <code className="text-[#c5a059] font-mono">SignalsmithStretch</code> WASM AudioWorklet instance into{' '}
-                  <code className="text-[#c5a059] font-mono">OriginalAudioGainNode</code> (default 100%), while synthesized MIDI routes into{' '}
-                  <code className="text-[#c5a059] font-mono">MidiGainNode</code> (default 30%). Both share a single hardware clock anchored to{' '}
-                  <code className="text-[#c5a059] font-mono">AudioContext.currentTime</code> with explicit{' '}
-                  <code className="text-[#c5a059] font-mono">stretch.latency()</code> compensation.
-                </p>
-                <p className="text-[#8a857b]">
-                  Active adapter disclosure: {synchronizedPlayer.processor.getCapabilities().artifactsDisclosed}
-                </p>
-              </div>
-
-              <div className="flex flex-col gap-2.5">
-                <h4 className="text-sm font-medium text-[#ede8df]">Audio Pitch &amp; Tempo Engine Evaluation</h4>
-                <div className="divide-y divide-white/[0.05] border border-white/[0.06] rounded-md bg-[#0d0d10]">
-                  {Object.values(AUDIO_PROCESSOR_RESEARCH).map((item) => (
-                    <div key={item.name} className="p-3.5 flex flex-col gap-1">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-medium text-[#ede8df]">{item.name}</span>
-                        <span className="text-[11px] text-[#c5a059] font-mono">{item.licensing}</span>
-                      </div>
-                      <p className="text-[#a8a398]"><strong className="text-[#ede8df]">Strengths:</strong> {item.pros}</p>
-                      <p className="text-[#a8a398]"><strong className="text-[#ede8df]">Limitations:</strong> {item.cons}</p>
-                      <p className="text-[#8a857b]">Safari / WebKit: {item.safariStatus}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+      {isLegalOpen && (
+        <Suspense fallback={null}>
+          <LegalScreen
+            isOpen={isLegalOpen}
+            initialSlug={legalSlug}
+            onClose={() => setIsLegalOpen(false)}
+          />
+        </Suspense>
       )}
 
     </div>

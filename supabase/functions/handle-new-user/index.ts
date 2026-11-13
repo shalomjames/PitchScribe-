@@ -47,20 +47,23 @@ serve(async (req: Request) => {
 
     console.log(`[handle-new-user] Processing signup trial credits for user: ${userId}`);
 
-    // Check if user already has a signup_trial ledger entry (idempotency check)
-    const { data: existing, error: checkError } = await supabase
+    // Check if user already has a signup_trial ledger entry (idempotency check using count to avoid maybeSingle multi-row errors)
+    const { count, error: checkError } = await supabase
       .from("credit_ledger")
-      .select("id")
+      .select("id", { count: "exact", head: true })
       .eq("user_id", userId)
-      .eq("reason", "signup_trial")
-      .maybeSingle();
+      .eq("reason", "signup_trial");
 
     if (checkError) {
-      console.warn("[handle-new-user] Warning checking existing ledger:", checkError.message);
+      console.error("[handle-new-user] Error checking existing ledger:", checkError.message);
+      return new Response(JSON.stringify({ error: checkError.message }), {
+        status: 500,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
     }
 
-    if (existing) {
-      console.log(`[handle-new-user] User ${userId} already has signup_trial credits. Skipping.`);
+    if ((count ?? 0) > 0) {
+      console.log(`[handle-new-user] User ${userId} already has signup_trial credits (${count}). Skipping.`);
       return new Response(JSON.stringify({ success: true, message: "Already credited" }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },

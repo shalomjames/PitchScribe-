@@ -356,6 +356,9 @@ export async function pollMireloJobStatus(
         if (json.songId) {
           data.metadata = { ...data.metadata, songId: json.songId };
         }
+        if (json.sheetMusicPdfUrl) {
+          data.sheetMusicPdfUrl = json.sheetMusicPdfUrl;
+        }
         onProgress?.({
           stage: 'complete',
           percent: 100,
@@ -413,7 +416,19 @@ export async function pollMireloJobStatus(
       throw new Error('Transcription cancelled. Your credits have been returned.');
     }
 
-    await new Promise(r => setTimeout(r, pollIntervalMs));
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, pollIntervalMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
   }
 
   // Polling timed out after 3 minutes — ensure server marks job failed and refunds credits
@@ -630,6 +645,7 @@ export function convertTranscriptionToSong(
     key: transcription.key,
     audioUrl: transcription.audioUrl,
     rawMidiUrl: transcription.rawMidiUrl,
+    sheetMusicPdfUrl: transcription.sheetMusicPdfUrl,
     tracks: transcription.tracks?.map(t => ({
       id: t.id,
       name: t.name,

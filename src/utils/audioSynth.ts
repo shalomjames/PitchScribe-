@@ -222,6 +222,7 @@ const RHODES_SAMPLE_MAP: Record<string, string> = {
  */
 export class SampledAudioEngine {
   private isInitialized: boolean = false;
+  private playbackContextConfigured: boolean = false;
   private masterGain: Tone.Gain | null = null;
   private analyserNode: AnalyserNode | null = null;
   private fallbackSynth: Tone.PolySynth | null = null;
@@ -381,18 +382,16 @@ export class SampledAudioEngine {
     if (this.masterGain) return;
 
     try {
-      if (typeof window !== 'undefined') {
+      if (typeof window !== 'undefined' && !this.playbackContextConfigured) {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtx) {
-          const rawCtx = Tone.getContext().rawContext as AudioContext;
-          if (!rawCtx || (rawCtx as any).latencyHint !== 'interactive') {
-            try {
-              const lowLatencyCtx = new AudioCtx({ latencyHint: 'interactive' });
-              Tone.setContext(lowLatencyCtx);
-            } catch (_) {}
-          }
+          try {
+            const playbackCtx = new AudioCtx({ latencyHint: 'playback' });
+            Tone.setContext(playbackCtx);
+            this.playbackContextConfigured = true;
+          } catch (_) {}
         }
-        Tone.getContext().lookAhead = 0;
+        Tone.getContext().lookAhead = 0.05;
       }
 
       const rawCtx = Tone.getContext().rawContext as AudioContext;

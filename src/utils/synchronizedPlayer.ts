@@ -1133,8 +1133,8 @@ export class SynchronizedAudioPlayer {
     const latencySec = this.cachedAudioBuffer && this.processor.isReady()
       ? this.processor.getLatencySeconds()
       : 0;
-    const LOOKAHEAD_SEC = Math.max(0.22, latencySec + 0.12);
-    const TICK_INTERVAL_MS = 25; // 40Hz check rate
+    const LOOKAHEAD_SEC = Math.max(0.28, latencySec + 0.16);
+    const TICK_INTERVAL_MS = 30;
 
     const schedule = () => {
       if (!this.isPlaying) return;

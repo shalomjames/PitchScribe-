@@ -245,7 +245,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   }, [subscribeToActiveKeys]);
 
   return (
-    <div className="player-keyboard relative w-full h-32 md:h-38 bg-[#0a0a0c] flex select-none overflow-hidden border-b border-white/[0.05]">
+    <div className="player-keyboard relative w-full h-32 md:h-38 bg-[#0a0a0c] flex select-none touch-manipulation overflow-hidden border-b border-white/[0.05]">
       {/* White Keys */}
       {keysLayout.map((key) => {
         if (key.isBlack) return null;
@@ -259,10 +259,10 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             onMouseDown={() => onKeyMouseDown(key.note)}
             onMouseUp={() => onKeyMouseUp(key.note)}
             onMouseLeave={() => onKeyMouseUp(key.note)}
-            onTouchStart={(e) => { e.preventDefault(); onKeyMouseDown(key.note); }}
+            onTouchStart={() => onKeyMouseDown(key.note)}
             onTouchEnd={() => onKeyMouseUp(key.note)}
             style={{ width: `${100 / numWhiteKeys}%` }}
-            className={`h-full border-r border-[#161619] flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-all duration-75 ${
+            className={`h-full border-r border-[#161619] flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-colors duration-75 ${
               isActive 
                 ? 'bg-gradient-to-b from-[#fbf4e4] via-[#eedbb6] to-[#d8ba7f] border-b-[2px] border-[#a9884a] warm-key-glow translate-y-[1px]' 
                 : 'bg-gradient-to-b from-[#faf8f5] via-[#f4efe5] to-[#e4ded2] text-[#8a857b] active:from-[#ede9df] active:to-[#dcd6c8] border-b-[4px] border-[#c0bbae90]'
@@ -295,13 +295,13 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             onMouseDown={() => onKeyMouseDown(key.note)}
             onMouseUp={() => onKeyMouseUp(key.note)}
             onMouseLeave={() => onKeyMouseUp(key.note)}
-            onTouchStart={(e) => { e.preventDefault(); onKeyMouseDown(key.note); }}
+            onTouchStart={() => onKeyMouseDown(key.note)}
             onTouchEnd={() => onKeyMouseUp(key.note)}
             style={{ 
               left: `${leftOffset}%`, 
               width: `${keyWidth}%` 
             }}
-            className={`h-[64%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[2px] border-x border-[#09090b] transition-all duration-75 ${
+            className={`h-[64%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[2px] border-x border-[#09090b] transition-colors duration-75 ${
               isActive 
                 ? 'bg-gradient-to-b from-[#5c4923] via-[#3d3016] to-[#241c0b] text-[#eedcb7] border-b-[2px] border-[#8a6e33] shadow-[0_0_10px_rgba(216,186,127,0.3)] translate-y-[1px]' 
                 : 'bg-gradient-to-b from-[#222226] via-[#18181b] to-[#101012] text-[#6b675e] border-t border-white/[0.08] border-b-[4px] border-[#060608] shadow-lg active:border-b-[2px]'
@@ -757,6 +757,7 @@ export default function App() {
   }, [playerViewMode]);
   const lastActiveVisualKeysRef = useRef<Set<number>>(new Set());
   const renderTriggerRef = useRef<(() => void) | null>(null);
+  const lastScrollAtRef = useRef<number>(0);
 
   // Sync ref with currentTimeMs state only when not playing to prevent resetting the clock backwards
   useEffect(() => {
@@ -1877,12 +1878,11 @@ export default function App() {
 
     let resizeFrameId: number | null = null;
 
-    const updateDimensions = () => {
+    const updateDimensions = (width: number, height: number) => {
       if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const targetWidth = Math.max(1, Math.floor(rect.width * dpr));
-      const targetHeight = Math.max(1, Math.floor(rect.height * dpr));
+      const targetWidth = Math.max(1, Math.floor(width * dpr));
+      const targetHeight = Math.max(1, Math.floor(height * dpr));
 
       if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
         canvas.width = targetWidth;
@@ -1890,12 +1890,16 @@ export default function App() {
       }
     };
 
-    updateDimensions();
+    const initialRect = canvas.getBoundingClientRect();
+    updateDimensions(initialRect.width, initialRect.height);
 
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
       if (resizeFrameId !== null) cancelAnimationFrame(resizeFrameId);
       resizeFrameId = requestAnimationFrame(() => {
-        updateDimensions();
+        updateDimensions(width, height);
       });
     });
 
@@ -1925,6 +1929,13 @@ export default function App() {
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    const handlePassiveScroll = () => {
+      lastScrollAtRef.current = performance.now();
+    };
+    window.addEventListener('scroll', handlePassiveScroll, { passive: true });
+
+    let uiFrameCounter = 0;
 
     const syncTimelineAndStatusDom = (timeMs: number) => {
       if (timelineProgressRef.current && effectiveDurationMs > 0) {
@@ -1968,6 +1979,10 @@ export default function App() {
     };
 
     const renderLoop = () => {
+      uiFrameCounter = (uiFrameCounter + 1) & 0x7fffffff;
+      const isActivelyScrolling = (performance.now() - lastScrollAtRef.current) < 120;
+      const shouldUpdateUiThisFrame = !isPlaying || ((uiFrameCounter % 2) === 0 && !isActivelyScrolling);
+
       let currentPlaybackTimeMs = currentTimeMsRef.current;
 
       if (isPlaying) {
@@ -1993,11 +2008,13 @@ export default function App() {
           notesScheduledTracker.current.clear();
           synthInstance.silenceAll();
           setCurrentTimeMs(0);
+          syncTimelineAndStatusDom(0);
           dispatchActiveVisualKeys(new Set(activeComputerKeys.current));
+        } else if (shouldUpdateUiThisFrame) {
+          syncTimelineAndStatusDom(nextTimeMs);
         }
 
         currentTimeMsRef.current = nextTimeMs;
-        syncTimelineAndStatusDom(nextTimeMs);
       } else {
         previousTimeRef.current = null;
       }
@@ -2021,12 +2038,14 @@ export default function App() {
       const isCanvasHidden = playerViewModeRef.current === 'sheet-music' || (typeof document !== 'undefined' && document.hidden);
 
       if (isCanvasHidden) {
-        // Sheet music view or background tab: skip expensive 2D canvas drawing while keeping key/status sync lightweight
-        for (let i = vLow; i < activeNotes.length; i++) {
-          const note = activeNotes[i];
-          if (note.time > currentPlaybackTimeMs) break;
-          if (currentPlaybackTimeMs < note.time + note.duration) {
-            notesHittingThisFrame.add(note.note);
+        // Sheet music view or background tab: skip expensive 2D canvas drawing while keeping key/status sync throttled
+        if (isPlaying && shouldUpdateUiThisFrame) {
+          for (let i = vLow; i < activeNotes.length; i++) {
+            const note = activeNotes[i];
+            if (note.time > currentPlaybackTimeMs) break;
+            if (currentPlaybackTimeMs < note.time + note.duration) {
+              notesHittingThisFrame.add(note.note);
+            }
           }
         }
       } else {
@@ -2176,8 +2195,8 @@ export default function App() {
         }
       }
 
-      // Synchronize note hits with virtual visual key highlights & status readout via refs only when changed
-      if (isPlaying) {
+      // Synchronize note hits with virtual visual key highlights & status readout at <=30fps and skip while scrolling
+      if (isPlaying && shouldUpdateUiThisFrame) {
         const lastKeys = lastActiveVisualKeysRef.current;
         const compKeys = activeComputerKeys.current;
         let isDiff = false;
@@ -2245,6 +2264,7 @@ export default function App() {
     requestRef.current = requestAnimationFrame(renderLoop);
 
     return () => {
+      window.removeEventListener('scroll', handlePassiveScroll);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (requestRef.current !== null) {
         cancelAnimationFrame(requestRef.current);
@@ -4169,7 +4189,7 @@ export default function App() {
                 <div className={`player-canvas relative w-full bg-[#08080a] overflow-hidden ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}>
                   <canvas 
                     ref={canvasRef} 
-                    className="w-full h-full block"
+                    className="w-full h-full block will-change-transform"
                   />
 
                   {/* Non-intrusive Error Toast if custom MIDI upload failed */}

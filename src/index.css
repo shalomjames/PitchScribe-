@@ -147,8 +147,19 @@ input[type="range"] {
   }
 }
 
-/* Player Fits the Screen Rules */
-.player-canvas { height: clamp(220px, calc(100dvh - 420px), 560px); }
+/* Player Fits the Screen Rules & GPU Compositor Isolation */
+.app-header {
+  will-change: transform;
+}
+.player-canvas {
+  height: clamp(220px, calc(100dvh - 420px), 560px);
+  contain: layout paint;
+  will-change: transform;
+}
+.player-canvas canvas {
+  will-change: transform;
+  transform: translateZ(0);
+}
 @media (min-width: 640px) { .player-canvas { height: clamp(300px, calc(100dvh - 420px), 600px); } }
 @media (min-width: 1024px) { .player-canvas { height: 660px; } }
 @media (min-width: 1280px) { .player-canvas { height: 720px; } }

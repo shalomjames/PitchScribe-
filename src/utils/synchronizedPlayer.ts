@@ -1099,9 +1099,13 @@ export class SynchronizedAudioPlayer {
       this.anchorTimelineSec = 0;
     }
 
-    // 1. Must resume AudioContext on first user interaction before initializing AudioWorklet
-    const ctx = await synthInstance.ensureRunning();
+    // 1. Must resume AudioContext and verify full audio graph + reverb readiness before starting
+    const ctx = await synthInstance.ensureGraphReady();
     this.rawContext = ctx;
+    if (attemptToken !== this.playAttemptToken) return;
+
+    // 2. Ensure ALL velocity layers of the currently selected instrument are loaded in memory
+    await synthInstance.ensureInstrumentLoaded();
     if (attemptToken !== this.playAttemptToken) return;
 
     // 2. Wait for any in-flight fetch/decode or fetch fresh R2 URL if needed
@@ -1297,8 +1301,8 @@ export class SynchronizedAudioPlayer {
     const latencySec = this.cachedAudioBuffer && this.processor.isReady()
       ? this.processor.getLatencySeconds()
       : 0;
-    const LOOKAHEAD_SEC = Math.max(0.28, latencySec + 0.16);
-    const TICK_INTERVAL_MS = 30;
+    const LOOKAHEAD_SEC = Math.max(0.30, latencySec + 0.18);
+    const TICK_INTERVAL_MS = 20;
 
     const schedule = () => {
       if (!this.isPlaying) return;

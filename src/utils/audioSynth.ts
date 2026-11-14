@@ -257,6 +257,7 @@ export class SampledAudioEngine {
 
   // Multi-velocity Sampler layers per instrument
   private samplers: Map<InstrumentType, VelocityLayers> = new Map();
+  private instrumentLoadPromises: Map<InstrumentType, Promise<VelocityLayers>> = new Map();
   private instrumentGains: Map<InstrumentType, Tone.Gain> = new Map();
   private loadingStates: Map<InstrumentType, boolean> = new Map();
   private loadingListeners: Set<LoadingListener> = new Set();
@@ -274,7 +275,9 @@ export class SampledAudioEngine {
   private heldNotes: Set<number> = new Set();
   private sustainedNotes: Set<number> = new Set();
   private testTimerIds: number[] = [];
+  private graphReady: boolean = false;
   private roomImpulseLoaded: boolean = false;
+  private roomImpulsePromise: Promise<void> | null = null;
 
   constructor() {
     this.loadingStates.set('grand', false);
@@ -284,9 +287,26 @@ export class SampledAudioEngine {
     this.loadingStates.set('wurlitzer', false);
   }
 
+  public isGraphReady(): boolean {
+    return (
+      this.graphReady &&
+      Boolean(
+        this.masterGain &&
+          this.toneFilterNode &&
+          this.reverbInput &&
+          this.preDelayNode &&
+          this.convolverNode &&
+          this.dryGain &&
+          this.wetGain &&
+          this.midiGainNode &&
+          this.originalAudioGainNode
+      )
+    );
+  }
+
   public preloadAll(instrumentId: InstrumentType = this.currentInstrument): void {
     this.setupAudioGraph();
-    if (!this.samplers.has(instrumentId)) {
+    if (!this.isInstrumentLoaded(instrumentId)) {
       void this.loadInstrument(instrumentId);
     }
   }
@@ -300,16 +320,44 @@ export class SampledAudioEngine {
     }
   }
 
+  private triggerCurrentInstrumentPreloadIfRunning(): void {
+    try {
+      const rawCtx = Tone.getContext().rawContext as AudioContext | undefined;
+      if (rawCtx && rawCtx.state === 'running') {
+        if (!this.isInstrumentLoaded(this.currentInstrument)) {
+          void this.loadInstrument(this.currentInstrument);
+        }
+        if (
+          this.secondaryInstrument &&
+          this.secondaryInstrument !== this.currentInstrument &&
+          !this.isInstrumentLoaded(this.secondaryInstrument)
+        ) {
+          void this.loadInstrument(this.secondaryInstrument);
+        }
+      }
+    } catch (_) {}
+  }
+
   public unlockAudio(): void {
     this.setupAudioGraph();
     try {
       if (typeof window !== 'undefined') {
         const rawCtx = Tone.getContext().rawContext as AudioContext;
-        if (rawCtx && rawCtx.state !== 'running') {
-          void rawCtx.resume().catch(() => {});
-        }
-        if (Tone.getContext().state !== 'running') {
-          void Tone.start().catch(() => {});
+        if (rawCtx && rawCtx.state === 'running') {
+          this.triggerCurrentInstrumentPreloadIfRunning();
+        } else {
+          const tasks: Promise<unknown>[] = [];
+          if (rawCtx && rawCtx.state !== 'running' && typeof rawCtx.resume === 'function') {
+            tasks.push(rawCtx.resume().catch(() => {}));
+          }
+          if (Tone.getContext().state !== 'running') {
+            tasks.push(Tone.start().catch(() => {}));
+          }
+          if (tasks.length > 0) {
+            void Promise.all(tasks).then(() => {
+              this.triggerCurrentInstrumentPreloadIfRunning();
+            });
+          }
         }
       }
       this.isInitialized = true;
@@ -335,14 +383,29 @@ export class SampledAudioEngine {
       }
     }
     this.isInitialized = true;
+    this.triggerCurrentInstrumentPreloadIfRunning();
     return Tone.getContext().rawContext as AudioContext;
+  }
+
+  public async ensureGraphReady(timeoutMs: number = 2500): Promise<AudioContext> {
+    const ctx = await this.ensureRunning(timeoutMs);
+    if (!this.isGraphReady()) {
+      this.setupAudioGraph();
+    }
+    if (this.roomImpulsePromise) {
+      await Promise.race([
+        this.roomImpulsePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+    this.syncMidiBusConnection();
+    this.updateLayerGains();
+    return ctx;
   }
 
   public async init(): Promise<void> {
     this.unlockAudio();
-    if (!this.samplers.has(this.currentInstrument)) {
-      await this.loadInstrument(this.currentInstrument);
-    }
+    await this.loadInstrument(this.currentInstrument);
   }
 
   public async resume(): Promise<void> {
@@ -380,7 +443,7 @@ export class SampledAudioEngine {
   }
 
   private setupAudioGraph(): void {
-    if (this.masterGain) return;
+    if (this.isGraphReady()) return;
 
     try {
       if (typeof window !== 'undefined' && !this.playbackContextConfigured) {
@@ -393,68 +456,82 @@ export class SampledAudioEngine {
           } catch (_) {}
         }
         Tone.getContext().lookAhead = 0.05;
-        try {
-          Tone.getTransport().stop();
-          Tone.getTransport().cancel();
-        } catch (_) {}
       }
 
       const rawCtx = Tone.getContext().rawContext as AudioContext;
 
       // Master volume gain node
-      this.masterGain = new Tone.Gain(this.volume);
-      this.masterGain.toDestination();
-
-      // Acoustic Tone Filter Node (subtle lowpass shaping for warmth without artificial muting)
-      const currentPreset = CALIBRATION_PRESETS[this.activePresetId];
-      const initialCutoff = this.calibrationEnabled ? currentPreset.toneCutoffHz : 20000;
-      this.toneFilterNode = new Tone.Filter({
-        frequency: initialCutoff,
-        type: 'lowpass',
-        rolloff: -12,
-        Q: 0.7
-      });
-
-      // Reverb Bus with Web Audio DelayNode (Pre-delay) & ConvolverNode
-      this.reverbInput = new Tone.Gain(1.0);
-      this.toneFilterNode.connect(this.reverbInput);
-
-      this.preDelayNode = new Tone.Delay({
-        delayTime: this.calibrationEnabled ? this.preDelayMs / 1000 : 0,
-        maxDelay: 0.1
-      });
-
-      this.convolverNode = rawCtx.createConvolver();
-      this.convolverNode.buffer = this.createSyntheticImpulseResponse(rawCtx, 1.8, 2.2);
-      if (!this.roomImpulseLoaded) {
-        this.roomImpulseLoaded = true;
-        void this.loadRoomImpulseResponse(rawCtx, '/assets/audio/reverb/medium-room.wav');
+      if (!this.masterGain) {
+        this.masterGain = new Tone.Gain(this.volume);
+        this.masterGain.toDestination();
       }
 
-      this.dryGain = new Tone.Gain(this.calibrationEnabled ? this.reverbDry : 0.89);
-      this.wetGain = new Tone.Gain(this.calibrationEnabled ? this.reverbWet : 0.30);
+      // Acoustic Tone Filter Node (subtle lowpass shaping for warmth without artificial muting)
+      if (!this.toneFilterNode) {
+        const currentPreset = CALIBRATION_PRESETS[this.activePresetId];
+        const initialCutoff = this.calibrationEnabled ? currentPreset.toneCutoffHz : 20000;
+        this.toneFilterNode = new Tone.Filter({
+          frequency: initialCutoff,
+          type: 'lowpass',
+          rolloff: -12,
+          Q: 0.7
+        });
+      }
+
+      // Reverb Bus with Web Audio DelayNode (Pre-delay) & ConvolverNode
+      if (!this.reverbInput) {
+        this.reverbInput = new Tone.Gain(1.0);
+        this.toneFilterNode.connect(this.reverbInput);
+      }
+
+      if (!this.preDelayNode) {
+        this.preDelayNode = new Tone.Delay({
+          delayTime: this.calibrationEnabled ? this.preDelayMs / 1000 : 0,
+          maxDelay: 0.1
+        });
+      }
+
+      if (!this.convolverNode) {
+        this.convolverNode = rawCtx.createConvolver();
+        this.convolverNode.buffer = this.createSyntheticImpulseResponse(rawCtx, 1.8, 2.2);
+      }
+      if (!this.roomImpulseLoaded) {
+        this.roomImpulseLoaded = true;
+        this.roomImpulsePromise = this.loadRoomImpulseResponse(rawCtx, '/assets/audio/reverb/medium-room.wav');
+      }
+
+      if (!this.dryGain) {
+        this.dryGain = new Tone.Gain(this.calibrationEnabled ? this.reverbDry : 0.89);
+      }
+      if (!this.wetGain) {
+        this.wetGain = new Tone.Gain(this.calibrationEnabled ? this.reverbWet : 0.30);
+      }
 
       // Routing:
       // Independent MIDI Sub-bus (receives dry piano + wet reverb returns)
-      this.midiGainNode = new Tone.Gain(this.midiMuted ? 0 : this.midiVolume);
-      this.reverbInput.connect(this.dryGain);
-      this.dryGain.connect(this.midiGainNode);
+      if (!this.midiGainNode) {
+        this.midiGainNode = new Tone.Gain(this.midiMuted ? 0 : this.midiVolume);
+        this.reverbInput.connect(this.dryGain);
+        this.dryGain.connect(this.midiGainNode);
 
-      // Wet branch: reverbInput -> preDelayNode -> convolverNode -> wetGain -> midiGainNode
-      this.reverbInput.connect(this.preDelayNode);
-      const preDelayNative = (this.preDelayNode as any).output || this.preDelayNode;
-      preDelayNative.connect(this.convolverNode);
+        // Wet branch: reverbInput -> preDelayNode -> convolverNode -> wetGain -> midiGainNode
+        this.reverbInput.connect(this.preDelayNode);
+        const preDelayNative = (this.preDelayNode as any).output || this.preDelayNode;
+        preDelayNative.connect(this.convolverNode);
 
-      const wetNative = (this.wetGain as any).input || this.wetGain;
-      this.convolverNode.connect(wetNative);
-      this.wetGain.connect(this.midiGainNode);
+        const wetNative = (this.wetGain as any).input || this.wetGain;
+        this.convolverNode.connect(wetNative);
+        this.wetGain.connect(this.midiGainNode);
+      }
 
       // Connect MIDI sub-bus to Master Output only when unmuted and > 0 volume
       this.syncMidiBusConnection();
 
       // Independent Original Audio Sub-bus -> Master Output
-      this.originalAudioGainNode = new Tone.Gain(this.originalAudioMuted ? 0 : this.originalAudioVolume);
-      this.originalAudioGainNode.connect(this.masterGain);
+      if (!this.originalAudioGainNode) {
+        this.originalAudioGainNode = new Tone.Gain(this.originalAudioMuted ? 0 : this.originalAudioVolume);
+        this.originalAudioGainNode.connect(this.masterGain);
+      }
 
       // Per-instrument gain nodes
       (['grand', 'felt', 'upright', 'rhodes', 'wurlitzer'] as InstrumentType[]).forEach((inst) => {
@@ -466,11 +543,24 @@ export class SampledAudioEngine {
       });
       this.updateLayerGains();
 
-      // Connect sampler layers
+      // Connect any previously created sampler layers
       this.samplers.forEach((layers, instId) => {
         this.connectSamplerLayers(instId, layers);
       });
+
+      this.graphReady = Boolean(
+        this.masterGain &&
+          this.toneFilterNode &&
+          this.reverbInput &&
+          this.preDelayNode &&
+          this.convolverNode &&
+          this.dryGain &&
+          this.wetGain &&
+          this.midiGainNode &&
+          this.originalAudioGainNode
+      );
     } catch (err) {
+      this.graphReady = false;
       console.error('Error creating Audio Graph:', err);
     }
   }
@@ -702,129 +792,181 @@ export class SampledAudioEngine {
   }
 
   public isInstrumentLoaded(id: InstrumentType = this.currentInstrument): boolean {
-    const target = id === 'wurlitzer' ? 'rhodes' : id;
+    const target: InstrumentType = id === 'wurlitzer' ? 'rhodes' : id;
     const layers = this.samplers.get(target);
     if (!layers) return false;
-    return !!(
-      (layers.soft && layers.soft.loaded) ||
-      (layers.medium && layers.medium.loaded) ||
-      (layers.hard && layers.hard.loaded)
-    );
+    if (target === 'grand' || target === 'rhodes') {
+      return Boolean(layers.soft?.loaded && layers.medium?.loaded && layers.hard?.loaded);
+    }
+    return Boolean(layers.soft?.loaded && layers.hard?.loaded);
+  }
+
+  public async ensureInstrumentLoaded(id: InstrumentType = this.currentInstrument): Promise<void> {
+    this.setupAudioGraph();
+    await this.loadInstrument(id);
+    if (this.secondaryInstrument && this.secondaryInstrument !== id) {
+      await this.loadInstrument(this.secondaryInstrument);
+    }
   }
 
   /**
-   * Load and cache multi-velocity instrument sample sets
+   * Load and cache ALL velocity layers for the requested instrument,
+   * resolving only once every sample buffer is decoded and ready in memory.
    */
   public async loadInstrument(instrumentId: InstrumentType): Promise<VelocityLayers> {
     this.setupAudioGraph();
     const canonicalId: InstrumentType = instrumentId === 'wurlitzer' ? 'rhodes' : instrumentId;
-    if (this.samplers.has(canonicalId)) {
+
+    if (this.isInstrumentLoaded(canonicalId) && this.samplers.has(canonicalId)) {
       return this.samplers.get(canonicalId)!;
     }
 
-    this.notifyLoading(true, instrumentId);
-
-    const layers: VelocityLayers = {};
-    this.samplers.set(canonicalId, layers);
-    if (instrumentId === 'wurlitzer') {
-      this.samplers.set('wurlitzer', layers);
+    const existingPromise = this.instrumentLoadPromises.get(canonicalId);
+    if (existingPromise) {
+      return await existingPromise;
     }
 
-    const checkLoaded = () => {
-      let ready = false;
-      if (canonicalId === 'grand' || canonicalId === 'rhodes') {
-        ready = !!(layers.soft?.loaded && layers.medium?.loaded && layers.hard?.loaded);
-      } else {
-        ready = !!(layers.soft?.loaded && layers.hard?.loaded);
+    let loadTask!: Promise<VelocityLayers>;
+    loadTask = (async (): Promise<VelocityLayers> => {
+      this.notifyLoading(true, canonicalId);
+      if (instrumentId === 'wurlitzer') {
+        this.notifyLoading(true, 'wurlitzer');
       }
-      if (ready) {
+
+      const layers: VelocityLayers = this.samplers.get(canonicalId) || {};
+      this.samplers.set(canonicalId, layers);
+      if (instrumentId === 'wurlitzer') {
+        this.samplers.set('wurlitzer', layers);
+      }
+
+      const createAwaitedSampler = (
+        urls: Record<string, string>,
+        baseUrl: string
+      ): { sampler: Tone.Sampler; promise: Promise<void> } => {
+        let settled = false;
+        let pollId: number | null = null;
+        let timeoutId: number | null = null;
+        let errorGraceId: number | null = null;
+        let sampler!: Tone.Sampler;
+
+        const promise = new Promise<void>((resolve) => {
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (pollId !== null) window.clearInterval(pollId);
+            if (timeoutId !== null) window.clearTimeout(timeoutId);
+            if (errorGraceId !== null) window.clearTimeout(errorGraceId);
+            resolve();
+          };
+
+          sampler = new Tone.Sampler({
+            urls,
+            baseUrl,
+            release: this.releaseSeconds,
+            onload: finish,
+            onerror: () => {
+              if (errorGraceId === null) {
+                errorGraceId = window.setTimeout(finish, 1500);
+              }
+            },
+          });
+
+          if (sampler.loaded) {
+            finish();
+            return;
+          }
+
+          pollId = window.setInterval(() => {
+            if (sampler.loaded) finish();
+          }, 80);
+
+          timeoutId = window.setTimeout(finish, 20000);
+        });
+
+        return { sampler, promise };
+      };
+
+      const layerPromises: Promise<void>[] = [];
+
+      if (canonicalId === 'grand') {
+        // Salamander Grand Piano with 3 velocity layers (soft=v1, medium=v8, hard=v15)
+        if (!layers.soft) {
+          const soft = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/grand/soft/');
+          layers.soft = soft.sampler;
+          layerPromises.push(soft.promise);
+        }
+        if (!layers.medium) {
+          const medium = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/grand/medium/');
+          layers.medium = medium.sampler;
+          layerPromises.push(medium.promise);
+        }
+        if (!layers.hard) {
+          const hard = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/grand/hard/');
+          layers.hard = hard.sampler;
+          layerPromises.push(hard.promise);
+        }
+      } else if (canonicalId === 'felt') {
+        // Upright Piano KW with warm acoustic felt filtering (2 velocity layers: soft=vL, hard=vH)
+        if (!layers.soft) {
+          const soft = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/felt/soft/');
+          layers.soft = soft.sampler;
+          layerPromises.push(soft.promise);
+        }
+        if (!layers.hard) {
+          const hard = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/felt/hard/');
+          layers.hard = hard.sampler;
+          layerPromises.push(hard.promise);
+        }
+      } else if (canonicalId === 'upright') {
+        // Upright Piano KW from simplesoundbank (2 velocity layers: soft=vL, hard=vH)
+        if (!layers.soft) {
+          const soft = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/upright/soft/');
+          layers.soft = soft.sampler;
+          layerPromises.push(soft.promise);
+        }
+        if (!layers.hard) {
+          const hard = createAwaitedSampler(GRAND_UPRIGHT_SAMPLE_MAP, '/samples/upright/hard/');
+          layers.hard = hard.sampler;
+          layerPromises.push(hard.promise);
+        }
+      } else if (canonicalId === 'rhodes') {
+        // Rhodes MKII multi-velocity stereo sampled (3 velocity layers: soft, medium, hard)
+        if (!layers.soft) {
+          const soft = createAwaitedSampler(RHODES_SAMPLE_MAP, '/samples/rhodes/soft/');
+          layers.soft = soft.sampler;
+          layerPromises.push(soft.promise);
+        }
+        if (!layers.medium) {
+          const medium = createAwaitedSampler(RHODES_SAMPLE_MAP, '/samples/rhodes/medium/');
+          layers.medium = medium.sampler;
+          layerPromises.push(medium.promise);
+        }
+        if (!layers.hard) {
+          const hard = createAwaitedSampler(RHODES_SAMPLE_MAP, '/samples/rhodes/hard/');
+          layers.hard = hard.sampler;
+          layerPromises.push(hard.promise);
+        }
+      }
+
+      this.connectSamplerLayers(canonicalId, layers);
+
+      try {
+        await Promise.all(layerPromises);
+      } finally {
         this.notifyLoading(false, canonicalId);
-        if (instrumentId === 'wurlitzer') this.notifyLoading(false, 'wurlitzer');
+        if (instrumentId === 'wurlitzer') {
+          this.notifyLoading(false, 'wurlitzer');
+        }
+        if (this.instrumentLoadPromises.get(canonicalId) === loadTask) {
+          this.instrumentLoadPromises.delete(canonicalId);
+        }
       }
-    };
 
-    if (canonicalId === 'grand') {
-      // Salamander Grand Piano with 3 velocity layers (soft=v1, medium=v8, hard=v15)
-      layers.soft = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/grand/soft/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.medium = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/grand/medium/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.hard = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/grand/hard/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-    } else if (canonicalId === 'felt') {
-      // Upright Piano KW with warm acoustic felt filtering (2 velocity layers: soft=vL, hard=vH)
-      layers.soft = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/felt/soft/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.hard = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/felt/hard/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-    } else if (canonicalId === 'upright') {
-      // Upright Piano KW from simplesoundbank (2 velocity layers: soft=vL, hard=vH)
-      layers.soft = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/upright/soft/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.hard = new Tone.Sampler({
-        urls: GRAND_UPRIGHT_SAMPLE_MAP,
-        baseUrl: '/samples/upright/hard/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-    } else if (canonicalId === 'rhodes') {
-      // Rhodes MKII multi-velocity stereo sampled (3 velocity layers: soft, medium, hard)
-      layers.soft = new Tone.Sampler({
-        urls: RHODES_SAMPLE_MAP,
-        baseUrl: '/samples/rhodes/soft/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.medium = new Tone.Sampler({
-        urls: RHODES_SAMPLE_MAP,
-        baseUrl: '/samples/rhodes/medium/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-      layers.hard = new Tone.Sampler({
-        urls: RHODES_SAMPLE_MAP,
-        baseUrl: '/samples/rhodes/hard/',
-        release: this.releaseSeconds,
-        onload: checkLoaded,
-        onerror: checkLoaded
-      });
-    }
+      return layers;
+    })();
 
-    this.connectSamplerLayers(canonicalId, layers);
-    return layers;
+    this.instrumentLoadPromises.set(canonicalId, loadTask);
+    return await loadTask;
   }
 
   /**
@@ -913,8 +1055,8 @@ export class SampledAudioEngine {
     this.currentInstrument = targetId;
     this.updateLayerGains();
 
-    if (!this.samplers.has(targetId)) {
-      this.loadInstrument(targetId);
+    if (!this.isInstrumentLoaded(targetId)) {
+      void this.loadInstrument(targetId);
     }
   }
 
@@ -932,8 +1074,8 @@ export class SampledAudioEngine {
     this.secondaryInstrument = targetId;
     this.updateLayerGains();
 
-    if (targetId && !this.samplers.has(targetId)) {
-      this.loadInstrument(targetId);
+    if (targetId && !this.isInstrumentLoaded(targetId)) {
+      void this.loadInstrument(targetId);
     }
   }
 
@@ -1122,8 +1264,14 @@ export class SampledAudioEngine {
     if (this.midiMuted || this.midiVolume <= 0.001) {
       return false;
     }
+    if (!this.isGraphReady()) {
+      this.setupAudioGraph();
+    }
+    if (!this.isGraphReady()) {
+      return false;
+    }
     if (!this.isInitialized) {
-      this.init();
+      this.unlockAudio();
     }
 
     const pitchedNote = noteNumber + this.transpose;
@@ -1183,6 +1331,9 @@ export class SampledAudioEngine {
    * @param isInteractiveKey True for computer keyboard or UI clicks (uses default ~75/127)
    */
   public startNote(noteNumber: number, velocity: number = 75, isInteractiveKey: boolean = false): void {
+    if (!this.isGraphReady()) {
+      this.setupAudioGraph();
+    }
     if (!this.isInitialized) {
       this.unlockAudio();
     }

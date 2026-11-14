@@ -602,6 +602,7 @@ export default function App() {
     layer: 'soft' | 'medium' | 'hard';
   } | null>(null);
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
+  const [isPreparingPlayback, setIsPreparingPlayback] = useState<boolean>(false);
   const [loadingInstrument, setLoadingInstrument] = useState<string>('grand');
   const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Champagne Gold
   
@@ -1413,11 +1414,19 @@ export default function App() {
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
 
-  // Subscribe to sample loading states and unlock audio on user gesture; tear down player on unmount
+  const instrumentRef = useRef<InstrumentType>(instrument);
+  instrumentRef.current = instrument;
+  const secondaryInstrumentRef = useRef<InstrumentType | null>(secondaryInstrument);
+  secondaryInstrumentRef.current = secondaryInstrument;
+
+  // Subscribe to sample loading states and unlock audio + preload current instrument on first gesture
   useEffect(() => {
     const unsubscribe = synthInstance.subscribeLoading((loading, id) => {
-      setIsLoadingSamples(loading);
       setLoadingInstrument(id);
+      const activeLoading =
+        synthInstance.isInstrumentLoading(instrumentRef.current) ||
+        (secondaryInstrumentRef.current ? synthInstance.isInstrumentLoading(secondaryInstrumentRef.current) : false);
+      setIsLoadingSamples(loading ? true : activeLoading);
     });
 
     const unlockOnGesture = () => {
@@ -1440,15 +1449,6 @@ export default function App() {
       synthInstance.stopManualNotesSequence();
     };
   }, []);
-
-  // Only load the currently selected instrument samples once authenticated (other instruments load on-demand)
-  const hasPreloadedInstrumentRef = useRef(false);
-  useEffect(() => {
-    if (session?.user?.id && !hasPreloadedInstrumentRef.current) {
-      hasPreloadedInstrumentRef.current = true;
-      void synthInstance.loadInstrument(instrument);
-    }
-  }, [session?.user?.id, instrument]);
 
   // Synchronize synth settings
   useEffect(() => {
@@ -1490,11 +1490,19 @@ export default function App() {
 
   useEffect(() => {
     synthInstance.setInstrument(instrument);
-  }, [instrument]);
+    setIsLoadingSamples(
+      synthInstance.isInstrumentLoading(instrument) ||
+        (secondaryInstrument ? synthInstance.isInstrumentLoading(secondaryInstrument) : false)
+    );
+  }, [instrument, secondaryInstrument]);
 
   useEffect(() => {
     synthInstance.setSecondaryInstrument(secondaryInstrument);
-  }, [secondaryInstrument]);
+    setIsLoadingSamples(
+      synthInstance.isInstrumentLoading(instrument) ||
+        (secondaryInstrument ? synthInstance.isInstrumentLoading(secondaryInstrument) : false)
+    );
+  }, [secondaryInstrument, instrument]);
 
   useEffect(() => {
     synthInstance.setLayerBalance(layerBalance);
@@ -1935,7 +1943,7 @@ export default function App() {
     };
     window.addEventListener('scroll', handlePassiveScroll, { passive: true });
 
-    let uiFrameCounter = 0;
+    let lastUiUpdatePerf = 0;
 
     const syncTimelineAndStatusDom = (timeMs: number) => {
       if (timelineProgressRef.current && effectiveDurationMs > 0) {
@@ -1979,9 +1987,12 @@ export default function App() {
     };
 
     const renderLoop = () => {
-      uiFrameCounter = (uiFrameCounter + 1) & 0x7fffffff;
-      const isActivelyScrolling = (performance.now() - lastScrollAtRef.current) < 120;
-      const shouldUpdateUiThisFrame = !isPlaying || ((uiFrameCounter % 2) === 0 && !isActivelyScrolling);
+      const nowPerf = performance.now();
+      const isActivelyScrolling = (nowPerf - lastScrollAtRef.current) < 120;
+      const shouldUpdateUiThisFrame = !isPlaying || (!isActivelyScrolling && (nowPerf - lastUiUpdatePerf) >= 32);
+      if (isPlaying && shouldUpdateUiThisFrame) {
+        lastUiUpdatePerf = nowPerf;
+      }
 
       let currentPlaybackTimeMs = currentTimeMsRef.current;
 
@@ -2279,6 +2290,7 @@ export default function App() {
     setSheetMusicLoadError(false);
     setTranspose(0);
     setIsPlaying(false);
+    setIsPreparingPlayback(false);
     synchronizedPlayer.pause();
     synchronizedPlayer.seek(0);
     setCurrentTimeMs(0);
@@ -2299,12 +2311,13 @@ export default function App() {
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
-  const handlePlayPause = () => {
+  const handlePlayPause = async () => {
     // Synchronously unlock browser AudioContext on user gesture
     synthInstance.unlockAudio();
 
     if (isPlaying) {
       setIsPlaying(false);
+      setIsPreparingPlayback(false);
       synchronizedPlayer.pause();
       lastScheduledTimeMs.current = currentTimeMsRef.current;
       notesScheduledTracker.current.clear();
@@ -2313,29 +2326,42 @@ export default function App() {
       dispatchActiveVisualKeys(new Set(activeComputerKeys.current));
       setCurrentTimeMs(currentTimeMsRef.current);
       if (renderTriggerRef.current) renderTriggerRef.current();
-    } else {
-      // If at or near the end of the song, restart from beginning
-      if (currentTimeMsRef.current >= (effectiveDurationMs - 100)) {
-        currentTimeMsRef.current = 0;
-        setCurrentTimeMs(0);
-        lastScheduledTimeMs.current = 0;
-      } else {
-        lastScheduledTimeMs.current = currentTimeMsRef.current;
-      }
+      return;
+    }
 
-      setUploadError(null);
-      previousTimeRef.current = performance.now();
-      notesScheduledTracker.current.clear();
-      setIsPlaying(true);
-      synchronizedPlayer.play(currentTimeMsRef.current / 1000).catch((err) => {
-        console.warn('[SynchronizedPlayer] play failed:', err?.message);
-        setIsPlaying(false);
-      });
+    if (isPreparingPlayback || isLoadingSamples) {
+      return;
+    }
+
+    // If at or near the end of the song, restart from beginning
+    if (currentTimeMsRef.current >= (effectiveDurationMs - 100)) {
+      currentTimeMsRef.current = 0;
+      setCurrentTimeMs(0);
+      lastScheduledTimeMs.current = 0;
+    } else {
+      lastScheduledTimeMs.current = currentTimeMsRef.current;
+    }
+
+    setUploadError(null);
+    notesScheduledTracker.current.clear();
+    setIsPreparingPlayback(true);
+    try {
+      await synchronizedPlayer.play(currentTimeMsRef.current / 1000);
+      if (synchronizedPlayer.isPlaying) {
+        previousTimeRef.current = performance.now();
+        setIsPlaying(true);
+      }
+    } catch (err: any) {
+      console.warn('[SynchronizedPlayer] play failed:', err?.message);
+      setIsPlaying(false);
+    } finally {
+      setIsPreparingPlayback(false);
     }
   };
 
   const handleStop = () => {
     setIsPlaying(false);
+    setIsPreparingPlayback(false);
     synchronizedPlayer.pause();
     synchronizedPlayer.seek(0);
     lastScheduledTimeMs.current = 0;
@@ -4160,16 +4186,24 @@ export default function App() {
                     </button>
                     <button
                       onClick={handlePlayPause}
-                      className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold transition-all cursor-pointer shadow-md ${
-                        isPlaying 
-                          ? 'bg-[#1e1e26] text-[#ede8df] border border-white/[0.15] hover:bg-[#282834]' 
-                          : 'bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b]'
+                      disabled={!isPlaying && (isLoadingSamples || isPreparingPlayback)}
+                      className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold transition-all shadow-md ${
+                        !isPlaying && (isLoadingSamples || isPreparingPlayback)
+                          ? 'bg-[#c5a059]/60 text-[#09090b]/80 cursor-wait'
+                          : isPlaying
+                          ? 'bg-[#1e1e26] text-[#ede8df] border border-white/[0.15] hover:bg-[#282834] cursor-pointer'
+                          : 'bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] cursor-pointer'
                       }`}
                     >
                       {isPlaying ? (
                         <>
                           <Pause className="w-3.5 h-3.5 fill-current" />
                           <span>Pause</span>
+                        </>
+                      ) : isLoadingSamples || isPreparingPlayback ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          <span>Loading...</span>
                         </>
                       ) : (
                         <>
@@ -4544,11 +4578,18 @@ export default function App() {
                     <div className="flex items-center gap-2.5">
                       <button
                         onClick={handlePlayPause}
-                        className="w-9 h-9 rounded-full bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] flex items-center justify-center transition-all cursor-pointer shadow-md shadow-[#c5a059]/10"
-                        aria-label={isPlaying ? "Pause" : "Play"}
+                        disabled={!isPlaying && (isLoadingSamples || isPreparingPlayback)}
+                        className={`w-9 h-9 rounded-full flex items-center justify-center transition-all shadow-md shadow-[#c5a059]/10 ${
+                          !isPlaying && (isLoadingSamples || isPreparingPlayback)
+                            ? 'bg-[#c5a059]/60 text-[#09090b]/80 cursor-wait'
+                            : 'bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] cursor-pointer'
+                        }`}
+                        aria-label={isPlaying ? "Pause" : (isLoadingSamples || isPreparingPlayback) ? "Loading samples" : "Play"}
                       >
                         {isPlaying ? (
                           <Pause className="w-4 h-4 fill-[#09090b]" />
+                        ) : isLoadingSamples || isPreparingPlayback ? (
+                          <RefreshCw className="w-4 h-4 animate-spin" />
                         ) : (
                           <Play className="w-4 h-4 fill-[#09090b] ml-0.5" />
                         )}

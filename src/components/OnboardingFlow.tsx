@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Music, Piano, Library, ArrowRight } from 'lucide-react';
+import { Music, Piano, Library } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
 import { BRAND } from '../config/brand';
@@ -7,23 +7,14 @@ import { BRAND } from '../config/brand';
 export interface OnboardingFlowProps {
   isOpen?: boolean;
   onClose?: () => void;
-  onOpenPricing?: () => void;
   user?: User | null;
-}
-
-interface Slide {
-  icon: React.ReactNode;
-  title: string;
-  text: string;
 }
 
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   isOpen = true,
   onClose,
-  onOpenPricing,
   user,
 }) => {
-  const [currentSlide, setCurrentSlide] = useState(0);
   const [isDismissed, setIsDismissed] = useState(false);
 
   if (!isOpen || isDismissed) {
@@ -55,39 +46,29 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     })();
   };
 
-  const handleSkipOrLater = () => {
+  const handleGetStarted = () => {
     markDone(user?.id);
     setIsDismissed(true);
     onClose?.();
   };
 
-  const handleChoosePlan = () => {
-    markDone(user?.id);
-    setIsDismissed(true);
-    onClose?.();
-    onOpenPricing?.();
-  };
-
-  const slides: Slide[] = [
+  const highlights = [
     {
-      icon: <Music className="w-8 h-8 text-[#c5a059]" />,
+      icon: <Music className="w-5 h-5 text-[#c5a059] shrink-0" />,
       title: 'Turn any song into MIDI',
-      text: `Upload a recording and ${BRAND.appName} finds every instrument and note, then gives you a playable score.`,
+      text: `Upload a recording and ${BRAND.appName} detects every note into a playable score.`,
     },
     {
-      icon: <Piano className="w-8 h-8 text-[#c5a059]" />,
+      icon: <Piano className="w-5 h-5 text-[#c5a059] shrink-0" />,
       title: 'Play it in the Studio',
-      text: 'Watch the notes fall onto the keyboard. Slow it down, change the key, and switch instruments on or off.',
+      text: 'Watch the notes fall onto the keys. Slow it down, change the key, and practice along.',
     },
     {
-      icon: <Library className="w-8 h-8 text-[#c5a059]" />,
+      icon: <Library className="w-5 h-5 text-[#c5a059] shrink-0" />,
       title: 'Keep every MIDI',
-      text: 'Your transcriptions are saved to your account. Open them again anytime, or download the .mid file for your music software.',
+      text: 'Your transcriptions stay saved in your account so you can open or export them anytime.',
     },
   ];
-
-  const slide = slides[currentSlide];
-  const isLastSlide = currentSlide === slides.length - 1;
 
   return (
     <div
@@ -96,90 +77,58 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       aria-label={`Welcome to ${BRAND.appName}`}
       className="fixed inset-0 z-[60] bg-[#09090b] flex flex-col justify-between p-6 sm:p-8 md:p-12 overflow-y-auto animate-fadeIn motion-reduce:animate-none"
     >
-      {/* Top Header with Skip link */}
-      <div className="w-full max-w-xl mx-auto flex items-center justify-between">
+      {/* Top Brand Header */}
+      <div className="w-full max-w-xl mx-auto flex items-center justify-center sm:justify-start">
         <span className="font-editorial text-lg tracking-wide text-[#f5f2ec] font-normal italic select-none">
           {BRAND.appName}
         </span>
-        <button
-          type="button"
-          onClick={handleSkipOrLater}
-          className="min-h-[44px] min-w-[44px] px-3 py-2 text-xs font-sans text-[#858076] hover:text-[#f5f2ec] transition-colors cursor-pointer flex items-center justify-center rounded-md"
-        >
-          Skip
-        </button>
       </div>
 
-      {/* Main Slide Content Area */}
+      {/* Main Welcome Content */}
       <div className="w-full max-w-xl mx-auto my-auto py-8 flex flex-col items-center text-center">
-        {/* Icon Circle */}
         <div className="w-16 h-16 rounded-2xl bg-[#c5a059]/10 border border-[#c5a059]/20 flex items-center justify-center mb-6 shadow-[0_0_30px_rgba(197,160,89,0.12)]">
-          {slide.icon}
+          <Piano className="w-8 h-8 text-[#c5a059]" />
         </div>
 
-        {/* Title */}
         <h2 className="font-editorial text-2xl sm:text-3xl text-[#f5f2ec] font-normal tracking-wide mb-3">
-          {slide.title}
+          Welcome to {BRAND.appName}
         </h2>
 
-        {/* Description Text */}
-        <p className="font-sans text-sm sm:text-base text-[#c9c4b9] leading-relaxed max-w-md">
-          {slide.text}
+        <p className="font-sans text-sm sm:text-base text-[#c9c4b9] leading-relaxed max-w-md mb-8">
+          Turn your music into playable piano notes and explore the studio at your own pace.
         </p>
+
+        <div className="w-full max-w-md flex flex-col gap-3 text-left">
+          {highlights.map((item) => (
+            <div
+              key={item.title}
+              className="flex items-start gap-3.5 p-3.5 rounded-xl bg-[#111114] border border-white/[0.06]"
+            >
+              <div className="w-9 h-9 rounded-lg bg-[#c5a059]/10 border border-[#c5a059]/20 flex items-center justify-center shrink-0">
+                {item.icon}
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <span className="font-sans text-sm font-medium text-[#f5f2ec]">
+                  {item.title}
+                </span>
+                <span className="font-sans text-xs text-[#a8a398] leading-relaxed">
+                  {item.text}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
 
-      {/* Bottom Area: Progress Dots & Actions */}
-      <div className="w-full max-w-xl mx-auto flex flex-col items-center">
-        {/* Progress Dots */}
-        <div
-          className="flex items-center justify-center gap-2 mb-6"
-          aria-label={`Step ${currentSlide + 1} of ${slides.length}`}
+      {/* Single Call to Action */}
+      <div className="w-full max-w-xs mx-auto flex flex-col items-center pb-2">
+        <button
+          type="button"
+          onClick={handleGetStarted}
+          className="min-h-[44px] w-full px-6 py-3 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-sm rounded-md shadow cursor-pointer transition-all flex items-center justify-center active:scale-[0.98]"
         >
-          {slides.map((_, index) => {
-            const isActive = index === currentSlide;
-            return (
-              <span
-                key={index}
-                className={`transition-all duration-300 motion-reduce:transition-none ${
-                  isActive
-                    ? 'w-6 h-1.5 bg-[#c5a059] rounded-full'
-                    : 'w-1.5 h-1.5 bg-white/20 rounded-full'
-                }`}
-              />
-            );
-          })}
-        </div>
-
-        {/* Action Buttons */}
-        <div className="flex flex-col items-center gap-2.5 w-full max-w-xs">
-          {!isLastSlide ? (
-            <button
-              type="button"
-              onClick={() => setCurrentSlide((prev) => Math.min(slides.length - 1, prev + 1))}
-              className="min-h-[44px] w-full px-6 py-2.5 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-sm rounded-md shadow cursor-pointer transition-all flex items-center justify-center gap-2 active:scale-[0.98]"
-            >
-              <span>Next</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={handleChoosePlan}
-                className="min-h-[44px] w-full px-6 py-2.5 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-sm rounded-md shadow cursor-pointer transition-all flex items-center justify-center gap-2 active:scale-[0.98]"
-              >
-                Choose a plan
-              </button>
-              <button
-                type="button"
-                onClick={handleSkipOrLater}
-                className="min-h-[44px] w-full px-4 py-2 text-xs font-sans text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer flex items-center justify-center rounded-md"
-              >
-                Maybe later
-              </button>
-            </>
-          )}
-        </div>
+          Get Started for Free
+        </button>
       </div>
     </div>
   );

@@ -673,6 +673,7 @@ export default function App() {
   // "Your MIDIs" Library State
   const [libraryItems, setLibraryItems] = useState<LibraryMidiItem[]>([]);
   const [isLibraryLoading, setIsLibraryLoading] = useState(false);
+  const [hasLoadedLibrary, setHasLoadedLibrary] = useState(false);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [workingJobId, setWorkingJobId] = useState<string | null>(null);
   const [workingAction, setWorkingAction] = useState<'open' | 'download' | 'delete' | null>(null);
@@ -701,16 +702,18 @@ export default function App() {
     }
     return false;
   });
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const showOnboarding = Boolean(
     session?.user &&
-    !isCreditBalanceLoading &&
-    creditBalance !== null &&
-    creditBalance === 0 &&
+    !onboardingDismissed &&
+    hasLoadedLibrary &&
+    !isLibraryLoading &&
     !isTranscribing &&
     !transcribeProgress &&
     !selectedSongId &&
     songs.length === 0 &&
     libraryItems.length === 0 &&
+    !isPricingOpen &&
     session.user.user_metadata?.onboarding_done !== true &&
     (typeof window !== 'undefined' && localStorage.getItem(`aura_onboarding_done_${session.user.id}`) !== '1')
   );
@@ -2765,6 +2768,8 @@ export default function App() {
     if (!session?.user?.id) {
       setLibraryItems([]);
       setIsLibraryLoading(false);
+      setHasLoadedLibrary(false);
+      setOnboardingDismissed(false);
       setLibraryError(null);
       return;
     }
@@ -2903,6 +2908,7 @@ export default function App() {
       setLibraryError("We couldn't load your MIDIs.");
     } finally {
       setIsLibraryLoading(false);
+      setHasLoadedLibrary(true);
     }
   }, [session?.user?.id]);
 
@@ -3871,7 +3877,7 @@ export default function App() {
   }
 
   const menuItems = [
-    { key: 'credits', label: 'Get credits', icon: CreditCard, active: false, onSelect: () => setIsPricingOpen(true) },
+    { key: 'pricing', label: 'Pricing', icon: CreditCard, active: isPricingOpen, onSelect: () => setIsPricingOpen(true) },
     { key: 'plan', label: 'Manage plan', icon: Settings, active: false, onSelect: () => setIsManagePlanOpen(true) },
     { key: 'player', label: 'Digital Piano Studio', icon: Music, active: activeTab === 'player', onSelect: () => setActiveTab('player') },
     { key: 'transcriber', label: 'Audio Transcription', icon: FileAudio, active: activeTab === 'transcriber', onSelect: () => setActiveTab('transcriber') },
@@ -6950,7 +6956,7 @@ export default function App() {
         <Suspense fallback={null}>
           <OnboardingFlow
             isOpen={showOnboarding}
-            onOpenPricing={() => setIsPricingOpen(true)}
+            onClose={() => setOnboardingDismissed(true)}
             user={session?.user}
           />
         </Suspense>

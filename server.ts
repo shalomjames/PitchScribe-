@@ -38,6 +38,13 @@ import {
 } from './server/jobs.js';
 import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
 import { handleWhopWebhook } from './server/whopWebhook.js';
+import {
+  sendWelcomeEmail,
+  sendCheckinEmail,
+  isExcludedEmail,
+  isValidEmail,
+  normalizeEmail,
+} from './server/emailService.js';
 
 function getR2Client(): S3Client | null {
   const accountId = process.env.R2_ACCOUNT_ID;
@@ -131,7 +138,7 @@ const corsOptions: CorsOptions = {
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   credentials: true,
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-secret'],
 };
 
 // Enable gzip compression for JS, WASM, CSS, JSON responses
@@ -195,9 +202,69 @@ app.get('/api/transcribe/config', (_req: Request, res: Response) => {
   });
 });
 
+const WELCOME_EMAIL_MAX_ACCOUNT_AGE_MS = 24 * 60 * 60 * 1000;
+const welcomeEmailAttemptedUserIds = new Set<string>();
+
+async function maybeSendWelcomeEmailForUser(user: any): Promise<void> {
+  try {
+    const userId = user?.id;
+    const email = typeof user?.email === 'string' ? user.email.trim() : '';
+    if (!userId || !email) return;
+
+    if (user.user_metadata?.welcome_email_sent === true) return;
+    if (welcomeEmailAttemptedUserIds.has(userId)) return;
+
+    // Only treat recently created accounts as new signups so existing users never receive a welcome email unexpectedly
+    const createdAtMs = user.created_at ? Date.parse(user.created_at) : NaN;
+    if (!Number.isFinite(createdAtMs) || Date.now() - createdAtMs > WELCOME_EMAIL_MAX_ACCOUNT_AGE_MS) {
+      return;
+    }
+
+    if (welcomeEmailAttemptedUserIds.size > 10000) {
+      welcomeEmailAttemptedUserIds.clear();
+    }
+    welcomeEmailAttemptedUserIds.add(userId);
+
+    if (isExcludedEmail(email)) {
+      return;
+    }
+
+    const result = await sendWelcomeEmail(email);
+
+    if (result.sent || result.reason === 'excluded') {
+      const supabase = getSupabaseAdmin();
+      if (supabase) {
+        try {
+          await supabase.auth.admin.updateUserById(userId, {
+            user_metadata: {
+              ...(user.user_metadata || {}),
+              welcome_email_sent: true,
+              welcome_email_sent_at: new Date().toISOString(),
+            },
+          });
+        } catch (metaErr: any) {
+          console.warn('[Server:WelcomeEmail] Failed to persist welcome_email_sent metadata:', metaErr?.message);
+        }
+      }
+    } else if (result.reason !== 'missing_api_key') {
+      // Allow retry on transient Resend failure
+      welcomeEmailAttemptedUserIds.delete(userId);
+    }
+  } catch (err: any) {
+    console.warn('[Server:WelcomeEmail] Non-blocking welcome email error:', err?.message);
+  }
+}
+
 // 1b. User Limits Endpoint (returns max clip length & tier)
 app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
-  const userId = res.locals.user.id;
+  const user = res.locals.user;
+  const userId = user.id;
+
+  // Trigger non-blocking welcome email for newly signed up users
+  void maybeSendWelcomeEmailForUser(user).catch((err) => {
+    console.warn('[Server:WelcomeEmail] Unhandled welcome email error:', err?.message);
+  });
+
   try {
     const limits = await getUserClipLimit(userId);
     res.json({
@@ -1407,6 +1474,97 @@ app.delete('/api/songs/:id', requireUser, async (req: Request, res: Response) =>
     console.error('[Server:DeleteSong] Error:', err?.message);
     res.status(500).json({ success: false, error: 'Failed to delete song.' });
   }
+});
+
+// ==========================================
+// ADMIN EMAIL ENDPOINTS (SECRET-PROTECTED)
+// ==========================================
+
+function verifyAdminSecret(providedSecret: string | undefined, expectedSecret: string): boolean {
+  if (!providedSecret || !expectedSecret) return false;
+  const providedDigest = crypto.createHash('sha256').update(providedSecret).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expectedSecret).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+app.post('/api/admin/send-checkin-emails', async (req: Request, res: Response) => {
+  const expectedSecret = process.env.ADMIN_SECRET?.trim();
+  if (!expectedSecret) {
+    res.status(503).json({
+      success: false,
+      error: 'Admin email endpoint is not configured.',
+    });
+    return;
+  }
+
+  const providedSecret = req.get('x-admin-secret')?.trim();
+  if (!verifyAdminSecret(providedSecret, expectedSecret)) {
+    res.status(401).json({
+      success: false,
+      error: 'Unauthorized',
+    });
+    return;
+  }
+
+  const rawEmails = req.body?.emails;
+  if (!Array.isArray(rawEmails) || rawEmails.length === 0) {
+    res.status(400).json({
+      success: false,
+      error: 'Request body must include a non-empty "emails" array.',
+    });
+    return;
+  }
+
+  if (rawEmails.length > 500) {
+    res.status(400).json({
+      success: false,
+      error: 'Maximum 500 emails per request.',
+    });
+    return;
+  }
+
+  const uniqueEmails: string[] = [];
+  const seen = new Set<string>();
+  let invalidCount = 0;
+
+  for (const entry of rawEmails) {
+    if (typeof entry !== 'string' || !isValidEmail(entry)) {
+      invalidCount += 1;
+      continue;
+    }
+    const normalized = normalizeEmail(entry);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      uniqueEmails.push(normalized);
+    }
+  }
+
+  let sentCount = 0;
+  let skippedCount = invalidCount;
+  let failedCount = 0;
+
+  for (const email of uniqueEmails) {
+    if (isExcludedEmail(email)) {
+      skippedCount += 1;
+      continue;
+    }
+    const result = await sendCheckinEmail(email);
+    if (result.sent) {
+      sentCount += 1;
+    } else if (result.skipped) {
+      skippedCount += 1;
+    } else {
+      failedCount += 1;
+    }
+  }
+
+  res.json({
+    success: true,
+    sentCount,
+    skippedCount,
+    failedCount,
+    totalProcessed: uniqueEmails.length + invalidCount,
+  });
 });
 
 // Explicit 404 JSON handler for /api/* to ensure API calls never fall through to HTML SPA router

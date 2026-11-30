@@ -470,10 +470,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
         </div>
 
         {/* Bottom Bar */}
-        <div className="flex justify-between items-end pb-7 sm:pb-8 md:pb-10 relative z-20 w-full mt-auto">
+        <div className="flex justify-between items-end gap-3 pb-7 sm:pb-8 md:pb-10 relative z-20 w-full mt-auto">
           <FadeIn delay={0.35} y={20}>
             <p
-              className="text-[#D7E2EA] font-light uppercase tracking-wide leading-snug max-w-[160px] sm:max-w-[220px] md:max-w-[260px]"
+              className="text-[#D7E2EA] font-light uppercase tracking-wide leading-snug max-w-[140px] sm:max-w-[220px] md:max-w-[260px]"
               style={{ fontSize: 'clamp(0.75rem, 1.4vw, 1.5rem)' }}
             >
               Hear a song you love. See every note. Play it tonight.
@@ -481,7 +481,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
           </FadeIn>
 
           <FadeIn delay={0.5} y={20}>
-            <GoldButton onClick={onSignUp}>Start learning</GoldButton>
+            <GoldButton onClick={onSignUp} className="px-5 sm:px-10 md:px-12 whitespace-nowrap">
+              Get started for free
+            </GoldButton>
           </FadeIn>
         </div>
       </section>
@@ -624,7 +626,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
           <div className="h-16 sm:h-20 md:h-24" aria-hidden="true" />
 
           <FadeIn y={20} delay={0.2}>
-            <GoldButton onClick={onSignUp}>Start learning</GoldButton>
+            <GoldButton onClick={onSignUp}>Get started for free</GoldButton>
           </FadeIn>
         </div>
       </section>
@@ -860,7 +862,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
           </FadeIn>
 
           <FadeIn y={20} delay={0.2}>
-            <GoldButton onClick={onSignUp}>Start learning</GoldButton>
+            <GoldButton onClick={onSignUp}>Get started for free</GoldButton>
           </FadeIn>
         </div>
       </section>
@@ -909,7 +911,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onSignUp, onLogIn }) =
       {showMobileCta && (
         <div className="sm:hidden fixed bottom-0 inset-x-0 z-50 bg-[#0C0C0C]/95 backdrop-blur-md border-t border-white/[0.08] px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] flex justify-center animate-fadeIn">
           <GoldButton onClick={onSignUp} className="w-full">
-            Start learning
+            Get started for free
           </GoldButton>
         </div>
       )}

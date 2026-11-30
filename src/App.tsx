@@ -89,6 +89,7 @@ import type { LegalDocSlug } from './components/LegalScreen';
 import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
 import { BRAND } from './config/brand';
+import { SheetMusicViewer } from './components/SheetMusicViewer';
 
 const AuthScreen = React.lazy(() => import('./components/AuthScreen').then(m => ({ default: m.AuthScreen })));
 const ResetPasswordScreen = React.lazy(() => import('./components/ResetPasswordScreen').then(m => ({ default: m.ResetPasswordScreen })));
@@ -111,6 +112,7 @@ export interface LibraryMidiItem {
   sizeBytes: number;
   hasOriginalAudio?: boolean;
   sheetMusicPdfUrl?: string | null;
+  musicXmlUrl?: string | null;
   settings?: any;
 }
 
@@ -580,7 +582,6 @@ export default function App() {
   const [isMidiMuted, setIsMidiMuted] = useState(false);
   const [syncMode, setSyncMode] = useState<'sync' | 'midi-only'>('sync');
   const [playerViewMode, setPlayerViewMode] = useState<'notes' | 'sheet-music'>('notes');
-  const [sheetMusicLoadError, setSheetMusicLoadError] = useState<boolean>(false);
   const [isMixerOpen, setIsMixerOpen] = useState(false);
   const [isStepInspectionOpen, setIsStepInspectionOpen] = useState(false);
   const [isAdvancedAcousticsOpen, setIsAdvancedAcousticsOpen] = useState(false);
@@ -754,9 +755,12 @@ export default function App() {
   const lastDisplayedNotesKeyRef = useRef<string>('');
   const playerViewModeRef = useRef<'notes' | 'sheet-music'>(playerViewMode);
   playerViewModeRef.current = playerViewMode;
+  const osmdCursorSyncRef = useRef<((timeMs: number) => void) | null>(null);
   useEffect(() => {
     if (playerViewMode === 'notes') {
       renderTriggerRef.current?.();
+    } else if (playerViewMode === 'sheet-music') {
+      osmdCursorSyncRef.current?.(currentTimeMsRef.current);
     }
   }, [playerViewMode]);
   const lastActiveVisualKeysRef = useRef<Set<number>>(new Set());
@@ -2052,7 +2056,10 @@ export default function App() {
       const isCanvasHidden = playerViewModeRef.current === 'sheet-music' || (typeof document !== 'undefined' && document.hidden);
 
       if (isCanvasHidden) {
-        // Sheet music view or background tab: skip expensive 2D canvas drawing while keeping key/status sync throttled
+        // Sheet music view or background tab: skip expensive 2D canvas drawing while keeping key/status & OSMD cursor sync
+        if (playerViewModeRef.current === 'sheet-music' && !(typeof document !== 'undefined' && document.hidden)) {
+          osmdCursorSyncRef.current?.(currentPlaybackTimeMs);
+        }
         if (isPlaying && shouldUpdateUiThisFrame) {
           for (let i = vLow; i < activeNotes.length; i++) {
             const note = activeNotes[i];
@@ -2290,7 +2297,6 @@ export default function App() {
 
   const handleSongChange = (songId: string) => {
     setSelectedSongId(songId);
-    setSheetMusicLoadError(false);
     setTranspose(0);
     setIsPlaying(false);
     setIsPreparingPlayback(false);
@@ -2311,6 +2317,7 @@ export default function App() {
     if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.000';
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
+    osmdCursorSyncRef.current?.(0);
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -2380,6 +2387,7 @@ export default function App() {
     if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = '0:00.000';
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
+    osmdCursorSyncRef.current?.(0);
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -2404,6 +2412,7 @@ export default function App() {
     if (timelineTimeTextRef.current) timelineTimeTextRef.current.textContent = formatted;
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = formatted;
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = `(${(timeVal / 1000).toFixed(3)}s)`;
+    osmdCursorSyncRef.current?.(timeVal);
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -2636,6 +2645,7 @@ export default function App() {
         })),
         rawMidiUrl: `/api/transcribe/midi-file/${jobId}`,
         sheetMusicPdfUrl: result.sheetMusicPdfUrl,
+        musicXmlUrl: result.musicXmlUrl,
         audioUrl: resolvedAudioUrl,
         jobId: jobId,
       };
@@ -2802,6 +2812,7 @@ export default function App() {
                 sizeBytes: 0,
                 hasOriginalAudio: Boolean(s.hasOriginalAudio),
                 sheetMusicPdfUrl: s.sheetMusicPdfUrl || null,
+                musicXmlUrl: s.musicXmlUrl || null,
                 settings: s.settings || {},
               });
             }
@@ -2876,6 +2887,7 @@ export default function App() {
               songDbId: match.songId,
               settings: match.settings,
               sheetMusicPdfUrl: s.sheetMusicPdfUrl || match.sheetMusicPdfUrl || undefined,
+              musicXmlUrl: s.musicXmlUrl || match.musicXmlUrl || undefined,
             };
           }
           return s;
@@ -3014,6 +3026,7 @@ export default function App() {
         bpm: parsed.bpm,
         audioUrl,
         sheetMusicPdfUrl: item.sheetMusicPdfUrl || existingSong?.sheetMusicPdfUrl || undefined,
+        musicXmlUrl: item.musicXmlUrl || existingSong?.musicXmlUrl || undefined,
         tracks: parsed.tracks.map(t => ({
           id: t.id,
           name: t.name,
@@ -4110,7 +4123,6 @@ export default function App() {
                       aria-selected={playerViewMode === 'notes'}
                       onClick={() => {
                         setPlayerViewMode('notes');
-                        setSheetMusicLoadError(false);
                       }}
                       className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
                         playerViewMode === 'notes'
@@ -4126,7 +4138,6 @@ export default function App() {
                       aria-selected={playerViewMode === 'sheet-music'}
                       onClick={() => {
                         setPlayerViewMode('sheet-music');
-                        setSheetMusicLoadError(false);
                       }}
                       className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
                         playerViewMode === 'sheet-music'
@@ -4138,7 +4149,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  {playerViewMode === 'sheet-music' && activeSong.sheetMusicPdfUrl && (
+                  {playerViewMode === 'sheet-music' && !activeSong.musicXmlUrl && activeSong.sheetMusicPdfUrl && (
                     <a
                       href={activeSong.sheetMusicPdfUrl}
                       target="_blank"
@@ -4247,55 +4258,16 @@ export default function App() {
                   )}
                 </div>
 
-                {/* 2b. Sheet Music Viewer (shown when Sheet Music view is selected) */}
+                {/* 2b. Sheet Music Viewer (OSMD MusicXML renderer synced to master playback clock) */}
                 {playerViewMode === 'sheet-music' && (
-                  <div className="player-canvas relative w-full bg-[#0a0a0d] overflow-hidden flex flex-col">
-                    {activeSong.sheetMusicPdfUrl ? (
-                      sheetMusicLoadError ? (
-                        <div className="flex-1 flex flex-col items-center justify-center p-6">
-                          <a
-                            href={activeSong.sheetMusicPdfUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold flex items-center gap-2 transition-colors shadow-lg"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                            <span>Open Sheet Music</span>
-                          </a>
-                        </div>
-                      ) : (
-                        <>
-                          <iframe
-                            key={activeSong.sheetMusicPdfUrl}
-                            src={activeSong.sheetMusicPdfUrl}
-                            title={`${activeSong.title} Sheet Music`}
-                            onError={() => setSheetMusicLoadError(true)}
-                            className="w-full flex-1 min-h-0 border-0 bg-white"
-                          />
-                          <div className="sm:hidden flex items-center justify-center px-3 py-2 bg-[#101015] border-t border-white/[0.08] text-xs font-sans shrink-0">
-                            <a
-                              href={activeSong.sheetMusicPdfUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="min-h-[36px] px-3.5 py-1.5 rounded-full bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Open Sheet Music</span>
-                            </a>
-                          </div>
-                        </>
-                      )
-                    ) : (
-                      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3.5">
-                        <div className="w-12 h-12 rounded-2xl bg-[#16161c] border border-[#c5a059]/25 flex items-center justify-center text-[#c5a059]">
-                          <FileText className="w-6 h-6" />
-                        </div>
-                        <p className="text-sm font-sans text-[#ede8df] leading-relaxed max-w-md">
-                          Transcribe a song to generate its sheet music.
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                  <SheetMusicViewer
+                    songTitle={activeSong.title}
+                    musicXmlUrl={activeSong.musicXmlUrl}
+                    sheetMusicPdfUrl={activeSong.sheetMusicPdfUrl}
+                    fallbackBpm={activeSong.bpm}
+                    currentTimeMsRef={currentTimeMsRef}
+                    cursorSyncCallbackRef={osmdCursorSyncRef}
+                  />
                 )}
 
                 {/* Quick Diagnostics & Sound Test Bar */}
@@ -4337,29 +4309,33 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Keyboard Upper Guide Separator (Clean & Subtle, No Red Felt) */}
-                <div className="player-keyhint flex justify-between items-center px-3 py-1.5 bg-[#0e0e12] border-b border-white/[0.05] text-[#787369] text-[11px] font-sans">
-                  <div className="flex items-center gap-1.5">
-                    <Keyboard className="w-3.5 h-3.5 text-[#c5a059]" />
-                    <span>Click keys or play home row [A S D F G H J K L]</span>
-                  </div>
-                  <button 
-                    onClick={() => setShowNoteLabels(!showNoteLabels)}
-                    className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                  >
-                    {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
-                  </button>
-                </div>
+                {/* Keyboard Upper Guide Separator & Realistic Concert Piano Keyboard (Notes view only so Sheet Music has full unobstructed vertical space) */}
+                {playerViewMode !== 'sheet-music' && (
+                  <>
+                    <div className="player-keyhint flex justify-between items-center px-3 py-1.5 bg-[#0e0e12] border-b border-white/[0.05] text-[#787369] text-[11px] font-sans">
+                      <div className="flex items-center gap-1.5">
+                        <Keyboard className="w-3.5 h-3.5 text-[#c5a059]" />
+                        <span>Click keys or play home row [A S D F G H J K L]</span>
+                      </div>
+                      <button 
+                        onClick={() => setShowNoteLabels(!showNoteLabels)}
+                        className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                      >
+                        {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
+                      </button>
+                    </div>
 
-                {/* 3. Realistic Concert Piano Keyboard (No Red Line, Subtle Borders, Restrained Warm Champagne Highlights) */}
-                <PianoKeyboard
-                  keysLayout={keysLayout}
-                  numWhiteKeys={numWhiteKeys}
-                  showNoteLabels={showNoteLabels}
-                  onKeyMouseDown={handleKeyMouseDown}
-                  onKeyMouseUp={handleKeyMouseUp}
-                  subscribeToActiveKeys={subscribeToActiveKeys}
-                />
+                    {/* 3. Realistic Concert Piano Keyboard (No Red Line, Subtle Borders, Restrained Warm Champagne Highlights) */}
+                    <PianoKeyboard
+                      keysLayout={keysLayout}
+                      numWhiteKeys={numWhiteKeys}
+                      showNoteLabels={showNoteLabels}
+                      onKeyMouseDown={handleKeyMouseDown}
+                      onKeyMouseUp={handleKeyMouseUp}
+                      subscribeToActiveKeys={subscribeToActiveKeys}
+                    />
+                  </>
+                )}
 
                 {/* 4. Integrated Focused Player Controls Deck */}
                 <div className="bg-[#0e0e12] p-3.5 flex flex-col gap-3">

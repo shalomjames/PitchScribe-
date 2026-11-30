@@ -29,6 +29,7 @@
     "motion": "^12.23.24",
     "multer": "^2.4.0",
     "music-metadata": "^11.16.1",
+    "opensheetmusicdisplay": "^3.0.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "resend": "^6.39.0",

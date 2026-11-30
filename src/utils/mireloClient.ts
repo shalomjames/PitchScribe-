@@ -359,6 +359,9 @@ export async function pollMireloJobStatus(
         if (json.sheetMusicPdfUrl) {
           data.sheetMusicPdfUrl = json.sheetMusicPdfUrl;
         }
+        if (json.musicXmlUrl) {
+          data.musicXmlUrl = json.musicXmlUrl;
+        }
         onProgress?.({
           stage: 'complete',
           percent: 100,
@@ -646,6 +649,7 @@ export function convertTranscriptionToSong(
     audioUrl: transcription.audioUrl,
     rawMidiUrl: transcription.rawMidiUrl,
     sheetMusicPdfUrl: transcription.sheetMusicPdfUrl,
+    musicXmlUrl: transcription.musicXmlUrl,
     tracks: transcription.tracks?.map(t => ({
       id: t.id,
       name: t.name,

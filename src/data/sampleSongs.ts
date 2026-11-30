@@ -34,6 +34,7 @@ export interface Song {
   audioUrl?: string;
   rawMidiUrl?: string;
   sheetMusicPdfUrl?: string;
+  musicXmlUrl?: string;
   songDbId?: string;
   jobId?: string;
   settings?: {

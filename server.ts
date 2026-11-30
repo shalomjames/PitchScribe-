@@ -35,6 +35,11 @@ import {
   sweepStaleJobs,
   getUserClipLimit,
   formatLimitDuration,
+  rehostAndPersistSheetMusicAssets,
+  resolveStoredSheetMusicSignedUrl,
+  downloadStoredSheetMusicBuffer,
+  deleteStoredSheetMusicAssets,
+  parseSupabaseStorageRef,
 } from './server/jobs.js';
 import { extractAudioWithFfmpeg, isVideoMedia } from './server/audioExtractor.js';
 import { handleWhopWebhook } from './server/whopWebhook.js';
@@ -61,29 +66,46 @@ function getR2Client(): S3Client | null {
   });
 }
 
-async function persistSongSheetMusicPdf(
+async function persistAndRehostSheetMusicAssets(
   userId: string,
   jobId: string,
-  pdfUrl?: string | null
-): Promise<void> {
-  if (!pdfUrl) return;
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return;
-  try {
-    const { error } = await supabase
-      .from('songs')
-      .update({
-        sheet_music_pdf_url: pdfUrl,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('job_id', jobId)
-      .eq('user_id', userId);
-    if (error) {
-      console.warn(`[Server:Songs] Could not save sheet_music_pdf_url for job ${jobId}:`, error.message);
-    }
-  } catch (err: any) {
-    console.warn(`[Server:Songs] Exception saving sheet_music_pdf_url for job ${jobId}:`, err?.message);
+  pdfUrl?: string | null,
+  musicXmlUrl?: string | null
+): Promise<{ sheetMusicPdfRef: string | null; musicXmlRef: string | null }> {
+  if (!pdfUrl && !musicXmlUrl) {
+    return { sheetMusicPdfRef: null, musicXmlRef: null };
   }
+  try {
+    return await rehostAndPersistSheetMusicAssets({
+      userId,
+      jobId,
+      mireloPdfUrl: pdfUrl,
+      mireloMusicXmlUrl: musicXmlUrl,
+    });
+  } catch (err: any) {
+    console.warn(`[Server:Songs] Exception rehosting sheet music assets for job ${jobId}:`, err?.message);
+    return { sheetMusicPdfRef: null, musicXmlRef: null };
+  }
+}
+
+async function resolveSongSheetMusicUrls(songRow: any): Promise<{
+  sheetMusicPdfUrl: string | null;
+  musicXmlUrl: string | null;
+}> {
+  if (!songRow) return { sheetMusicPdfUrl: null, musicXmlUrl: null };
+  const sheetMusicPdfUrl = await resolveStoredSheetMusicSignedUrl(songRow.sheet_music_pdf_url);
+  let musicXmlUrl: string | null = null;
+  if (songRow.music_xml_url) {
+    if (parseSupabaseStorageRef(songRow.music_xml_url)) {
+      musicXmlUrl = `/api/songs/${encodeURIComponent(songRow.id)}/musicxml`;
+    } else if (
+      typeof songRow.music_xml_url === 'string' &&
+      (songRow.music_xml_url.startsWith('http://') || songRow.music_xml_url.startsWith('https://'))
+    ) {
+      musicXmlUrl = songRow.music_xml_url;
+    }
+  }
+  return { sheetMusicPdfUrl, musicXmlUrl };
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -660,7 +682,12 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
         if (buffer && row) {
           try {
             await completeJob(row, buffer);
-            await persistSongSheetMusicPdf(userId, row.id, jobResult.data?.sheetMusicPdfUrl);
+            await persistAndRehostSheetMusicAssets(
+              userId,
+              row.id,
+              jobResult.data?.sheetMusicPdfUrl,
+              jobResult.data?.musicXmlUrl
+            );
           } catch (compErr: any) {
             console.error(`[Server:Background] Failed to complete cached Mirelo job ${jobResult.jobId}:`, compErr?.message);
           }
@@ -807,27 +834,39 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
 
       if (updatedJob?.status === 'succeeded') {
         const pdfUrl = statusResult.data?.sheetMusicPdfUrl || null;
-        await persistSongSheetMusicPdf(userId, job.id, pdfUrl);
+        const xmlUrl = statusResult.data?.musicXmlUrl || null;
+        await persistAndRehostSheetMusicAssets(userId, job.id, pdfUrl, xmlUrl);
 
         let linkedSongId: string | null = null;
         let hasOriginalAudio = false;
-        let storedPdfUrl: string | null = pdfUrl;
+        let storedPdfUrl: string | null = null;
+        let storedMusicXmlUrl: string | null = null;
         const sb = getSupabaseAdmin();
         if (sb) {
           try {
             const { data: songRow } = await sb
               .from('songs')
-              .select('id, original_audio_object_key, sheet_music_pdf_url')
+              .select('*')
               .eq('job_id', job.id)
               .eq('user_id', userId)
               .maybeSingle();
             if (songRow) {
               linkedSongId = songRow.id;
               hasOriginalAudio = Boolean(songRow.original_audio_object_key);
-              storedPdfUrl = songRow.sheet_music_pdf_url || pdfUrl;
+              const resolved = await resolveSongSheetMusicUrls(songRow);
+              storedPdfUrl = resolved.sheetMusicPdfUrl;
+              storedMusicXmlUrl = resolved.musicXmlUrl;
             }
           } catch (_) {}
         }
+
+        const responseData = statusResult.data
+          ? {
+              ...statusResult.data,
+              ...(storedPdfUrl ? { sheetMusicPdfUrl: storedPdfUrl } : {}),
+              ...(storedMusicXmlUrl ? { musicXmlUrl: storedMusicXmlUrl } : {}),
+            }
+          : null;
 
         res.json({
           success: true,
@@ -835,10 +874,11 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
           songId: linkedSongId,
           hasOriginalAudio,
           sheetMusicPdfUrl: storedPdfUrl,
+          musicXmlUrl: storedMusicXmlUrl,
           status: 'succeeded',
           progress: 100,
           message: statusResult.message || '',
-          data: statusResult.data || null,
+          data: responseData,
           midiDebug: statusResult.midiDebug || null,
           debugInfo: statusResult.debugInfo || (statusResult.data as any)?.debugInfo || null,
           error: null,
@@ -849,38 +889,52 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
 
     let linkedSongId: string | null = null;
     let hasOriginalAudio = false;
-    let storedPdfUrl: string | null = statusResult.data?.sheetMusicPdfUrl || null;
+    let storedPdfUrl: string | null = null;
+    let storedMusicXmlUrl: string | null = null;
     if (statusResult.status === 'succeeded') {
-      if (storedPdfUrl) {
-        await persistSongSheetMusicPdf(userId, job.id, storedPdfUrl);
+      const pdfUrl = statusResult.data?.sheetMusicPdfUrl || null;
+      const xmlUrl = statusResult.data?.musicXmlUrl || null;
+      if (pdfUrl || xmlUrl) {
+        await persistAndRehostSheetMusicAssets(userId, job.id, pdfUrl, xmlUrl);
       }
       const sb = getSupabaseAdmin();
       if (sb) {
         try {
           const { data: songRow } = await sb
             .from('songs')
-            .select('id, original_audio_object_key, sheet_music_pdf_url')
+            .select('*')
             .eq('job_id', job.id)
             .eq('user_id', userId)
             .maybeSingle();
           if (songRow) {
             linkedSongId = songRow.id;
             hasOriginalAudio = Boolean(songRow.original_audio_object_key);
-            storedPdfUrl = songRow.sheet_music_pdf_url || storedPdfUrl;
+            const resolved = await resolveSongSheetMusicUrls(songRow);
+            storedPdfUrl = resolved.sheetMusicPdfUrl;
+            storedMusicXmlUrl = resolved.musicXmlUrl;
           }
         } catch (_) {}
       }
     }
+
+    const responseData = statusResult.data
+      ? {
+          ...statusResult.data,
+          ...(storedPdfUrl ? { sheetMusicPdfUrl: storedPdfUrl } : {}),
+          ...(storedMusicXmlUrl ? { musicXmlUrl: storedMusicXmlUrl } : {}),
+        }
+      : null;
 
     res.json({
       success: true,
       jobId: statusResult.jobId || jobId,
       ...(linkedSongId ? { songId: linkedSongId, hasOriginalAudio } : {}),
       ...(storedPdfUrl ? { sheetMusicPdfUrl: storedPdfUrl } : {}),
+      ...(storedMusicXmlUrl ? { musicXmlUrl: storedMusicXmlUrl } : {}),
       status: statusResult.status,
       progress: statusResult.progress ?? (statusResult.status === 'succeeded' ? 100 : 50),
       message: statusResult.message || '',
-      data: statusResult.data || null,
+      data: responseData,
       midiDebug: statusResult.midiDebug || null,
       debugInfo: statusResult.debugInfo || (statusResult.data as any)?.debugInfo || null,
       error: statusResult.error || null,
@@ -1201,24 +1255,28 @@ app.get('/api/songs', requireUser, async (_req: Request, res: Response) => {
       (midiData || []).forEach((m: any) => midiByJob.set(m.job_id, m));
     }
 
-    const songs = songsList.map((s: any) => {
-      const midi = midiByJob.get(s.job_id);
-      return {
-        id: s.id,
-        jobId: s.job_id,
-        title: s.title,
-        durationSeconds: Number(s.duration_seconds) || 0,
-        originalFilename: s.original_filename,
-        hasOriginalAudio: Boolean(s.original_audio_object_key),
-        sheetMusicPdfUrl: s.sheet_music_pdf_url || null,
-        hasMidi: Boolean(midi),
-        noteCount: midi?.note_count || null,
-        midiStoragePath: midi?.storage_path || null,
-        settings: s.settings || {},
-        createdAt: s.created_at,
-        updatedAt: s.updated_at,
-      };
-    });
+    const songs = await Promise.all(
+      songsList.map(async (s: any) => {
+        const midi = midiByJob.get(s.job_id);
+        const resolved = await resolveSongSheetMusicUrls(s);
+        return {
+          id: s.id,
+          jobId: s.job_id,
+          title: s.title,
+          durationSeconds: Number(s.duration_seconds) || 0,
+          originalFilename: s.original_filename,
+          hasOriginalAudio: Boolean(s.original_audio_object_key),
+          sheetMusicPdfUrl: resolved.sheetMusicPdfUrl,
+          musicXmlUrl: resolved.musicXmlUrl,
+          hasMidi: Boolean(midi),
+          noteCount: midi?.note_count || null,
+          midiStoragePath: midi?.storage_path || null,
+          settings: s.settings || {},
+          createdAt: s.created_at,
+          updatedAt: s.updated_at,
+        };
+      })
+    );
 
     res.json({ success: true, songs });
   } catch (err: any) {
@@ -1264,6 +1322,8 @@ app.get('/api/songs/:id', requireUser, async (req: Request, res: Response) => {
       midi = midiData;
     }
 
+    const resolved = await resolveSongSheetMusicUrls(song);
+
     res.json({
       success: true,
       song: {
@@ -1273,7 +1333,8 @@ app.get('/api/songs/:id', requireUser, async (req: Request, res: Response) => {
         durationSeconds: Number(song.duration_seconds) || 0,
         originalFilename: song.original_filename,
         hasOriginalAudio: Boolean(song.original_audio_object_key),
-        sheetMusicPdfUrl: song.sheet_music_pdf_url || null,
+        sheetMusicPdfUrl: resolved.sheetMusicPdfUrl,
+        musicXmlUrl: resolved.musicXmlUrl,
         settings: song.settings || {},
         createdAt: song.created_at,
         updatedAt: song.updated_at,
@@ -1341,6 +1402,54 @@ app.get('/api/songs/:id/audio-url', requireUser, async (req: Request, res: Respo
   } catch (err: any) {
     console.error('[Server:AudioUrl] Error generating audio URL:', err?.message);
     res.status(500).json({ success: false, error: 'Failed to generate audio playback URL.' });
+  }
+});
+
+// 5c-2. Serve re-hosted MusicXML binary from Supabase Storage for OSMD rendering
+app.get('/api/songs/:id/musicxml', requireUser, async (req: Request, res: Response) => {
+  const userId = res.locals.user.id;
+  const songId = req.params.id;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(503).json({ success: false, error: 'Database service unavailable' });
+    return;
+  }
+
+  try {
+    const { data: song, error } = await supabase
+      .from('songs')
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+
+    if (error || !song) {
+      res.status(404).json({ success: false, error: 'Song not found.' });
+      return;
+    }
+
+    if (song.user_id !== userId) {
+      res.status(403).json({ success: false, error: 'Access denied.' });
+      return;
+    }
+
+    if (!song.music_xml_url || !parseSupabaseStorageRef(song.music_xml_url)) {
+      res.status(404).json({ success: false, error: 'MusicXML score not found for this song.' });
+      return;
+    }
+
+    const artifact = await downloadStoredSheetMusicBuffer(song.music_xml_url);
+    if (!artifact) {
+      res.status(404).json({ success: false, error: 'MusicXML file could not be retrieved from storage.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', artifact.contentType);
+    res.setHeader('Content-Length', artifact.buffer.length);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(artifact.buffer);
+  } catch (err: any) {
+    console.error('[Server:MusicXML] Error serving MusicXML:', err?.message);
+    res.status(500).json({ success: false, error: 'Failed to load MusicXML score.' });
   }
 });
 
@@ -1457,6 +1566,9 @@ app.delete('/api/songs/:id', requireUser, async (req: Request, res: Response) =>
         console.warn(`[Server:DeleteSong] MIDI cleanup warning:`, midiDelErr?.message);
       }
     }
+
+    // 2b. Delete re-hosted MusicXML & PDF sheet music assets from Supabase storage
+    await deleteStoredSheetMusicAssets([song.sheet_music_pdf_url, song.music_xml_url]);
 
     // 3. Delete song row from songs table
     const { error: delErr } = await supabase

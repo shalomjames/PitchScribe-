@@ -147,8 +147,10 @@ export function findMireloMidiArtifactCandidates(raw: any): ArtifactCandidate[] 
             pathnameLower.endsWith('.pdf') ||
             pathnameLower.endsWith('.xml') ||
             pathnameLower.endsWith('.musicxml') ||
+            pathnameLower.endsWith('.mxl') ||
             pathKeyLower.includes('score_pdf') ||
-            pathKeyLower.includes('sheet_music');
+            pathKeyLower.includes('sheet_music') ||
+            pathKeyLower.includes('musicxml');
           if (!isNonMidiArtifact) {
             candidates.push({ type: 'url', value: trimmed, path: p });
           }
@@ -207,6 +209,7 @@ export function extractSheetMusicPdfUrlFromRawResponse(raw: any): string | null 
       pathname.endsWith('.midi') ||
       pathname.endsWith('.xml') ||
       pathname.endsWith('.musicxml') ||
+      pathname.endsWith('.mxl') ||
       pathname.endsWith('.png') ||
       pathname.endsWith('.jpg') ||
       pathname.endsWith('.mp3') ||
@@ -268,6 +271,263 @@ export function extractSheetMusicPdfUrlFromRawResponse(raw: any): string | null 
   if (pdfCandidates.length === 0) return null;
   pdfCandidates.sort((a, b) => b.priority - a.priority);
   return pdfCandidates[0].url;
+}
+
+/**
+ * Extracts the MusicXML URL (.musicxml, .xml, .mxl) from Mirelo's transcription response.
+ * Prioritizes full/optimized MusicXML scores over individual instrument parts.
+ */
+export function extractMusicXmlUrlFromRawResponse(raw: any): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const { baseUrl } = getMireloConfig();
+  const xmlCandidates: Array<{ url: string; priority: number }> = [];
+  const visited = new Set<any>();
+
+  const normalizeCandidateUrl = (rawStr: string): string | null => {
+    const trimmed = rawStr.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/') && trimmed.length > 2) {
+      return `${baseUrl}${trimmed}`;
+    }
+    return null;
+  };
+
+  const scoreCandidate = (url: string, keyPath: string): number => {
+    const lowerUrl = url.toLowerCase();
+    const lowerPath = keyPath.toLowerCase();
+    let pathname = lowerUrl;
+    try {
+      pathname = new URL(url).pathname.toLowerCase();
+    } catch (_) {}
+
+    if (
+      pathname.endsWith('.mid') ||
+      pathname.endsWith('.midi') ||
+      pathname.endsWith('.pdf') ||
+      pathname.endsWith('.png') ||
+      pathname.endsWith('.jpg') ||
+      pathname.endsWith('.jpeg') ||
+      pathname.endsWith('.svg') ||
+      pathname.endsWith('.html') ||
+      pathname.endsWith('.json') ||
+      pathname.endsWith('.mp3') ||
+      pathname.endsWith('.wav')
+    ) {
+      return -1;
+    }
+
+    const isMusicXmlExt = pathname.endsWith('.musicxml') || pathname.endsWith('.mxl');
+    const isXmlExt = pathname.endsWith('.xml');
+    const isXmlPath =
+      lowerPath.includes('musicxml') ||
+      lowerPath.includes('music_xml') ||
+      /(^|\.)xml($|\.|_)/.test(lowerPath);
+
+    if (!isMusicXmlExt && !isXmlExt && !isXmlPath) return -1;
+
+    let priority = 10;
+    if (isMusicXmlExt) priority += 40;
+    else if (isXmlExt) priority += 20;
+    if (lowerPath.includes('musicxml') || lowerPath.includes('music_xml')) priority += 35;
+    if (lowerPath.includes('optimized') || lowerUrl.includes('optimized')) priority += 15;
+    if (
+      lowerPath.includes('full_score') ||
+      lowerPath.includes('full') ||
+      lowerUrl.includes('full_score') ||
+      lowerUrl.includes('full-score')
+    ) {
+      priority += 30;
+    }
+    if (lowerPath.endsWith('.score') || lowerPath.endsWith('.musicxml') || lowerPath.endsWith('.xml') || lowerPath.endsWith('.url')) {
+      priority += 10;
+    }
+    if (lowerPath.includes('piano') || lowerPath.includes('keyboard')) priority += 5;
+    if (lowerPath.includes('tab') || lowerPath.includes('guitar') || lowerPath.includes('drum')) priority -= 5;
+    return priority;
+  };
+
+  const scan = (obj: any, currentPath: string, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) return;
+    visited.add(obj);
+
+    if (Array.isArray(obj)) {
+      obj.forEach((item, idx) => {
+        if (typeof item === 'string') {
+          const url = normalizeCandidateUrl(item);
+          if (url) {
+            const pScore = scoreCandidate(url, `${currentPath}[${idx}]`);
+            if (pScore > 0) xmlCandidates.push({ url, priority: pScore });
+          }
+        } else if (item && typeof item === 'object') {
+          scan(item, `${currentPath}[${idx}]`, depth + 1);
+        }
+      });
+      return;
+    }
+
+    for (const key of Object.keys(obj)) {
+      const val = obj[key];
+      const nextPath = currentPath ? `${currentPath}.${key}` : key;
+      if (typeof val === 'string') {
+        const url = normalizeCandidateUrl(val);
+        if (url) {
+          const pScore = scoreCandidate(url, nextPath);
+          if (pScore > 0) xmlCandidates.push({ url, priority: pScore });
+        }
+      } else if (val && typeof val === 'object') {
+        scan(val, nextPath, depth + 1);
+      }
+    }
+  };
+
+  scan(raw, 'raw');
+
+  if (xmlCandidates.length === 0) return null;
+  xmlCandidates.sort((a, b) => b.priority - a.priority);
+  return xmlCandidates[0].url;
+}
+
+function isDisallowedArtifactHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  // Block IPv4 loopback, private, link-local, and unspecified ranges
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.').map(Number);
+    if (parts.some(p => isNaN(p) || p < 0 || p > 255)) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  }
+  // Block IPv6 loopback, link-local, unique-local
+  if (host === '::1' || host === '::' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Downloads a sheet music artifact (MusicXML or PDF) from a Mirelo-provided URL
+ * while the URL is fresh, validating scheme/host and payload signature.
+ */
+export async function downloadMireloArtifactBuffer(
+  rawUrl: string,
+  kind: 'musicxml' | 'pdf'
+): Promise<{ buffer: Buffer; contentType: string; extension: string } | null> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    console.warn(`[Mirelo:Artifact] Invalid ${kind} URL provided.`);
+    return null;
+  }
+
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    console.warn(`[Mirelo:Artifact] Blocked non-HTTP(S) ${kind} URL scheme: ${parsedUrl.protocol}`);
+    return null;
+  }
+
+  if (isDisallowedArtifactHost(parsedUrl.hostname)) {
+    console.warn(`[Mirelo:Artifact] Blocked disallowed host for ${kind}: ${parsedUrl.hostname}`);
+    return null;
+  }
+
+  const { apiKey } = getMireloConfig();
+  const MAX_BYTES = 50 * 1024 * 1024; // 50MB safety ceiling
+
+  const fetchWithTimeout = async (headers?: Record<string, string>) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      return await fetch(parsedUrl.toString(), {
+        headers,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res: Response | null = null;
+  try {
+    res = await fetchWithTimeout();
+  } catch (err: any) {
+    console.warn(`[Mirelo:Artifact] Direct fetch failed for ${kind}: ${err?.message}`);
+  }
+
+  if ((!res || res.status === 401 || res.status === 403) && apiKey) {
+    try {
+      res = await fetchWithTimeout({ Authorization: `Bearer ${apiKey}` });
+    } catch (err: any) {
+      console.warn(`[Mirelo:Artifact] Auth fetch failed for ${kind}: ${err?.message}`);
+    }
+  }
+
+  if (!res || !res.ok) {
+    console.warn(`[Mirelo:Artifact] Failed to download ${kind} (HTTP ${res?.status ?? 'network'})`);
+    return null;
+  }
+
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader && Number(contentLengthHeader) > MAX_BYTES) {
+    console.warn(`[Mirelo:Artifact] ${kind} exceeds max size (${contentLengthHeader} bytes)`);
+    return null;
+  }
+
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength === 0 || ab.byteLength > MAX_BYTES) {
+    return null;
+  }
+
+  const buffer = Buffer.from(ab);
+
+  if (kind === 'pdf') {
+    const headerSlice = buffer.subarray(0, Math.min(16, buffer.length)).toString('utf-8');
+    if (!headerSlice.includes('%PDF')) {
+      console.warn(`[Mirelo:Artifact] Downloaded PDF payload missing %PDF signature.`);
+      return null;
+    }
+    return {
+      buffer,
+      contentType: 'application/pdf',
+      extension: 'pdf',
+    };
+  }
+
+  // MusicXML can be uncompressed XML or compressed .mxl (ZIP starting with PK)
+  const isZipMxl = buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4B;
+  if (isZipMxl) {
+    return {
+      buffer,
+      contentType: 'application/vnd.recordare.musicxml',
+      extension: 'mxl',
+    };
+  }
+
+  const textHead = buffer.subarray(0, Math.min(2048, buffer.length)).toString('utf-8').trimStart();
+  const looksLikeMusicXml =
+    textHead.startsWith('<?xml') ||
+    textHead.includes('<score-partwise') ||
+    textHead.includes('<score-timewise') ||
+    textHead.includes('<opus');
+
+  if (!looksLikeMusicXml) {
+    console.warn(`[Mirelo:Artifact] Downloaded MusicXML payload did not look like valid XML or MXL.`);
+    return null;
+  }
+
+  return {
+    buffer,
+    contentType: 'application/vnd.recordare.musicxml+xml',
+    extension: 'musicxml',
+  };
 }
 
 export function logMireloTimingSubdivision(_context: string, _responseObj: any): void {
@@ -1377,6 +1637,7 @@ export async function normalizeMireloResponse(
 
   const midiUrl = extractMidiUrlFromRawResponse(raw);
   const sheetMusicPdfUrl = extractSheetMusicPdfUrlFromRawResponse(raw);
+  const musicXmlUrl = extractMusicXmlUrlFromRawResponse(raw);
 
   const { notes: rawNotesArray } = extractAllRawNotes(raw);
 
@@ -1537,6 +1798,7 @@ export async function normalizeMireloResponse(
     chords,
     rawMidiUrl: midiUrl || undefined,
     sheetMusicPdfUrl: sheetMusicPdfUrl || undefined,
+    musicXmlUrl: musicXmlUrl || undefined,
     transcriptionTimeMs: executionTimeMs,
     metadata: {
       model: 'Mirelo Audio-to-MIDI Pro',

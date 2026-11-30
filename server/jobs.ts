@@ -3,6 +3,7 @@ import { parseBuffer } from 'music-metadata';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from './auth.js';
 import { parseMIDIFile } from '../src/utils/midiParser.js';
+import { downloadMireloArtifactBuffer } from './mireloService.js';
 
 export const CREDITS_PER_SECOND = 2.0;
 export const MAX_SECONDS = 900;
@@ -450,6 +451,283 @@ export async function sweepStaleJobs(): Promise<void> {
       await failJob(job.id, job.user_id, "Job timed out before completion.");
     } catch (_err) {
       // Continue sweeping remaining jobs
+    }
+  }
+}
+
+export const SHEET_MUSIC_BUCKET = 'sheet-music';
+const SUPABASE_STORAGE_URI_PREFIX = 'supabase://';
+
+let sheetMusicBucketVerified = false;
+const rehostInFlightByJob = new Map<string, Promise<{ sheetMusicPdfRef: string | null; musicXmlRef: string | null }>>();
+
+export function parseSupabaseStorageRef(
+  value?: string | null
+): { bucket: string; path: string } | null {
+  if (!value || typeof value !== 'string') return null;
+  if (!value.startsWith(SUPABASE_STORAGE_URI_PREFIX)) return null;
+  const remainder = value.slice(SUPABASE_STORAGE_URI_PREFIX.length);
+  const slashIdx = remainder.indexOf('/');
+  if (slashIdx <= 0 || slashIdx === remainder.length - 1) return null;
+  return {
+    bucket: remainder.slice(0, slashIdx),
+    path: remainder.slice(slashIdx + 1),
+  };
+}
+
+async function ensureSheetMusicBucket(supabase: SupabaseClient): Promise<boolean> {
+  if (sheetMusicBucketVerified) return true;
+  try {
+    const { data, error } = await supabase.storage.getBucket(SHEET_MUSIC_BUCKET);
+    if (!error && data) {
+      sheetMusicBucketVerified = true;
+      return true;
+    }
+    const { error: createErr } = await supabase.storage.createBucket(SHEET_MUSIC_BUCKET, {
+      public: false,
+      fileSizeLimit: 52428800,
+    });
+    if (!createErr || createErr.message?.toLowerCase().includes('already exists')) {
+      sheetMusicBucketVerified = true;
+      return true;
+    }
+    console.warn(`[Jobs:Storage] Could not create bucket ${SHEET_MUSIC_BUCKET}:`, createErr.message);
+    return false;
+  } catch (err: any) {
+    console.warn(`[Jobs:Storage] Bucket check error for ${SHEET_MUSIC_BUCKET}:`, err?.message);
+    return false;
+  }
+}
+
+/**
+ * Downloads MusicXML and PDF from Mirelo's temporary URLs while fresh,
+ * uploads both binaries into Supabase Storage, and persists their permanent
+ * storage references onto public.songs.
+ */
+export async function rehostAndPersistSheetMusicAssets(params: {
+  userId: string;
+  jobId: string;
+  mireloPdfUrl?: string | null;
+  mireloMusicXmlUrl?: string | null;
+}): Promise<{ sheetMusicPdfRef: string | null; musicXmlRef: string | null }> {
+  const { userId, jobId, mireloPdfUrl, mireloMusicXmlUrl } = params;
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !userId || !jobId) {
+    return { sheetMusicPdfRef: null, musicXmlRef: null };
+  }
+
+  // Check if song already has re-hosted Supabase Storage references
+  try {
+    const { data: existingSong } = await supabase
+      .from('songs')
+      .select('*')
+      .eq('job_id', jobId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    const existingPdfRef = parseSupabaseStorageRef(existingSong?.sheet_music_pdf_url)
+      ? existingSong.sheet_music_pdf_url
+      : null;
+    const existingXmlRef = parseSupabaseStorageRef(existingSong?.music_xml_url)
+      ? existingSong.music_xml_url
+      : null;
+
+    if (
+      (!mireloPdfUrl || existingPdfRef) &&
+      (!mireloMusicXmlUrl || existingXmlRef)
+    ) {
+      return {
+        sheetMusicPdfRef: existingPdfRef,
+        musicXmlRef: existingXmlRef,
+      };
+    }
+  } catch (_) {}
+
+  const existingPromise = rehostInFlightByJob.get(jobId);
+  if (existingPromise) {
+    return await existingPromise;
+  }
+
+  const task = (async () => {
+    let sheetMusicPdfRef: string | null = null;
+    let musicXmlRef: string | null = null;
+
+    const bucketOk = await ensureSheetMusicBucket(supabase);
+    if (!bucketOk) {
+      return { sheetMusicPdfRef: null, musicXmlRef: null };
+    }
+
+    if (mireloMusicXmlUrl) {
+      try {
+        const xmlArtifact = await downloadMireloArtifactBuffer(mireloMusicXmlUrl, 'musicxml');
+        if (xmlArtifact) {
+          const storagePath = `${userId}/${jobId}.${xmlArtifact.extension}`;
+          const { error: uploadErr } = await supabase.storage
+            .from(SHEET_MUSIC_BUCKET)
+            .upload(storagePath, xmlArtifact.buffer, {
+              contentType: xmlArtifact.contentType,
+              upsert: true,
+            });
+          if (uploadErr) {
+            console.warn(`[Jobs:Storage] MusicXML upload failed for job ${jobId}:`, uploadErr.message);
+          } else {
+            musicXmlRef = `${SUPABASE_STORAGE_URI_PREFIX}${SHEET_MUSIC_BUCKET}/${storagePath}`;
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[Jobs:Storage] MusicXML rehost error for job ${jobId}:`, err?.message);
+      }
+    }
+
+    if (mireloPdfUrl) {
+      try {
+        const pdfArtifact = await downloadMireloArtifactBuffer(mireloPdfUrl, 'pdf');
+        if (pdfArtifact) {
+          const storagePath = `${userId}/${jobId}.pdf`;
+          const { error: uploadErr } = await supabase.storage
+            .from(SHEET_MUSIC_BUCKET)
+            .upload(storagePath, pdfArtifact.buffer, {
+              contentType: pdfArtifact.contentType,
+              upsert: true,
+            });
+          if (uploadErr) {
+            console.warn(`[Jobs:Storage] PDF upload failed for job ${jobId}:`, uploadErr.message);
+          } else {
+            sheetMusicPdfRef = `${SUPABASE_STORAGE_URI_PREFIX}${SHEET_MUSIC_BUCKET}/${storagePath}`;
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[Jobs:Storage] PDF rehost error for job ${jobId}:`, err?.message);
+      }
+    }
+
+    if (sheetMusicPdfRef || musicXmlRef) {
+      const updatePayload: Record<string, any> = {
+        updated_at: new Date().toISOString(),
+      };
+      if (sheetMusicPdfRef) updatePayload.sheet_music_pdf_url = sheetMusicPdfRef;
+      if (musicXmlRef) updatePayload.music_xml_url = musicXmlRef;
+
+      const { error: updateErr } = await supabase
+        .from('songs')
+        .update(updatePayload)
+        .eq('job_id', jobId)
+        .eq('user_id', userId);
+
+      if (updateErr) {
+        // If music_xml_url column is not migrated yet, still persist sheet_music_pdf_url
+        if (musicXmlRef && sheetMusicPdfRef && updateErr.message?.includes('music_xml_url')) {
+          console.warn(`[Jobs:DB] music_xml_url column missing (migration needed). Saving sheet_music_pdf_url only.`);
+          await supabase
+            .from('songs')
+            .update({
+              sheet_music_pdf_url: sheetMusicPdfRef,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('job_id', jobId)
+            .eq('user_id', userId);
+        } else {
+          console.warn(`[Jobs:DB] Could not persist sheet music references for job ${jobId}:`, updateErr.message);
+        }
+      }
+    }
+
+    return { sheetMusicPdfRef, musicXmlRef };
+  })();
+
+  rehostInFlightByJob.set(jobId, task);
+  try {
+    return await task;
+  } finally {
+    if (rehostInFlightByJob.get(jobId) === task) {
+      rehostInFlightByJob.delete(jobId);
+    }
+  }
+}
+
+/**
+ * Resolves a stored sheet music reference (supabase://bucket/path) into a fresh signed HTTPS URL,
+ * or passes through legacy external HTTP(S) URLs.
+ */
+export async function resolveStoredSheetMusicSignedUrl(
+  storedValue?: string | null,
+  expiresInSeconds: number = 3600
+): Promise<string | null> {
+  if (!storedValue) return null;
+  const parsed = parseSupabaseStorageRef(storedValue);
+  if (!parsed) {
+    return storedValue.startsWith('http://') || storedValue.startsWith('https://') ? storedValue : null;
+  }
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase.storage
+      .from(parsed.bucket)
+      .createSignedUrl(parsed.path, expiresInSeconds);
+    if (error || !data?.signedUrl) {
+      return null;
+    }
+    return data.signedUrl;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads a re-hosted sheet music binary from Supabase Storage.
+ */
+export async function downloadStoredSheetMusicBuffer(
+  storedValue: string
+): Promise<{ buffer: Buffer; contentType: string; extension: string } | null> {
+  const parsed = parseSupabaseStorageRef(storedValue);
+  if (!parsed) return null;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return null;
+
+  const { data, error } = await supabase.storage
+    .from(parsed.bucket)
+    .download(parsed.path);
+
+  if (error || !data) {
+    return null;
+  }
+
+  const ab = await data.arrayBuffer();
+  const buffer = Buffer.from(ab);
+  const lowerPath = parsed.path.toLowerCase();
+
+  if (lowerPath.endsWith('.pdf')) {
+    return { buffer, contentType: 'application/pdf', extension: 'pdf' };
+  }
+  if (lowerPath.endsWith('.mxl')) {
+    return { buffer, contentType: 'application/vnd.recordare.musicxml', extension: 'mxl' };
+  }
+  return { buffer, contentType: 'application/vnd.recordare.musicxml+xml', extension: 'musicxml' };
+}
+
+/**
+ * Deletes any Supabase-hosted MusicXML or PDF objects associated with a song.
+ */
+export async function deleteStoredSheetMusicAssets(
+  storedValues: Array<string | null | undefined>
+): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return;
+
+  const byBucket = new Map<string, string[]>();
+  for (const val of storedValues) {
+    const parsed = parseSupabaseStorageRef(val);
+    if (!parsed) continue;
+    const list = byBucket.get(parsed.bucket) || [];
+    list.push(parsed.path);
+    byBucket.set(parsed.bucket, list);
+  }
+
+  for (const [bucket, paths] of byBucket.entries()) {
+    try {
+      await supabase.storage.from(bucket).remove(paths);
+    } catch (err: any) {
+      console.warn(`[Jobs:Storage] Failed deleting sheet music objects in ${bucket}:`, err?.message);
     }
   }
 }

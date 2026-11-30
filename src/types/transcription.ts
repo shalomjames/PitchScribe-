@@ -71,6 +71,7 @@ export interface NormalizedTranscription {
   chords: NormalizedChord[]; // Detected musical harmony
   rawMidiUrl?: string;
   sheetMusicPdfUrl?: string;
+  musicXmlUrl?: string;
   audioUrl?: string; // Authoritative original audio recording URL (Object URL or stream)
   transcriptionTimeMs?: number;
   midiDebug?: MireloMidiDebugInfo;

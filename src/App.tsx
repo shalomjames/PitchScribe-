@@ -170,41 +170,74 @@ function parseMSSToSeconds(input: string): number | null {
 interface Theme {
   name: string;
   id: string;
-  primary: string;    // Main falling note color (champagne / ivory / warm golds)
-  secondary: string;  // Note accent & sparkle tint
-  glow: string;       // Restrained warm glow
+  primary: string;          // Main falling note color (or bass/left-hand in dual themes)
+  secondary: string;        // Active strike note color
+  glow: string;             // Active glow
+  treblePrimary?: string;   // Optional treble/right-hand falling note color
+  trebleSecondary?: string; // Optional treble/right-hand active strike color
+  trebleGlow?: string;      // Optional treble/right-hand active glow
+  labelColor?: string;      // Note name label color inside falling bars
 }
 
 const VISUAL_THEMES: Theme[] = [
-  { 
-    name: 'Champagne Gold', 
-    id: 'champagne', 
-    primary: '#d8ba7f', 
-    secondary: '#f7f2e7', 
-    glow: 'rgba(216, 186, 127, 0.4)' 
+  {
+    name: 'Emerald & Cobalt',
+    id: 'emerald-cobalt',
+    primary: '#2ab873',
+    secondary: '#45e095',
+    glow: 'rgba(42, 184, 115, 0.45)',
+    treblePrimary: '#357cf6',
+    trebleSecondary: '#64a1ff',
+    trebleGlow: 'rgba(53, 124, 246, 0.45)',
+    labelColor: '#ffffff',
   },
-  { 
-    name: 'Concert Ivory', 
-    id: 'ivory', 
-    primary: '#ded7c8', 
-    secondary: '#ffffff', 
-    glow: 'rgba(222, 215, 200, 0.35)' 
-  },
-  { 
-    name: 'Aged Ochre', 
-    id: 'ochre', 
-    primary: '#c49552', 
-    secondary: '#f0d9b5', 
-    glow: 'rgba(196, 149, 82, 0.4)' 
-  },
-  { 
-    name: 'Smoky Platinum', 
-    id: 'platinum', 
-    primary: '#b8b5af', 
-    secondary: '#e8e6e3', 
-    glow: 'rgba(184, 181, 175, 0.35)' 
-  }
+  { name: 'Champagne Gold', id: 'champagne', primary: '#d8ba7f', secondary: '#f7f2e7', glow: 'rgba(216, 186, 127, 0.4)', labelColor: '#161005' },
+  { name: 'Concert Ivory', id: 'ivory', primary: '#ded7c8', secondary: '#ffffff', glow: 'rgba(222, 215, 200, 0.35)', labelColor: '#161005' },
+  { name: 'Aged Ochre', id: 'ochre', primary: '#c49552', secondary: '#f0d9b5', glow: 'rgba(196, 149, 82, 0.4)', labelColor: '#161005' },
+  { name: 'Smoky Platinum', id: 'platinum', primary: '#b8b5af', secondary: '#e8e6e3', glow: 'rgba(184, 181, 175, 0.35)', labelColor: '#161005' }
 ];
+
+const SHARP_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const FLAT_NOTE_NAMES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+const DEFAULT_NOTE_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+
+function getAccidentalPreference(baseKey: string | undefined, transposeSemitones: number): 'sharp' | 'flat' | 'mixed' {
+  if (!baseKey) return 'mixed';
+  const raw = baseKey.trim();
+  const noteIndexMap: Record<string, number> = {
+    'c': 0, 'b#': 0,
+    'c#': 1, 'db': 1, 'c♯': 1, 'd♭': 1,
+    'd': 2,
+    'd#': 3, 'eb': 3, 'd♯': 3, 'e♭': 3,
+    'e': 4, 'fb': 4,
+    'f': 5, 'e#': 5,
+    'f#': 6, 'gb': 6, 'f♯': 6, 'g♭': 6,
+    'g': 7,
+    'g#': 8, 'ab': 8, 'g♯': 8, 'a♭': 8,
+    'a': 9,
+    'a#': 10, 'bb': 10, 'a♯': 10, 'b♭': 10,
+    'b': 11, 'cb': 11,
+  };
+  const match = raw.match(/^([A-Ga-g][#b♯♭]?)(.*)$/);
+  if (!match) return 'mixed';
+  const root = match[1].toLowerCase();
+  const suffix = match[2].toLowerCase();
+  const isMinor = suffix.includes('min') || (suffix.startsWith('m') && !suffix.startsWith('maj'));
+  const baseIndex = noteIndexMap[root] ?? 0;
+  const targetIndex = ((baseIndex + transposeSemitones) % 12 + 12) % 12;
+  const majorIndex = isMinor ? (targetIndex + 3) % 12 : targetIndex;
+  if ([7, 2, 9, 4, 11].includes(majorIndex)) return 'sharp';
+  if ([5, 10, 3, 8, 1].includes(majorIndex)) return 'flat';
+  if (majorIndex === 6) return (raw.includes('b') || raw.includes('♭')) ? 'flat' : 'sharp';
+  return 'mixed';
+}
+
+function midiToCleanNoteName(midi: number, preference: 'sharp' | 'flat' | 'mixed' = 'mixed'): string {
+  const idx = ((midi % 12) + 12) % 12;
+  if (preference === 'sharp') return SHARP_NOTE_NAMES[idx] || 'C';
+  if (preference === 'flat') return FLAT_NOTE_NAMES[idx] || 'C';
+  return DEFAULT_NOTE_NAMES[idx] || 'C';
+}
 
 interface Particle {
   x: number;
@@ -223,7 +256,7 @@ export interface PianoKeyInfo {
   whiteIndex: number;
 }
 
-// Isolated & memoized 88-key concert piano keyboard to eliminate full-app re-renders on note hits
+// Isolated & memoized concert piano keyboard to prevent 60fps re-renders of the entire App on every note strike
 const PianoKeyboard = React.memo(function PianoKeyboard({
   keysLayout,
   numWhiteKeys,
@@ -231,6 +264,8 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   onKeyMouseDown,
   onKeyMouseUp,
   subscribeToActiveKeys,
+  trackRef,
+  themeId,
 }: {
   keysLayout: PianoKeyInfo[];
   numWhiteKeys: number;
@@ -238,8 +273,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   onKeyMouseDown: (pitch: number) => void;
   onKeyMouseUp: (pitch: number) => void;
   subscribeToActiveKeys?: (cb: (keys: Set<number>) => void) => () => void;
+  trackRef?: React.RefObject<HTMLDivElement | null>;
+  themeId?: string;
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
+  const isDualColorTheme = themeId === 'emerald-cobalt';
 
   useEffect(() => {
     if (!subscribeToActiveKeys) return;
@@ -247,76 +285,102 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   }, [subscribeToActiveKeys]);
 
   return (
-    <div className="player-keyboard relative w-full h-32 md:h-38 bg-[#0a0a0c] flex select-none touch-manipulation overflow-hidden border-b border-white/[0.05]">
-      {/* White Keys */}
-      {keysLayout.map((key) => {
-        if (key.isBlack) return null;
+    <div className="player-keyboard relative w-full h-32 md:h-38 bg-[#0a0a0c] select-none touch-manipulation overflow-hidden border-b border-white/[0.05]">
+      <div ref={trackRef} className="relative h-full w-full flex will-change-transform">
+        {/* White Keys */}
+        {keysLayout.map((key) => {
+          if (key.isBlack) return null;
 
-        const isActive = activeVisualKeys.has(key.note);
-        const isC = key.label.startsWith('C');
-        
-        return (
-          <button
-            key={key.note}
-            onMouseDown={() => onKeyMouseDown(key.note)}
-            onMouseUp={() => onKeyMouseUp(key.note)}
-            onMouseLeave={() => onKeyMouseUp(key.note)}
-            onTouchStart={() => onKeyMouseDown(key.note)}
-            onTouchEnd={() => onKeyMouseUp(key.note)}
-            style={{ width: `${100 / numWhiteKeys}%` }}
-            className={`h-full border-r border-[#161619] flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-colors duration-75 ${
-              isActive 
-                ? 'bg-gradient-to-b from-[#fbf4e4] via-[#eedbb6] to-[#d8ba7f] border-b-[2px] border-[#a9884a] warm-key-glow translate-y-[1px]' 
-                : 'bg-gradient-to-b from-[#faf8f5] via-[#f4efe5] to-[#e4ded2] text-[#8a857b] active:from-[#ede9df] active:to-[#dcd6c8] border-b-[4px] border-[#c0bbae90]'
-            }`}
-          >
-            {showNoteLabels && (isC || numWhiteKeys < 20) && (
-              <span className={`w-full text-center tracking-tight truncate px-0.5 ${
-                isActive ? 'text-[#382b14] font-semibold' : 'text-[#8c867c]'
-              }`}>
-                {key.label}
-              </span>
-            )}
-          </button>
-        );
-      })}
+          const isActive = activeVisualKeys.has(key.note);
+          const isTreble = key.note >= 60;
+          const isC = key.label.startsWith('C');
 
-      {/* Black Keys */}
-      {keysLayout.map((key) => {
-        if (!key.isBlack) return null;
+          const activeWhiteClass = isDualColorTheme
+            ? isTreble
+              ? 'bg-gradient-to-b from-[#dbeafe] via-[#6da6ff] to-[#357cf6] border-b-[2px] border-[#1d4ed8] shadow-[0_0_12px_rgba(53,124,246,0.45)] translate-y-[1px]'
+              : 'bg-gradient-to-b from-[#d1fae5] via-[#5be4a0] to-[#2ab873] border-b-[2px] border-[#15804d] shadow-[0_0_12px_rgba(42,184,115,0.45)] translate-y-[1px]'
+            : 'bg-gradient-to-b from-[#fbf4e4] via-[#eedbb6] to-[#d8ba7f] border-b-[2px] border-[#a9884a] warm-key-glow translate-y-[1px]';
 
-        const isActive = activeVisualKeys.has(key.note);
-        const colWidthPercent = 100 / numWhiteKeys;
-        
-        const leftOffset = (key.whiteIndex + 0.68) * colWidthPercent;
-        const keyWidth = colWidthPercent * 0.64;
+          const activeWhiteTextClass = isDualColorTheme
+            ? isTreble
+              ? 'text-[#0b1f47] font-semibold'
+              : 'text-[#052e1b] font-semibold'
+            : 'text-[#382b14] font-semibold';
 
-        return (
-          <button
-            key={key.note}
-            onMouseDown={() => onKeyMouseDown(key.note)}
-            onMouseUp={() => onKeyMouseUp(key.note)}
-            onMouseLeave={() => onKeyMouseUp(key.note)}
-            onTouchStart={() => onKeyMouseDown(key.note)}
-            onTouchEnd={() => onKeyMouseUp(key.note)}
-            style={{ 
-              left: `${leftOffset}%`, 
-              width: `${keyWidth}%` 
-            }}
-            className={`h-[64%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[2px] border-x border-[#09090b] transition-colors duration-75 ${
-              isActive 
-                ? 'bg-gradient-to-b from-[#5c4923] via-[#3d3016] to-[#241c0b] text-[#eedcb7] border-b-[2px] border-[#8a6e33] shadow-[0_0_10px_rgba(216,186,127,0.3)] translate-y-[1px]' 
-                : 'bg-gradient-to-b from-[#222226] via-[#18181b] to-[#101012] text-[#6b675e] border-t border-white/[0.08] border-b-[4px] border-[#060608] shadow-lg active:border-b-[2px]'
-            }`}
-          >
-            {showNoteLabels && numWhiteKeys < 20 && (
-              <span className="w-full text-center scale-90 tracking-tighter truncate leading-none">
-                {key.label}
-              </span>
-            )}
-          </button>
-        );
-      })}
+          return (
+            <button
+              key={key.note}
+              onMouseDown={() => onKeyMouseDown(key.note)}
+              onMouseUp={() => onKeyMouseUp(key.note)}
+              onMouseLeave={() => onKeyMouseUp(key.note)}
+              onTouchStart={() => onKeyMouseDown(key.note)}
+              onTouchEnd={() => onKeyMouseUp(key.note)}
+              style={{ width: `${100 / numWhiteKeys}%` }}
+              className={`h-full shrink-0 border-r-[1.5px] border-[#161619] last:border-r-0 flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-colors duration-75 ${
+                isActive 
+                  ? activeWhiteClass
+                  : 'bg-gradient-to-b from-[#faf8f5] via-[#f4efe5] to-[#e4ded2] text-[#8a857b] active:from-[#ede9df] active:to-[#dcd6c8] border-b-[4px] border-[#c0bbae90]'
+              }`}
+            >
+              {showNoteLabels && (isC || numWhiteKeys < 20) && (
+                <span className={`w-full text-center text-[8px] sm:text-[10px] tracking-tighter leading-none whitespace-nowrap ${
+                  isActive ? activeWhiteTextClass : 'text-[#8c867c]'
+                }`}>
+                  {key.label}
+                </span>
+              )}
+            </button>
+          );
+        })}
+
+        {/* Black Keys */}
+        {keysLayout.map((key) => {
+          if (!key.isBlack) return null;
+
+          const isActive = activeVisualKeys.has(key.note);
+          const isTreble = key.note >= 60;
+          const colWidthPercent = 100 / numWhiteKeys;
+          
+          const leftOffset = (key.whiteIndex + 0.64) * colWidthPercent;
+          const keyWidth = colWidthPercent * 0.72;
+
+          const activeBlackClass = isDualColorTheme
+            ? isTreble
+              ? 'bg-gradient-to-b from-[#4f8ff9] via-[#2b65cc] to-[#1a3e85] text-[#eff6ff] border-b-[2px] border-[#60a5fa] shadow-[0_0_12px_rgba(53,124,246,0.5)] translate-y-[1px]'
+              : 'bg-gradient-to-b from-[#34cc82] via-[#1f935a] to-[#125a37] text-[#ecfdf5] border-b-[2px] border-[#4ade80] shadow-[0_0_12px_rgba(42,184,115,0.5)] translate-y-[1px]'
+            : 'bg-gradient-to-b from-[#5c4923] via-[#3d3016] to-[#241c0b] text-[#eedcb7] border-b-[2px] border-[#8a6e33] shadow-[0_0_10px_rgba(216,186,127,0.3)] translate-y-[1px]';
+
+          const activeBlackTextClass = isDualColorTheme ? 'text-[#ffffff]' : 'text-[#f2dfc0]';
+
+          return (
+            <button
+              key={key.note}
+              onMouseDown={() => onKeyMouseDown(key.note)}
+              onMouseUp={() => onKeyMouseUp(key.note)}
+              onMouseLeave={() => onKeyMouseUp(key.note)}
+              onTouchStart={() => onKeyMouseDown(key.note)}
+              onTouchEnd={() => onKeyMouseUp(key.note)}
+              style={{ 
+                left: `${leftOffset}%`, 
+                width: `${keyWidth}%` 
+              }}
+              className={`h-[62%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[3px] border-x border-[#09090b] transition-colors duration-75 ${
+                isActive 
+                  ? activeBlackClass
+                  : 'bg-gradient-to-b from-[#222226] via-[#18181b] to-[#101012] text-[#6b675e] border-t border-white/[0.08] border-b-[4px] border-[#060608] shadow-lg active:border-b-[2px]'
+              }`}
+            >
+              {showNoteLabels && numWhiteKeys < 20 && (
+                <span className={`w-full text-center scale-90 tracking-tighter truncate leading-none ${
+                  isActive ? activeBlackTextClass : ''
+                }`}>
+                  {key.label}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 });
@@ -605,12 +669,12 @@ export default function App() {
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
   const [isPreparingPlayback, setIsPreparingPlayback] = useState<boolean>(false);
   const [loadingInstrument, setLoadingInstrument] = useState<string>('grand');
-  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Champagne Gold
+  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Emerald & Cobalt
   
-  // Piano view configurations
-  const [keyboardRange, setKeyboardRange] = useState<'auto' | 'standard'>('auto');
+  // Piano view configurations ('smart' = auto-zoom around active chords, 'auto' fits song range, 'standard' = 5-octave)
+  const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
   const [showNoteLabels, setShowNoteLabels] = useState(true);
-  const [waterfallSpeed, setWaterfallSpeed] = useState(0.24); // Pixels per MS
+  const [waterfallSpeed, setWaterfallSpeed] = useState(0.11); // Pixels per MS (compact duration bars & ample lookahead)
 
   // A/B Looping
   const [loopA, setLoopA] = useState<number | null>(null);
@@ -763,6 +827,9 @@ export default function App() {
       osmdCursorSyncRef.current?.(currentTimeMsRef.current);
     }
   }, [playerViewMode]);
+  const keyboardTrackRef = useRef<HTMLDivElement | null>(null);
+  const cameraViewportRef = useRef<{ startCol: number; spanCols: number }>({ startCol: 0, spanCols: 36 });
+  const shouldSnapCameraRef = useRef<boolean>(true);
   const lastActiveVisualKeysRef = useRef<Set<number>>(new Set());
   const renderTriggerRef = useRef<(() => void) | null>(null);
   const lastScrollAtRef = useRef<number>(0);
@@ -1847,19 +1914,24 @@ export default function App() {
     };
   }, [keysLayout]);
 
-  const getNoteColumnX = (pitch: number, canvasWidth: number) => {
+  const getNoteColumnX = (
+    pitch: number,
+    canvasWidth: number,
+    viewportStartCol: number = 0,
+    viewportSpanCols: number = numWhiteKeys
+  ) => {
     const keyInfo = keysLayoutMap.get(pitch);
-    if (!keyInfo) return { x: 0, width: 0 };
+    if (!keyInfo || viewportSpanCols <= 0) return { x: 0, width: 0 };
 
-    const colWidth = canvasWidth / numWhiteKeys;
+    const colWidth = canvasWidth / viewportSpanCols;
 
     if (keyInfo.isBlack) {
-      const x = (keyInfo.whiteIndex + 0.68) * colWidth;
-      const width = colWidth * 0.64;
+      const x = (keyInfo.whiteIndex - viewportStartCol + 0.64) * colWidth;
+      const width = colWidth * 0.72;
       return { x, width };
     } else {
-      const x = keyInfo.whiteIndex * colWidth;
-      const width = colWidth - 1;
+      const x = (keyInfo.whiteIndex - viewportStartCol) * colWidth;
+      const width = colWidth;
       return { x, width };
     }
   };
@@ -1869,10 +1941,12 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!canvas || particlesRef.current.length > 28) return;
 
-    const { x, width } = getNoteColumnX(pitch, canvas.width);
+    const { startCol, spanCols } = cameraViewportRef.current;
+    const { x, width } = getNoteColumnX(pitch, canvas.width, startCol, spanCols);
     const centerX = x + width / 2;
     const playheadY = canvas.height - 4 * (window.devicePixelRatio || 1);
 
+    const particleColor = (pitch >= 60 && activeTheme.treblePrimary) ? activeTheme.treblePrimary : activeTheme.primary;
     for (let i = 0; i < 2; i++) {
       particlesRef.current.push({
         x: centerX + (Math.random() - 0.5) * 6,
@@ -1880,7 +1954,7 @@ export default function App() {
         vx: (Math.random() - 0.5) * 1.5,
         vy: -1.0 - Math.random() * 1.8,
         size: 1.2 + Math.random() * 1.8,
-        color: activeTheme.primary,
+        color: particleColor,
         alpha: 0.75
       });
     }
@@ -1894,7 +1968,7 @@ export default function App() {
     let resizeFrameId: number | null = null;
 
     const updateDimensions = (width: number, height: number) => {
-      if (!canvas) return;
+      if (!canvas || width <= 0 || height <= 0) return;
       const dpr = window.devicePixelRatio || 1;
       const targetWidth = Math.max(1, Math.floor(width * dpr));
       const targetHeight = Math.max(1, Math.floor(height * dpr));
@@ -1902,6 +1976,7 @@ export default function App() {
       if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
         canvas.width = targetWidth;
         canvas.height = targetHeight;
+        renderTriggerRef.current?.();
       }
     };
 
@@ -1933,7 +2008,7 @@ export default function App() {
       observer.disconnect();
       window.removeEventListener('error', errorHandler);
     };
-  }, []);
+  }, [activeTab, selectedSongId, songs.length, playerViewMode]);
 
   // Main Single-Source-of-Truth Falling Notes Animation Canvas Loop (MIDI Player Engine)
   useEffect(() => {
@@ -2040,7 +2115,18 @@ export default function App() {
       currentPlaybackTimeMs = currentTimeMsRef.current;
 
       const dpr = window.devicePixelRatio || 1;
-      const playheadY = canvas.height - 4 * dpr;
+      const clientW = canvas.clientWidth;
+      const clientH = canvas.clientHeight;
+      if (clientW > 0 && clientH > 0) {
+        const expectedW = Math.max(1, Math.floor(clientW * dpr));
+        const expectedH = Math.max(1, Math.floor(clientH * dpr));
+        if (canvas.width !== expectedW || canvas.height !== expectedH) {
+          canvas.width = expectedW;
+          canvas.height = expectedH;
+        }
+      }
+
+      const playheadY = canvas.height - 2 * dpr;
       const speedDpr = waterfallSpeed * dpr;
       const maxVisibleTime = currentPlaybackTimeMs + (playheadY + 20) / speedDpr;
       const minVisibleTime = currentPlaybackTimeMs - (canvas.height - playheadY + 20) / speedDpr - maxNoteDuration;
@@ -2070,6 +2156,102 @@ export default function App() {
           }
         }
       } else {
+        // --- SMART ZOOM CAMERA FRAMING ---
+        let targetStartCol = 0;
+        let targetSpanCols = numWhiteKeys;
+
+        if (keyboardRange === 'smart' && activeNotes.length > 0 && numWhiteKeys > 0) {
+          const isNarrowViewport =
+            typeof window !== 'undefined' ? window.innerWidth < 768 : canvas.width / dpr < 640;
+          const minReadableCols = Math.min(numWhiteKeys, isNarrowViewport ? 11 : 16);
+
+          let winMinWhite = Infinity;
+          let winMaxWhite = -Infinity;
+          let urgentMinWhite = Infinity;
+          let urgentMaxWhite = -Infinity;
+
+          const windowEndMs = currentPlaybackTimeMs + 1600;
+          const urgentEndMs = currentPlaybackTimeMs + 380;
+
+          for (let i = vLow; i < activeNotes.length; i++) {
+            const note = activeNotes[i];
+            if (note.time > windowEndMs) break;
+            if (note.time + note.duration < currentPlaybackTimeMs - 140) continue;
+
+            const keyInfo = keysLayoutMap.get(note.note);
+            if (!keyInfo) continue;
+            if (keyInfo.whiteIndex < winMinWhite) winMinWhite = keyInfo.whiteIndex;
+            if (keyInfo.whiteIndex > winMaxWhite) winMaxWhite = keyInfo.whiteIndex;
+
+            if (note.time <= urgentEndMs) {
+              if (keyInfo.whiteIndex < urgentMinWhite) urgentMinWhite = keyInfo.whiteIndex;
+              if (keyInfo.whiteIndex > urgentMaxWhite) urgentMaxWhite = keyInfo.whiteIndex;
+            }
+          }
+
+          // During intro rests or sparse gaps, frame the next upcoming notes smoothly
+          if (winMinWhite === Infinity) {
+            let nextIdx = vLow;
+            while (nextIdx < activeNotes.length && activeNotes[nextIdx].time + activeNotes[nextIdx].duration < currentPlaybackTimeMs) {
+              nextIdx++;
+            }
+            if (nextIdx < activeNotes.length) {
+              const firstUpcomingMs = activeNotes[nextIdx].time;
+              for (let i = nextIdx; i < activeNotes.length; i++) {
+                const note = activeNotes[i];
+                if (note.time > firstUpcomingMs + 1200) break;
+                const keyInfo = keysLayoutMap.get(note.note);
+                if (!keyInfo) continue;
+                if (keyInfo.whiteIndex < winMinWhite) winMinWhite = keyInfo.whiteIndex;
+                if (keyInfo.whiteIndex > winMaxWhite) winMaxWhite = keyInfo.whiteIndex;
+              }
+            }
+          }
+
+          if (winMinWhite !== Infinity && winMaxWhite !== -Infinity) {
+            const desiredLeft = Math.max(0, winMinWhite - 1.5);
+            const desiredRight = Math.min(numWhiteKeys, winMaxWhite + 2.5);
+            const neededSpan = desiredRight - desiredLeft;
+
+            targetSpanCols = Math.min(numWhiteKeys, Math.max(minReadableCols, neededSpan));
+            const desiredCenter = (desiredLeft + desiredRight) / 2;
+            targetStartCol = Math.max(0, Math.min(numWhiteKeys - targetSpanCols, desiredCenter - targetSpanCols / 2));
+
+            const cur = cameraViewportRef.current;
+            const hasUrgentOutOfFrame =
+              urgentMinWhite !== Infinity &&
+              (urgentMinWhite < cur.startCol + 0.35 || urgentMaxWhite + 1 > cur.startCol + cur.spanCols - 0.35);
+
+            if (shouldSnapCameraRef.current || !isPlaying) {
+              cameraViewportRef.current = { startCol: targetStartCol, spanCols: targetSpanCols };
+              shouldSnapCameraRef.current = false;
+            } else {
+              const easeRate = hasUrgentOutOfFrame ? 0.28 : 0.08;
+              cur.startCol += (targetStartCol - cur.startCol) * easeRate;
+              cur.spanCols += (targetSpanCols - cur.spanCols) * easeRate;
+              if (Math.abs(targetStartCol - cur.startCol) < 0.01) cur.startCol = targetStartCol;
+              if (Math.abs(targetSpanCols - cur.spanCols) < 0.01) cur.spanCols = targetSpanCols;
+            }
+          } else {
+            cameraViewportRef.current = { startCol: 0, spanCols: Math.max(1, numWhiteKeys) };
+            shouldSnapCameraRef.current = false;
+          }
+        } else {
+          cameraViewportRef.current = { startCol: 0, spanCols: Math.max(1, numWhiteKeys) };
+          shouldSnapCameraRef.current = false;
+        }
+
+        const viewportStartCol = cameraViewportRef.current.startCol;
+        const viewportSpanCols = Math.max(1, cameraViewportRef.current.spanCols);
+
+        // Lock DOM piano keyboard width and horizontal pan to the exact canvas viewport
+        if (keyboardTrackRef.current && numWhiteKeys > 0) {
+          const trackWidthPct = (numWhiteKeys / viewportSpanCols) * 100;
+          const translatePct = -(viewportStartCol / numWhiteKeys) * 100;
+          keyboardTrackRef.current.style.width = `${trackWidthPct}%`;
+          keyboardTrackRef.current.style.transform = `translate3d(${translatePct}%, 0, 0)`;
+        }
+
         // --- CANVAS WATERFALL RENDERING ---
         ctx.fillStyle = '#08080a';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -2089,43 +2271,52 @@ export default function App() {
           ctx.stroke();
         }
 
-        // 2. Draw subtle background vertical lane dividers using precomputed indices
-        const colWidth = canvas.width / numWhiteKeys;
+        // 2. Draw subtle background vertical lane dividers (batched into 2 strokes)
+        const colWidth = canvas.width / viewportSpanCols;
         ctx.lineWidth = 1;
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.012)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.02)';
         ctx.beginPath();
         for (let idx = 0; idx < regularWhiteLaneIndices.length; idx++) {
-          const x = regularWhiteLaneIndices[idx] * colWidth + colWidth - 1;
+          const relIdx = regularWhiteLaneIndices[idx] - viewportStartCol;
+          if (relIdx < -1 || relIdx > viewportSpanCols + 1) continue;
+          const x = relIdx * colWidth;
           ctx.moveTo(x, 0);
           ctx.lineTo(x, canvas.height);
         }
         ctx.stroke();
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
         ctx.beginPath();
         for (let idx = 0; idx < octaveWhiteLaneIndices.length; idx++) {
-          const x = octaveWhiteLaneIndices[idx] * colWidth + colWidth - 1;
+          const relIdx = octaveWhiteLaneIndices[idx] - viewportStartCol;
+          if (relIdx < -1 || relIdx > viewportSpanCols + 1) continue;
+          const x = relIdx * colWidth;
           ctx.moveTo(x, 0);
           ctx.lineTo(x, canvas.height);
         }
         ctx.stroke();
 
-        // 3. Playhead collision strike line
-        ctx.strokeStyle = 'rgba(216, 186, 127, 0.75)';
-        ctx.lineWidth = 1.5 * dpr;
+        // 3. Sleek playhead horizon line above the keys
+        const isDualTheme = activeTheme.id === 'emerald-cobalt';
+        if (isDualTheme) {
+          const horizonGlow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
+          horizonGlow.addColorStop(0, 'rgba(210, 230, 255, 0)');
+          horizonGlow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
+          ctx.fillStyle = horizonGlow;
+          ctx.fillRect(0, playheadY - 10 * dpr, canvas.width, canvas.height - (playheadY - 10 * dpr));
+          ctx.strokeStyle = 'rgba(232, 242, 255, 0.65)';
+        } else {
+          ctx.strokeStyle = 'rgba(216, 186, 127, 0.65)';
+        }
+        ctx.lineWidth = 1.2 * dpr;
         ctx.beginPath();
         ctx.moveTo(0, playheadY);
         ctx.lineTo(canvas.width, playheadY);
         ctx.stroke();
 
-        ctx.fillStyle = '#d8ba7f';
-        ctx.beginPath();
-        ctx.arc(6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
-        ctx.arc(canvas.width - 6 * dpr, playheadY, 2.5 * dpr, 0, Math.PI * 2);
-        ctx.fill();
-
-        // 4. Draw falling notes (using binary search windowed scan)
+        // 4. Draw clean, well-aligned rounded-rectangle notes with guaranteed bottom-anchored pitch names
+        const accidentalPref = getAccidentalPreference(activeSong?.key, transpose);
         for (let i = vLow; i < activeNotes.length; i++) {
           const note = activeNotes[i];
           if (note.time > maxVisibleTime) {
@@ -2133,9 +2324,9 @@ export default function App() {
           }
 
           const bottomY = playheadY - (note.time - currentPlaybackTimeMs) * speedDpr;
-          const topY = bottomY - note.duration * speedDpr;
+          const rawTopY = bottomY - note.duration * speedDpr;
 
-          if (bottomY < -20 || topY > canvas.height + 20) continue;
+          if (bottomY < -20 || rawTopY > canvas.height + 20) continue;
 
           const isActive = currentPlaybackTimeMs >= note.time && currentPlaybackTimeMs < (note.time + note.duration);
 
@@ -2146,54 +2337,89 @@ export default function App() {
             }
           }
 
-          const { x, width } = getNoteColumnX(note.note, canvas.width);
-          const drawWidth = Math.max(1, width - 2);
-          const noteHeight = Math.max(4 * dpr, bottomY - topY);
+          const keyInfo = keysLayoutMap.get(note.note);
+          const { x, width } = getNoteColumnX(note.note, canvas.width, viewportStartCol, viewportSpanCols);
+          if (width <= 0 || x + width < -4 || x > canvas.width + 4) continue;
+
+          const isBlackKey = Boolean(keyInfo?.isBlack);
+          const horizontalInset = isBlackKey
+            ? Math.max(0.75 * dpr, width * 0.05)
+            : Math.max(1.5 * dpr, width * 0.10);
+          const drawX = x + horizontalInset;
+          const drawWidth = Math.max(2 * dpr, width - horizontalInset * 2);
+
+          // Duration-proportional rectangular bars with clean gap separating consecutive notes
+          const rawHeight = bottomY - rawTopY;
+          const separationGap = Math.min(4 * dpr, rawHeight * 0.16);
+          const minCapsuleHeight = Math.max(16 * dpr, drawWidth * 0.92);
+          const noteHeight = Math.max(minCapsuleHeight, rawHeight - separationGap);
+          const topY = bottomY - noteHeight;
+
           const maxRadius = Math.max(0, Math.min(drawWidth / 2, noteHeight / 2));
-          const radius = Math.max(0, Math.min(3 * dpr, maxRadius));
+          const radius = Math.max(0, Math.min(4.5 * dpr, drawWidth * 0.25, noteHeight * 0.25, maxRadius));
+
+          const isTreble = note.note >= 60;
+          const noteFill = isActive
+            ? (isTreble && activeTheme.trebleSecondary ? activeTheme.trebleSecondary : activeTheme.secondary)
+            : (isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary);
+          const noteGlow = (isTreble && activeTheme.trebleGlow) ? activeTheme.trebleGlow : activeTheme.glow;
 
           if (isActive) {
-            ctx.fillStyle = activeTheme.glow;
-            ctx.globalAlpha = 0.35;
+            ctx.fillStyle = noteGlow;
+            ctx.globalAlpha = 0.55;
             ctx.beginPath();
             if (typeof ctx.roundRect === 'function') {
-              ctx.roundRect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2, radius + 1);
+              ctx.roundRect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr, radius + 2 * dpr);
             } else {
-              ctx.rect(x - 1, topY - 1, drawWidth + 2, noteHeight + 2);
+              ctx.rect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr);
             }
             ctx.fill();
             ctx.globalAlpha = 1.0;
           }
 
+          ctx.fillStyle = noteFill;
           ctx.beginPath();
           if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(x + 1, topY, drawWidth, noteHeight, radius);
+            ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
           } else {
-            ctx.rect(x + 1, topY, drawWidth, noteHeight);
+            ctx.rect(drawX, topY, drawWidth, noteHeight);
           }
-
-          ctx.fillStyle = isActive ? '#f5e4bb' : (activeTheme.primary + 'c0');
           ctx.fill();
 
-          if (isActive) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-            ctx.fillRect(x + 2, topY + 1.5, drawWidth - 2, 2 * dpr);
-          }
+          // Subtle crisp edge definition
+          ctx.strokeStyle = isActive ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.20)';
+          ctx.lineWidth = Math.max(1, 0.85 * dpr);
+          ctx.stroke();
 
-          if (showNoteLabels && noteHeight > 14 * dpr && drawWidth > 14 * dpr) {
-            const noteName = midiToNoteName(note.note);
-            ctx.fillStyle = isActive ? '#261b07' : 'rgba(255, 255, 255, 0.72)';
-            ctx.font = `600 ${Math.min(9 * dpr, drawWidth * 0.42)}px ui-sans-serif, system-ui, sans-serif`;
+          // Bold note name (e.g. C, Bb, G) anchored cleanly at the bottom of EVERY falling note
+          const visibleTop = Math.max(0, topY);
+          const visibleBottom = Math.min(playheadY, bottomY);
+          const visibleHeight = visibleBottom - visibleTop;
+
+          if (showNoteLabels && visibleHeight >= 6 * dpr && drawWidth >= 3.5 * dpr) {
+            const noteLabel = midiToCleanNoteName(note.note, accidentalPref);
+            const maxFitByWidth = noteLabel.length > 1 ? drawWidth * 0.62 : drawWidth * 0.72;
+            const fontSize = Math.max(6.5 * dpr, Math.min(13.5 * dpr, maxFitByWidth, visibleHeight * 0.68));
+            const labelX = drawX + drawWidth / 2;
+            const bottomAnchorOffset = Math.min(visibleHeight / 2, Math.max(fontSize * 0.72, drawWidth * 0.44));
+            const labelY = visibleBottom - bottomAnchorOffset;
+
+            ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(noteName, x + 1 + drawWidth / 2, topY + noteHeight / 2);
+            if (activeTheme.labelColor === '#ffffff') {
+              ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
+              ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
+              ctx.strokeText(noteLabel, labelX, labelY);
+            }
+            ctx.fillStyle = activeTheme.labelColor || '#161005';
+            ctx.fillText(noteLabel, labelX, labelY);
           }
         }
 
-        // 5. Update and render warm ambient particles (batched zero-allocation draw)
+        // 5. Update and render ambient particles
         const particles = particlesRef.current;
         if (particles.length > 0) {
-          ctx.fillStyle = activeTheme.primary;
           for (let i = particles.length - 1; i >= 0; i--) {
             const p = particles[i];
             p.x += p.vx;
@@ -2206,6 +2432,7 @@ export default function App() {
               continue;
             }
 
+            ctx.fillStyle = p.color || activeTheme.primary;
             ctx.globalAlpha = Math.max(0, p.alpha);
             ctx.beginPath();
             const particleRadius = Math.max(0.5, (p.size || 1) * dpr);
@@ -2293,7 +2520,7 @@ export default function App() {
       }
       renderTriggerRef.current = null;
     };
-  }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, tempoScale, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
+  }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, keyboardRange, tempoScale, transpose, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
 
   const handleSongChange = (songId: string) => {
     setSelectedSongId(songId);
@@ -2318,6 +2545,7 @@ export default function App() {
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
     osmdCursorSyncRef.current?.(0);
+    shouldSnapCameraRef.current = true;
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -2388,6 +2616,7 @@ export default function App() {
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = '0:00.000';
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = '(0.000s)';
     osmdCursorSyncRef.current?.(0);
+    shouldSnapCameraRef.current = true;
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -2413,6 +2642,7 @@ export default function App() {
     if (statusTimeTextRef.current) statusTimeTextRef.current.textContent = formatted;
     if (statusSecondsTextRef.current) statusSecondsTextRef.current.textContent = `(${(timeVal / 1000).toFixed(3)}s)`;
     osmdCursorSyncRef.current?.(timeVal);
+    shouldSnapCameraRef.current = true;
     if (renderTriggerRef.current) renderTriggerRef.current();
   };
 
@@ -4111,7 +4341,7 @@ export default function App() {
               <div className="rounded-lg border border-white/[0.07] overflow-hidden shadow-2xl bg-[#0c0c0e] flex flex-col">
 
                 {/* View Mode Toggle Bar (Notes | Sheet Music) */}
-                <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-[#101015] border-b border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2 px-4 py-2 bg-[#101015] border-b border-white/[0.06]">
                   <div
                     role="tablist"
                     aria-label="Player display mode"
@@ -4325,7 +4555,7 @@ export default function App() {
                       </button>
                     </div>
 
-                    {/* 3. Realistic Concert Piano Keyboard (No Red Line, Subtle Borders, Restrained Warm Champagne Highlights) */}
+                    {/* 3. Realistic Concert Piano Keyboard */}
                     <PianoKeyboard
                       keysLayout={keysLayout}
                       numWhiteKeys={numWhiteKeys}
@@ -4333,6 +4563,8 @@ export default function App() {
                       onKeyMouseDown={handleKeyMouseDown}
                       onKeyMouseUp={handleKeyMouseUp}
                       subscribeToActiveKeys={subscribeToActiveKeys}
+                      trackRef={keyboardTrackRef}
+                      themeId={activeTheme.id}
                     />
                   </>
                 )}
@@ -4956,6 +5188,7 @@ export default function App() {
                   onKeyMouseDown={handleKeyMouseDown}
                   onKeyMouseUp={handleKeyMouseUp}
                   subscribeToActiveKeys={subscribeToActiveKeys}
+                  themeId={activeTheme.id}
                 />
               </div>
             </div>
@@ -5498,7 +5731,14 @@ export default function App() {
                             : 'bg-[#141417]/60 border-white/[0.04] hover:bg-[#16161a]'
                         }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: th.primary }} />
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{
+                            background: th.treblePrimary
+                              ? `linear-gradient(135deg, ${th.primary} 50%, ${th.treblePrimary} 50%)`
+                              : th.primary,
+                          }}
+                        />
                         <span className="text-xs font-sans text-[#c9c4b9] truncate">{th.name}</span>
                       </button>
                     );
@@ -5513,9 +5753,9 @@ export default function App() {
                   </div>
                   <input
                     type="range"
-                    min="0.12"
-                    max="0.45"
-                    step="0.04"
+                    min="0.06"
+                    max="0.28"
+                    step="0.01"
                     value={waterfallSpeed}
                     onChange={(e) => setWaterfallSpeed(parseFloat(e.target.value))}
                     className="w-full accent-[#c5a059]"
@@ -5528,8 +5768,23 @@ export default function App() {
                   <div className="flex items-center gap-1 border border-white/[0.06] bg-[#16161a] rounded-full p-1">
                     <button
                       type="button"
-                      onClick={() => setKeyboardRange('auto')}
-                      className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
+                      onClick={() => {
+                        shouldSnapCameraRef.current = true;
+                        setKeyboardRange('smart');
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
+                        keyboardRange === 'smart' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
+                      }`}
+                    >
+                      Smart Zoom
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        shouldSnapCameraRef.current = true;
+                        setKeyboardRange('auto');
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
                         keyboardRange === 'auto' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
                       }`}
                     >
@@ -5537,12 +5792,15 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setKeyboardRange('standard')}
-                      className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
+                      onClick={() => {
+                        shouldSnapCameraRef.current = true;
+                        setKeyboardRange('standard');
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
                         keyboardRange === 'standard' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
                       }`}
                     >
-                      Full 5-Octave
+                      5-Octave
                     </button>
                   </div>
                 </div>

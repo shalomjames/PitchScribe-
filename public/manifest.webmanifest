@@ -1,0 +1,21 @@
+{
+  "name": "PitchScribe",
+  "short_name": "PitchScribe",
+  "description": "Convert audio to MIDI and learn songs visually with falling notes and sheet music.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#08080a",
+  "theme_color": "#08080a",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon-32x32.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    }
+  ]
+}

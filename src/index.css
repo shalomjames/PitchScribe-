@@ -173,3 +173,8 @@ input[type="range"] {
   .player-keyboard { height: clamp(84px, 30dvh, 150px) !important; }
 }
 
+.player-console-fullscreen .player-canvas {
+  height: auto !important;
+  flex: 1 1 0%;
+  min-height: 0;
+}

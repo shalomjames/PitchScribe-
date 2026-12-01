@@ -15,6 +15,7 @@ interface SheetMusicViewerProps {
   fallbackBpm?: number;
   currentTimeMsRef: React.MutableRefObject<number>;
   cursorSyncCallbackRef: React.MutableRefObject<((timeMs: number) => void) | null>;
+  isFullscreen?: boolean;
 }
 
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
@@ -24,6 +25,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   fallbackBpm = 120,
   currentTimeMsRef,
   cursorSyncCallbackRef,
+  isFullscreen = false,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const osmdMountRef = useRef<HTMLDivElement | null>(null);
@@ -371,8 +373,9 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     };
   }, [musicXmlUrl, fallbackBpm, currentTimeMsRef, positionCursorToStepIndex, syncCursorToTimeMs]);
 
-  const containerHeightClasses =
-    'h-[clamp(440px,64dvh,680px)] sm:h-[clamp(520px,68dvh,780px)] lg:h-[clamp(660px,calc(100dvh-210px),1000px)]';
+  const containerHeightClasses = isFullscreen
+    ? 'flex-1 min-h-0'
+    : 'h-[clamp(440px,64dvh,680px)] sm:h-[clamp(520px,68dvh,780px)] lg:h-[clamp(660px,calc(100dvh-210px),1000px)]';
 
   if (!musicXmlUrl) {
     if (sheetMusicPdfUrl) {

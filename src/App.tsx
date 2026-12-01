@@ -48,7 +48,9 @@ import {
   FileText,
   Scissors,
   Trash2,
-  ExternalLink
+  ExternalLink,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import { SAMPLE_SONGS, Song, MIDINote } from './data/sampleSongs';
 import { parseMIDIFile } from './utils/midiParser';
@@ -266,6 +268,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   subscribeToActiveKeys,
   trackRef,
   themeId,
+  isFullscreen = false,
 }: {
   keysLayout: PianoKeyInfo[];
   numWhiteKeys: number;
@@ -275,6 +278,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   subscribeToActiveKeys?: (cb: (keys: Set<number>) => void) => () => void;
   trackRef?: React.RefObject<HTMLDivElement | null>;
   themeId?: string;
+  isFullscreen?: boolean;
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
   const isDualColorTheme = themeId === 'emerald-cobalt';
@@ -285,7 +289,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   }, [subscribeToActiveKeys]);
 
   return (
-    <div className="player-keyboard relative w-full h-32 md:h-38 bg-[#0a0a0c] select-none touch-manipulation overflow-hidden border-b border-white/[0.05]">
+    <div
+      className={`player-keyboard relative w-full bg-[#0a0a0c] select-none touch-manipulation overflow-hidden border-b border-white/[0.05] shrink-0 ${
+        isFullscreen ? 'h-28 sm:h-36 md:h-44 lg:h-48' : 'h-32 md:h-38'
+      }`}
+    >
       <div ref={trackRef} className="relative h-full w-full flex will-change-transform">
         {/* White Keys */}
         {keysLayout.map((key) => {
@@ -820,6 +828,149 @@ export default function App() {
   const playerViewModeRef = useRef<'notes' | 'sheet-music'>(playerViewMode);
   playerViewModeRef.current = playerViewMode;
   const osmdCursorSyncRef = useRef<((timeMs: number) => void) | null>(null);
+  const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
+  const [isFullscreenControlsVisible, setIsFullscreenControlsVisible] = useState(false);
+  const [showFullscreenHint, setShowFullscreenHint] = useState(false);
+  const playerConsoleRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenHideTimerRef = useRef<number | null>(null);
+  const lastFullscreenOverlayShownAtRef = useRef<number>(0);
+
+  const clearFullscreenHideTimer = useCallback(() => {
+    if (fullscreenHideTimerRef.current !== null) {
+      window.clearTimeout(fullscreenHideTimerRef.current);
+      fullscreenHideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleFullscreenAutoHide = useCallback(() => {
+    clearFullscreenHideTimer();
+    if (!isPlayerFullscreen || !isPlaying || isMixerOpen) return;
+    fullscreenHideTimerRef.current = window.setTimeout(() => {
+      setIsFullscreenControlsVisible(false);
+      fullscreenHideTimerRef.current = null;
+    }, 3500);
+  }, [clearFullscreenHideTimer, isPlayerFullscreen, isPlaying, isMixerOpen]);
+
+  const bumpFullscreenOverlayTimer = useCallback(() => {
+    if (!isPlayerFullscreen) return;
+    scheduleFullscreenAutoHide();
+  }, [isPlayerFullscreen, scheduleFullscreenAutoHide]);
+
+  const handleFullscreenBoardTap = useCallback(() => {
+    if (!isPlayerFullscreen) return;
+    const now = Date.now();
+    if (!isFullscreenControlsVisible) {
+      lastFullscreenOverlayShownAtRef.current = now;
+      setIsFullscreenControlsVisible(true);
+      setShowFullscreenHint(false);
+    } else if (now - lastFullscreenOverlayShownAtRef.current > 350) {
+      clearFullscreenHideTimer();
+      setIsFullscreenControlsVisible(false);
+    }
+  }, [isPlayerFullscreen, isFullscreenControlsVisible, clearFullscreenHideTimer]);
+
+  const handleFullscreenBoardDoubleTap = useCallback(() => {
+    if (!isPlayerFullscreen) return;
+    lastFullscreenOverlayShownAtRef.current = Date.now();
+    setIsFullscreenControlsVisible(true);
+    setShowFullscreenHint(false);
+  }, [isPlayerFullscreen]);
+
+  const togglePlayerFullscreen = useCallback(async () => {
+    const next = !isPlayerFullscreen;
+    setIsPlayerFullscreen(next);
+    if (next) {
+      setIsFullscreenControlsVisible(false);
+      setShowFullscreenHint(true);
+    } else {
+      clearFullscreenHideTimer();
+      setIsFullscreenControlsVisible(false);
+      setShowFullscreenHint(false);
+    }
+    try {
+      const el = playerConsoleRef.current;
+      if (next) {
+        if (el && typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
+          await el.requestFullscreen();
+        }
+      } else {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          await document.exitFullscreen();
+        }
+      }
+    } catch {
+      // Browser or embedded iframe may block native requestFullscreen; fixed full-viewport theater overlay remains active.
+    }
+  }, [isPlayerFullscreen, clearFullscreenHideTimer]);
+
+  useEffect(() => {
+    if (activeTab !== 'player' && isPlayerFullscreen) {
+      setIsPlayerFullscreen(false);
+      setIsFullscreenControlsVisible(false);
+      setShowFullscreenHint(false);
+      clearFullscreenHideTimer();
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+  }, [activeTab, isPlayerFullscreen, clearFullscreenHideTimer]);
+
+  useEffect(() => {
+    if (!isPlayerFullscreen || !showFullscreenHint) return;
+    const hintTimer = window.setTimeout(() => {
+      setShowFullscreenHint(false);
+    }, 2400);
+    return () => window.clearTimeout(hintTimer);
+  }, [isPlayerFullscreen, showFullscreenHint]);
+
+  useEffect(() => {
+    if (isPlayerFullscreen && isFullscreenControlsVisible) {
+      scheduleFullscreenAutoHide();
+    } else {
+      clearFullscreenHideTimer();
+    }
+    return () => clearFullscreenHideTimer();
+  }, [isPlayerFullscreen, isFullscreenControlsVisible, isPlaying, isMixerOpen, scheduleFullscreenAutoHide, clearFullscreenHideTimer]);
+
+  useEffect(() => {
+    if (!isPlayerFullscreen) return;
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsPlayerFullscreen(false);
+        setIsFullscreenControlsVisible(false);
+        setShowFullscreenHint(false);
+      }
+    };
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setIsPlayerFullscreen(false);
+        setIsFullscreenControlsVisible(false);
+        setShowFullscreenHint(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleEsc);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleEsc);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    };
+  }, [isPlayerFullscreen]);
+
+  useEffect(() => {
+    shouldSnapCameraRef.current = true;
+    const rafId = requestAnimationFrame(() => {
+      renderTriggerRef.current?.();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlayerFullscreen]);
+
   useEffect(() => {
     if (playerViewMode === 'notes') {
       renderTriggerRef.current?.();
@@ -2008,7 +2159,7 @@ export default function App() {
       observer.disconnect();
       window.removeEventListener('error', errorHandler);
     };
-  }, [activeTab, selectedSongId, songs.length, playerViewMode]);
+  }, [activeTab, selectedSongId, songs.length, playerViewMode, isPlayerFullscreen]);
 
   // Main Single-Source-of-Truth Falling Notes Animation Canvas Loop (MIDI Player Engine)
   useEffect(() => {
@@ -4338,62 +4489,125 @@ export default function App() {
               </div>
 
               {/* Unified Digital Piano Console (Falling notes / Sheet Music + Keyboard + Integrated Controls) */}
-              <div className="rounded-lg border border-white/[0.07] overflow-hidden shadow-2xl bg-[#0c0c0e] flex flex-col">
+              <div
+                ref={playerConsoleRef}
+                className={
+                  isPlayerFullscreen
+                    ? 'player-console-fullscreen fixed inset-0 z-50 w-screen h-[100dvh] bg-[#08080a] flex flex-col overflow-hidden'
+                    : 'rounded-lg border border-white/[0.07] overflow-hidden shadow-2xl bg-[#0c0c0e] flex flex-col'
+                }
+              >
 
-                {/* View Mode Toggle Bar (Notes | Sheet Music) */}
-                <div className="flex items-center justify-between gap-2 px-4 py-2 bg-[#101015] border-b border-white/[0.06]">
-                  <div
-                    role="tablist"
-                    aria-label="Player display mode"
-                    className="inline-grid grid-cols-2 gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={playerViewMode === 'notes'}
-                      onClick={() => {
-                        setPlayerViewMode('notes');
-                      }}
-                      className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
-                        playerViewMode === 'notes'
-                          ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
-                          : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
+                {/* Top Chrome Overlay Wrapper (In-flow in standard view; auto-hiding floating overlay in Fullscreen) */}
+                <div
+                  onClick={isPlayerFullscreen ? (e) => e.stopPropagation() : undefined}
+                  onPointerDown={isPlayerFullscreen ? bumpFullscreenOverlayTimer : undefined}
+                  className={
+                    isPlayerFullscreen
+                      ? `absolute top-0 inset-x-0 z-30 bg-[#0d0d10]/90 backdrop-blur-md border-b border-white/[0.08] shadow-2xl transition-all duration-200 ${
+                          isFullscreenControlsVisible
+                            ? 'opacity-100 translate-y-0 pointer-events-auto'
+                            : 'opacity-0 -translate-y-2 pointer-events-none'
+                        }`
+                      : 'contents'
+                  }
+                >
+
+                {/* View Mode Toggle Bar (Notes | Sheet Music) + Fullscreen Toggle */}
+                <div className={`flex items-center justify-between gap-2 bg-[#101015]/95 border-b border-white/[0.06] shrink-0 ${isPlayerFullscreen ? 'px-3 sm:px-5 py-2' : 'px-4 py-2'}`}>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      role="tablist"
+                      aria-label="Player display mode"
+                      className="inline-grid grid-cols-2 gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full shrink-0"
                     >
-                      Notes
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={playerViewMode === 'sheet-music'}
-                      onClick={() => {
-                        setPlayerViewMode('sheet-music');
-                      }}
-                      className={`min-h-[36px] px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
-                        playerViewMode === 'sheet-music'
-                          ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
-                          : 'text-[#858076] hover:text-[#c9c4b9]'
-                      }`}
-                    >
-                      Sheet Music
-                    </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={playerViewMode === 'notes'}
+                        onClick={() => {
+                          setPlayerViewMode('notes');
+                        }}
+                        className={`min-h-[34px] px-3 sm:px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                          playerViewMode === 'notes'
+                            ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Notes
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={playerViewMode === 'sheet-music'}
+                        onClick={() => {
+                          setPlayerViewMode('sheet-music');
+                        }}
+                        className={`min-h-[34px] px-3 sm:px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                          playerViewMode === 'sheet-music'
+                            ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Sheet Music
+                      </button>
+                    </div>
+
+                    {isPlayerFullscreen && (
+                      <div className="hidden md:flex items-baseline gap-2 min-w-0">
+                        <span className="font-editorial text-lg text-[#f5f2ec] truncate max-w-[260px]">
+                          {activeSong.title}
+                        </span>
+                        {activeSong.composer && (
+                          <span className="text-xs text-[#858076] font-sans truncate max-w-[160px]">
+                            {activeSong.composer}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  {playerViewMode === 'sheet-music' && !activeSong.musicXmlUrl && activeSong.sheetMusicPdfUrl && (
-                    <a
-                      href={activeSong.sheetMusicPdfUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hidden sm:flex min-h-[36px] px-3 py-1.5 rounded-full bg-[#16161a] hover:bg-[#1e1e24] border border-[#c5a059]/35 text-[#d8ba7f] hover:text-[#f5f2ec] text-xs font-sans font-medium items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  <div className="flex items-center gap-2 shrink-0">
+                    {playerViewMode === 'sheet-music' && !activeSong.musicXmlUrl && activeSong.sheetMusicPdfUrl && (
+                      <a
+                        href={activeSong.sheetMusicPdfUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hidden sm:flex min-h-[34px] px-3 py-1.5 rounded-full bg-[#16161a] hover:bg-[#1e1e24] border border-[#c5a059]/35 text-[#d8ba7f] hover:text-[#f5f2ec] text-xs font-sans font-medium items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[#c5a059]" />
+                        <span>Open Sheet Music</span>
+                      </a>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={togglePlayerFullscreen}
+                      aria-label={isPlayerFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                      title={isPlayerFullscreen ? 'Exit Fullscreen (Esc)' : 'Fullscreen MIDI Player'}
+                      className={`min-h-[34px] px-3 py-1.5 rounded-full border text-xs font-sans font-medium flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                        isPlayerFullscreen
+                          ? 'bg-[#c5a059] hover:bg-[#d8ba7f] border-[#c5a059] text-[#09090b] font-semibold shadow-md'
+                          : 'bg-[#16161a] hover:bg-[#202028] border-white/[0.08] hover:border-[#c5a059]/40 text-[#ede8df]'
+                      }`}
                     >
-                      <ExternalLink className="w-3.5 h-3.5 text-[#c5a059]" />
-                      <span>Open Sheet Music</span>
-                    </a>
-                  )}
+                      {isPlayerFullscreen ? (
+                        <>
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          <span>Exit Fullscreen</span>
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="w-3.5 h-3.5 text-[#c5a059]" />
+                          <span className="hidden sm:inline">Fullscreen</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
                 
                 {/* 1. VISIBLE AUDIO PLAYHEAD TIMESTAMP BAR (Directly above falling-note canvas / sheet music) */}
-                <div className="player-statusbar flex flex-wrap items-center justify-between gap-2.5 px-4 py-2 bg-[#0d0d10] border-b border-white/[0.06] text-xs font-mono select-none">
+                <div className={`player-statusbar flex flex-wrap items-center justify-between gap-2.5 bg-[#0d0d10] border-b border-white/[0.06] text-xs font-mono select-none shrink-0 ${isPlayerFullscreen ? 'px-3 sm:px-5 py-1.5' : 'px-4 py-2'}`}>
                   <div className="flex flex-wrap items-center gap-2.5">
                     {/* Authoritative Audio Clock */}
                     <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#c5a059]/15 border border-[#c5a059]/30 text-[#f5f2ec] shadow-sm">
@@ -4465,13 +4679,24 @@ export default function App() {
                     </span>
                   </div>
                 </div>
+                </div>
 
                 {/* 2. Falling Notes Waterfall Canvas (kept mounted via CSS hidden so audio/RAF clock stays uninterrupted) */}
-                <div className={`player-canvas relative w-full bg-[#08080a] overflow-hidden ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}>
+                <div
+                  onClick={isPlayerFullscreen ? handleFullscreenBoardTap : undefined}
+                  onDoubleClick={isPlayerFullscreen ? handleFullscreenBoardDoubleTap : undefined}
+                  className={`player-canvas relative w-full bg-[#08080a] overflow-hidden ${isPlayerFullscreen ? 'cursor-pointer' : ''} ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}
+                >
                   <canvas 
                     ref={canvasRef} 
                     className="w-full h-full block will-change-transform"
                   />
+
+                  {isPlayerFullscreen && showFullscreenHint && !isFullscreenControlsVisible && (
+                    <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-black/75 border border-white/15 text-[11px] font-sans text-[#ede8df]/90 backdrop-blur-md whitespace-nowrap shadow-lg">
+                      Tap board for controls
+                    </div>
+                  )}
 
                   {/* Non-intrusive Error Toast if custom MIDI upload failed */}
                   {uploadError && (
@@ -4490,18 +4715,25 @@ export default function App() {
 
                 {/* 2b. Sheet Music Viewer (OSMD MusicXML renderer synced to master playback clock) */}
                 {playerViewMode === 'sheet-music' && (
-                  <SheetMusicViewer
-                    songTitle={activeSong.title}
-                    musicXmlUrl={activeSong.musicXmlUrl}
-                    sheetMusicPdfUrl={activeSong.sheetMusicPdfUrl}
-                    fallbackBpm={activeSong.bpm}
-                    currentTimeMsRef={currentTimeMsRef}
-                    cursorSyncCallbackRef={osmdCursorSyncRef}
-                  />
+                  <div
+                    onClick={isPlayerFullscreen && !isFullscreenControlsVisible ? handleFullscreenBoardTap : undefined}
+                    onDoubleClick={isPlayerFullscreen ? handleFullscreenBoardDoubleTap : undefined}
+                    className={isPlayerFullscreen ? 'flex-1 min-h-0 flex flex-col' : 'contents'}
+                  >
+                    <SheetMusicViewer
+                      songTitle={activeSong.title}
+                      musicXmlUrl={activeSong.musicXmlUrl}
+                      sheetMusicPdfUrl={activeSong.sheetMusicPdfUrl}
+                      fallbackBpm={activeSong.bpm}
+                      currentTimeMsRef={currentTimeMsRef}
+                      cursorSyncCallbackRef={osmdCursorSyncRef}
+                      isFullscreen={isPlayerFullscreen}
+                    />
+                  </div>
                 )}
 
                 {/* Quick Diagnostics & Sound Test Bar */}
-                {isDebugMode && (
+                {isDebugMode && !isPlayerFullscreen && (
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#121217] border-t border-b border-white/[0.08] text-[11px] font-sans">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -4542,18 +4774,20 @@ export default function App() {
                 {/* Keyboard Upper Guide Separator & Realistic Concert Piano Keyboard (Notes view only so Sheet Music has full unobstructed vertical space) */}
                 {playerViewMode !== 'sheet-music' && (
                   <>
-                    <div className="player-keyhint flex justify-between items-center px-3 py-1.5 bg-[#0e0e12] border-b border-white/[0.05] text-[#787369] text-[11px] font-sans">
-                      <div className="flex items-center gap-1.5">
-                        <Keyboard className="w-3.5 h-3.5 text-[#c5a059]" />
-                        <span>Click keys or play home row [A S D F G H J K L]</span>
+                    {!isPlayerFullscreen && (
+                      <div className="player-keyhint flex justify-between items-center px-3 py-1.5 bg-[#0e0e12] border-b border-white/[0.05] text-[#787369] text-[11px] font-sans">
+                        <div className="flex items-center gap-1.5">
+                          <Keyboard className="w-3.5 h-3.5 text-[#c5a059]" />
+                          <span>Click keys or play home row [A S D F G H J K L]</span>
+                        </div>
+                        <button 
+                          onClick={() => setShowNoteLabels(!showNoteLabels)}
+                          className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                        >
+                          {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
+                        </button>
                       </div>
-                      <button 
-                        onClick={() => setShowNoteLabels(!showNoteLabels)}
-                        className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                      >
-                        {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
-                      </button>
-                    </div>
+                    )}
 
                     {/* 3. Realistic Concert Piano Keyboard */}
                     <PianoKeyboard
@@ -4565,14 +4799,28 @@ export default function App() {
                       subscribeToActiveKeys={subscribeToActiveKeys}
                       trackRef={keyboardTrackRef}
                       themeId={activeTheme.id}
+                      isFullscreen={isPlayerFullscreen}
                     />
                   </>
                 )}
 
-                {/* 4. Integrated Focused Player Controls Deck */}
-                <div className="bg-[#0e0e12] p-3.5 flex flex-col gap-3">
+                {/* 4. Integrated Focused Player Controls Deck (In-flow in standard view; auto-hiding floating overlay in Fullscreen) */}
+                <div
+                  onClick={isPlayerFullscreen ? (e) => e.stopPropagation() : undefined}
+                  onPointerDown={isPlayerFullscreen ? bumpFullscreenOverlayTimer : undefined}
+                  className={
+                    isPlayerFullscreen
+                      ? `absolute bottom-0 inset-x-0 z-30 bg-[#0e0e12]/92 backdrop-blur-md border-t border-white/[0.1] shadow-2xl max-h-[65dvh] overflow-y-auto px-3 sm:px-5 py-2.5 flex flex-col gap-2 transition-all duration-200 ${
+                          isFullscreenControlsVisible
+                            ? 'opacity-100 translate-y-0 pointer-events-auto'
+                            : 'opacity-0 translate-y-2 pointer-events-none'
+                        }`
+                      : 'bg-[#0e0e12] p-3.5 flex flex-col gap-3'
+                  }
+                >
                   
-                  {/* 2. Quick-Controls Row: Key/Transpose & Tempo Steppers */}
+                  {/* 2. Quick-Controls Row: Key/Transpose & Tempo Steppers (Full deck in standard mode; slim inline controls in fullscreen) */}
+                  {!isPlayerFullscreen && (
                   <div className="grid grid-cols-2 gap-2 sm:gap-3 p-2 sm:p-2.5 rounded-lg bg-[#141419] border border-white/[0.07]">
                     
                     {/* Key / Transpose Stepper Group */}
@@ -4689,6 +4937,7 @@ export default function App() {
                     </div>
 
                   </div>
+                  )}
 
                   {/* Timeline Scrubber with Event Tick Markers */}
                   <div className="flex flex-col gap-1.5">
@@ -4788,8 +5037,8 @@ export default function App() {
                   {/* Transport Buttons, A/B Deck & Volume */}
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     
-                    {/* Left: Playback Actions */}
-                    <div className="flex items-center gap-2.5">
+                    {/* Left: Playback Actions + Compact Fullscreen Pitch/Tempo */}
+                    <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
                       <button
                         onClick={handlePlayPause}
                         disabled={!isPlaying && (isLoadingSamples || isPreparingPlayback)}
@@ -4816,6 +5065,70 @@ export default function App() {
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                       </button>
+
+                      {isPlayerFullscreen && (
+                        <>
+                          {/* Compact Inline Key Stepper */}
+                          <div className="flex items-center bg-[#16161a] border border-white/[0.08] rounded-full overflow-hidden h-8 text-[11px] font-sans">
+                            <button
+                              type="button"
+                              onClick={() => handleTransposeChange(-1)}
+                              disabled={transpose <= -12}
+                              className="px-2 h-full hover:bg-white/[0.06] text-[#ede8df] disabled:opacity-30 cursor-pointer"
+                              aria-label="Lower key by 1 semitone"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { if (transpose !== 0) handleTransposeSet(0); }}
+                              className="px-1.5 text-[#c9c4b9] font-tabular cursor-pointer"
+                              title="Key transposition (click to reset)"
+                            >
+                              Key {transpose === 0 ? '0' : `${transpose > 0 ? '+' : ''}${transpose}`}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleTransposeChange(1)}
+                              disabled={transpose >= 12}
+                              className="px-2 h-full hover:bg-white/[0.06] text-[#ede8df] disabled:opacity-30 cursor-pointer"
+                              aria-label="Raise key by 1 semitone"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+
+                          {/* Compact Inline Tempo Stepper */}
+                          <div className="flex items-center bg-[#16161a] border border-white/[0.08] rounded-full overflow-hidden h-8 text-[11px] font-sans">
+                            <button
+                              type="button"
+                              onClick={() => setTempoScale(prev => Math.max(0.4, Math.round((prev - 0.05) * 100) / 100))}
+                              disabled={tempoScale <= 0.4}
+                              className="px-2 h-full hover:bg-white/[0.06] text-[#ede8df] disabled:opacity-30 cursor-pointer"
+                              aria-label="Slow down tempo by 5%"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { if (Math.round(tempoScale * 100) !== 100) setTempoScale(1.0); }}
+                              className="px-1.5 text-[#c9c4b9] font-tabular cursor-pointer"
+                              title="Playback tempo (click to reset to 100%)"
+                            >
+                              {Math.round(tempoScale * 100)}%
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setTempoScale(prev => Math.min(2.0, Math.round((prev + 0.05) * 100) / 100))}
+                              disabled={tempoScale >= 2.0}
+                              className="px-2 h-full hover:bg-white/[0.06] text-[#ede8df] disabled:opacity-30 cursor-pointer"
+                              aria-label="Speed up tempo by 5%"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     {/* Center: Looping Controls */}
@@ -4876,8 +5189,17 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Right: Collapsed Mixer Trigger */}
-                    <div className="flex items-center">
+                    {/* Right: Collapsed Mixer Trigger (+ Labels toggle in Fullscreen) */}
+                    <div className="flex items-center gap-2">
+                      {isPlayerFullscreen && (
+                        <button
+                          type="button"
+                          onClick={() => setShowNoteLabels(prev => !prev)}
+                          className="min-h-[36px] px-2.5 rounded-full border border-white/[0.08] bg-[#16161a] hover:bg-[#202028] text-[11px] font-sans text-[#a8a398] hover:text-[#f5f2ec] transition-colors cursor-pointer"
+                        >
+                          {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setIsMixerOpen(prev => !prev)}
@@ -5019,6 +5341,7 @@ export default function App() {
                   )}
 
                   {/* 5. STEP INSPECTION COLLAPSIBLE SECTION */}
+                  {!isPlayerFullscreen && (
                   <div className="pt-2 border-t border-white/[0.05] text-xs font-sans">
                     <button
                       type="button"
@@ -5093,6 +5416,7 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                  )}
 
                 </div>
 

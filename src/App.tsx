@@ -50,7 +50,9 @@ import {
   Trash2,
   ExternalLink,
   Maximize2,
-  Minimize2
+  Minimize2,
+  RectangleHorizontal,
+  RectangleVertical
 } from 'lucide-react';
 import { SAMPLE_SONGS, Song, MIDINote } from './data/sampleSongs';
 import { parseMIDIFile } from './utils/midiParser';
@@ -269,6 +271,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   trackRef,
   themeId,
   isFullscreen = false,
+  isHorizontal = false,
 }: {
   keysLayout: PianoKeyInfo[];
   numWhiteKeys: number;
@@ -279,6 +282,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   trackRef?: React.RefObject<HTMLDivElement | null>;
   themeId?: string;
   isFullscreen?: boolean;
+  isHorizontal?: boolean;
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
   const isDualColorTheme = themeId === 'emerald-cobalt';
@@ -291,7 +295,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   return (
     <div
       className={`player-keyboard relative w-full bg-[#0a0a0c] select-none touch-manipulation overflow-hidden border-b border-white/[0.05] shrink-0 ${
-        isFullscreen ? 'h-28 sm:h-36 md:h-44 lg:h-48' : 'h-32 md:h-38'
+        isFullscreen
+          ? isHorizontal
+            ? 'h-[clamp(86px,27%,156px)]'
+            : 'h-[clamp(96px,24%,176px)]'
+          : 'h-32 md:h-38'
       }`}
     >
       <div ref={trackRef} className="relative h-full w-full flex will-change-transform">
@@ -829,11 +837,49 @@ export default function App() {
   playerViewModeRef.current = playerViewMode;
   const osmdCursorSyncRef = useRef<((timeMs: number) => void) | null>(null);
   const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
+  const [isPlayerHorizontal, setIsPlayerHorizontal] = useState(false);
+  const [isViewportPortrait, setIsViewportPortrait] = useState(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
   const [isFullscreenControlsVisible, setIsFullscreenControlsVisible] = useState(false);
   const [showFullscreenHint, setShowFullscreenHint] = useState(false);
   const playerConsoleRef = useRef<HTMLDivElement | null>(null);
   const fullscreenHideTimerRef = useRef<number | null>(null);
   const lastFullscreenOverlayShownAtRef = useRef<number>(0);
+
+  const isCssRotatedLandscape = isPlayerFullscreen && isPlayerHorizontal && isViewportPortrait;
+
+  useEffect(() => {
+    const updateOrientation = () => {
+      setIsViewportPortrait(window.innerHeight > window.innerWidth);
+    };
+    window.addEventListener('resize', updateOrientation);
+    window.addEventListener('orientationchange', updateOrientation);
+    return () => {
+      window.removeEventListener('resize', updateOrientation);
+      window.removeEventListener('orientationchange', updateOrientation);
+    };
+  }, []);
+
+  const unlockScreenOrientation = useCallback(() => {
+    try {
+      const orientationApi = screen?.orientation as { unlock?: () => void } | undefined;
+      orientationApi?.unlock?.();
+    } catch {
+      // Ignore unsupported orientation unlock
+    }
+  }, []);
+
+  const tryLockLandscapeOrientation = useCallback(async () => {
+    try {
+      const orientationApi = screen?.orientation as { lock?: (orientation: string) => Promise<void> } | undefined;
+      if (orientationApi && typeof orientationApi.lock === 'function') {
+        await orientationApi.lock('landscape');
+      }
+    } catch {
+      // iOS & non-fullscreen or embedded frames ignore lock(); CSS 90deg horizontal rotation takes over seamlessly.
+    }
+  }, []);
 
   const clearFullscreenHideTimer = useCallback(() => {
     if (fullscreenHideTimerRef.current !== null) {
@@ -884,8 +930,10 @@ export default function App() {
       setShowFullscreenHint(true);
     } else {
       clearFullscreenHideTimer();
+      setIsPlayerHorizontal(false);
       setIsFullscreenControlsVisible(false);
       setShowFullscreenHint(false);
+      unlockScreenOrientation();
     }
     try {
       const el = playerConsoleRef.current;
@@ -901,19 +949,48 @@ export default function App() {
     } catch {
       // Browser or embedded iframe may block native requestFullscreen; fixed full-viewport theater overlay remains active.
     }
-  }, [isPlayerFullscreen, clearFullscreenHideTimer]);
+  }, [isPlayerFullscreen, clearFullscreenHideTimer, unlockScreenOrientation]);
+
+  const togglePlayerHorizontal = useCallback(async () => {
+    if (!isPlayerFullscreen) {
+      setIsPlayerFullscreen(true);
+      setIsPlayerHorizontal(true);
+      setIsFullscreenControlsVisible(false);
+      setShowFullscreenHint(true);
+      try {
+        const el = playerConsoleRef.current;
+        if (el && typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
+          await el.requestFullscreen();
+        }
+      } catch {
+        // Fallback to fixed viewport
+      }
+      await tryLockLandscapeOrientation();
+      return;
+    }
+
+    const nextHorizontal = !isPlayerHorizontal;
+    setIsPlayerHorizontal(nextHorizontal);
+    if (nextHorizontal) {
+      await tryLockLandscapeOrientation();
+    } else {
+      unlockScreenOrientation();
+    }
+  }, [isPlayerFullscreen, isPlayerHorizontal, tryLockLandscapeOrientation, unlockScreenOrientation]);
 
   useEffect(() => {
     if (activeTab !== 'player' && isPlayerFullscreen) {
       setIsPlayerFullscreen(false);
+      setIsPlayerHorizontal(false);
       setIsFullscreenControlsVisible(false);
       setShowFullscreenHint(false);
       clearFullscreenHideTimer();
+      unlockScreenOrientation();
       if (typeof document !== 'undefined' && document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
       }
     }
-  }, [activeTab, isPlayerFullscreen, clearFullscreenHideTimer]);
+  }, [activeTab, isPlayerFullscreen, clearFullscreenHideTimer, unlockScreenOrientation]);
 
   useEffect(() => {
     if (!isPlayerFullscreen || !showFullscreenHint) return;
@@ -941,15 +1018,19 @@ export default function App() {
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsPlayerFullscreen(false);
+        setIsPlayerHorizontal(false);
         setIsFullscreenControlsVisible(false);
         setShowFullscreenHint(false);
+        unlockScreenOrientation();
       }
     };
     const handleFullscreenChange = () => {
       if (!document.fullscreenElement) {
         setIsPlayerFullscreen(false);
+        setIsPlayerHorizontal(false);
         setIsFullscreenControlsVisible(false);
         setShowFullscreenHint(false);
+        unlockScreenOrientation();
       }
     };
 
@@ -961,7 +1042,7 @@ export default function App() {
       window.removeEventListener('keydown', handleEsc);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
     };
-  }, [isPlayerFullscreen]);
+  }, [isPlayerFullscreen, unlockScreenOrientation]);
 
   useEffect(() => {
     shouldSnapCameraRef.current = true;
@@ -969,7 +1050,7 @@ export default function App() {
       renderTriggerRef.current?.();
     });
     return () => cancelAnimationFrame(rafId);
-  }, [isPlayerFullscreen]);
+  }, [isPlayerFullscreen, isPlayerHorizontal, isViewportPortrait]);
 
   useEffect(() => {
     if (playerViewMode === 'notes') {
@@ -2131,8 +2212,7 @@ export default function App() {
       }
     };
 
-    const initialRect = canvas.getBoundingClientRect();
-    updateDimensions(initialRect.width, initialRect.height);
+    updateDimensions(canvas.clientWidth, canvas.clientHeight);
 
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -2159,7 +2239,7 @@ export default function App() {
       observer.disconnect();
       window.removeEventListener('error', errorHandler);
     };
-  }, [activeTab, selectedSongId, songs.length, playerViewMode, isPlayerFullscreen]);
+  }, [activeTab, selectedSongId, songs.length, playerViewMode, isPlayerFullscreen, isPlayerHorizontal, isViewportPortrait]);
 
   // Main Single-Source-of-Truth Falling Notes Animation Canvas Loop (MIDI Player Engine)
   useEffect(() => {
@@ -2312,8 +2392,8 @@ export default function App() {
         let targetSpanCols = numWhiteKeys;
 
         if (keyboardRange === 'smart' && activeNotes.length > 0 && numWhiteKeys > 0) {
-          const isNarrowViewport =
-            typeof window !== 'undefined' ? window.innerWidth < 768 : canvas.width / dpr < 640;
+          const canvasCssWidth = clientW > 0 ? clientW : canvas.width / dpr;
+          const isNarrowViewport = canvasCssWidth < 640;
           const minReadableCols = Math.min(numWhiteKeys, isNarrowViewport ? 11 : 16);
 
           let winMinWhite = Infinity;
@@ -4493,7 +4573,9 @@ export default function App() {
                 ref={playerConsoleRef}
                 className={
                   isPlayerFullscreen
-                    ? 'player-console-fullscreen fixed inset-0 z-50 w-screen h-[100dvh] bg-[#08080a] flex flex-col overflow-hidden'
+                    ? isCssRotatedLandscape
+                      ? 'player-console-fullscreen player-console-landscape z-50 bg-[#08080a] flex flex-col overflow-hidden'
+                      : 'player-console-fullscreen fixed inset-0 z-50 w-screen h-[100dvh] bg-[#08080a] flex flex-col overflow-hidden'
                     : 'rounded-lg border border-white/[0.07] overflow-hidden shadow-2xl bg-[#0c0c0e] flex flex-col'
                 }
               >
@@ -4513,7 +4595,7 @@ export default function App() {
                   }
                 >
 
-                {/* View Mode Toggle Bar (Notes | Sheet Music) + Fullscreen Toggle */}
+                {/* View Mode Toggle Bar (Notes | Sheet Music) + Horizontal & Fullscreen Toggles */}
                 <div className={`flex items-center justify-between gap-2 bg-[#101015]/95 border-b border-white/[0.06] shrink-0 ${isPlayerFullscreen ? 'px-3 sm:px-5 py-2' : 'px-4 py-2'}`}>
                   <div className="flex items-center gap-3 min-w-0">
                     <div
@@ -4567,7 +4649,7 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                     {playerViewMode === 'sheet-music' && !activeSong.musicXmlUrl && activeSong.sheetMusicPdfUrl && (
                       <a
                         href={activeSong.sheetMusicPdfUrl}
@@ -4582,10 +4664,28 @@ export default function App() {
 
                     <button
                       type="button"
+                      onClick={togglePlayerHorizontal}
+                      aria-label={isPlayerFullscreen && isPlayerHorizontal ? 'Switch to Vertical View' : 'Horizontal Mode'}
+                      title={isPlayerFullscreen && isPlayerHorizontal ? 'Vertical View' : 'Horizontal Mode'}
+                      className={`min-h-[34px] min-w-[36px] px-2.5 py-1.5 rounded-full border flex items-center justify-center transition-all cursor-pointer shrink-0 ${
+                        isPlayerFullscreen && isPlayerHorizontal
+                          ? 'bg-[#c5a059]/20 hover:bg-[#c5a059]/30 border-[#c5a059]/60 text-[#f5e4bb]'
+                          : 'bg-[#16161a] hover:bg-[#202028] border-white/[0.08] hover:border-[#c5a059]/40 text-[#ede8df]'
+                      }`}
+                    >
+                      {isPlayerFullscreen && isPlayerHorizontal ? (
+                        <RectangleVertical className="w-4 h-4 text-[#c5a059]" />
+                      ) : (
+                        <RectangleHorizontal className="w-4 h-4 text-[#c5a059]" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={togglePlayerFullscreen}
                       aria-label={isPlayerFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
                       title={isPlayerFullscreen ? 'Exit Fullscreen (Esc)' : 'Fullscreen MIDI Player'}
-                      className={`min-h-[34px] px-3 py-1.5 rounded-full border text-xs font-sans font-medium flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`min-h-[34px] px-2.5 sm:px-3 py-1.5 rounded-full border text-xs font-sans font-medium flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                         isPlayerFullscreen
                           ? 'bg-[#c5a059] hover:bg-[#d8ba7f] border-[#c5a059] text-[#09090b] font-semibold shadow-md'
                           : 'bg-[#16161a] hover:bg-[#202028] border-white/[0.08] hover:border-[#c5a059]/40 text-[#ede8df]'
@@ -4593,12 +4693,13 @@ export default function App() {
                     >
                       {isPlayerFullscreen ? (
                         <>
-                          <Minimize2 className="w-3.5 h-3.5" />
-                          <span>Exit Fullscreen</span>
+                          <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="sm:hidden">Exit</span>
+                          <span className="hidden sm:inline">Exit Fullscreen</span>
                         </>
                       ) : (
                         <>
-                          <Maximize2 className="w-3.5 h-3.5 text-[#c5a059]" />
+                          <Maximize2 className="w-3.5 h-3.5 text-[#c5a059] shrink-0" />
                           <span className="hidden sm:inline">Fullscreen</span>
                         </>
                       )}
@@ -4800,6 +4901,7 @@ export default function App() {
                       trackRef={keyboardTrackRef}
                       themeId={activeTheme.id}
                       isFullscreen={isPlayerFullscreen}
+                      isHorizontal={isPlayerHorizontal || !isViewportPortrait}
                     />
                   </>
                 )}

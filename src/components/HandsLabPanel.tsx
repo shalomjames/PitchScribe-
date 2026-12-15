@@ -3,12 +3,10 @@ import { BENCHMARK_SEQUENCES } from '../hands/reference/benchmarks';
 import type { BenchmarkSequence } from '../hands/reference/types';
 import type { HandSize } from '../hands/spec';
 import type { FingeringEngineMode } from '../hands/handthesiaAdapter';
-import type { HandsEngineMode, HandsLabMetrics } from './PianoHandsOverlay';
+import type { HandsLabMetrics } from './PianoHandsOverlay';
 
 export interface HandsLabPanelProps {
   isOpen: boolean;
-  engineMode: HandsEngineMode;
-  onEngineModeChange: (mode: HandsEngineMode) => void;
   fingeringEngine: FingeringEngineMode;
   onFingeringEngineChange: (engine: FingeringEngineMode) => void;
   handSize: HandSize;
@@ -26,8 +24,6 @@ const TEMPO_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5] as const;
 
 export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
   isOpen,
-  engineMode,
-  onEngineModeChange,
   fingeringEngine,
   onFingeringEngineChange,
   handSize,
@@ -45,37 +41,8 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
   return (
     <div className="bg-[#0f1015] border-t border-b border-white/[0.08] px-3 sm:px-4 py-3 text-xs font-sans text-[#ede8df]">
       <div className="flex flex-col gap-3">
-        {/* Top Controls Row: Engine, Fingering, Hand Size, Tempo, Markers */}
+        {/* Top Controls Row: Fingering, Hand Size, Tempo, Markers */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {/* Rig Engine */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] uppercase tracking-wider text-[#858076] whitespace-nowrap">
-              Hands
-            </span>
-            <div className="inline-flex border border-white/[0.1] rounded overflow-hidden bg-[#16171d]">
-              {(
-                [
-                  ['mhr-etude', 'MHR + Etude'],
-                  ['legacy', 'Legacy GLB'],
-                  ['side-by-side', 'Compare'],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onEngineModeChange(id)}
-                  className={`px-2.5 py-1 text-[11px] whitespace-nowrap cursor-pointer transition-colors ${
-                    engineMode === id
-                      ? 'bg-[#c5a059] text-[#09090b] font-semibold'
-                      : 'text-[#b5b0a6] hover:text-[#f5f2ec] hover:bg-white/[0.04]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
           {/* Fingering Planner */}
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] uppercase tracking-wider text-[#858076] whitespace-nowrap">
@@ -199,16 +166,6 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
               <span className="text-[#f5f2ec] font-medium">{metrics.fps} fps</span>
             </div>
             <div className="flex flex-col">
-              <span className="text-[#787369] text-[10px] uppercase">Worker Bake</span>
-              <span className="text-[#f5f2ec] font-medium">
-                {metrics.bakeDone}/{metrics.bakeTotal || 0} chunks
-              </span>
-            </div>
-            <div className="flex flex-col">
-              <span className="text-[#787369] text-[10px] uppercase">Pose Buffer</span>
-              <span className="text-[#f5f2ec] font-medium">{metrics.bufferMemoryKb} KB</span>
-            </div>
-            <div className="flex flex-col">
               <span className="text-[#787369] text-[10px] uppercase">Tip Miss Max</span>
               <span
                 className={`font-medium ${
@@ -229,9 +186,21 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
               </span>
             </div>
             <div className="flex flex-col">
-              <span className="text-[#787369] text-[10px] uppercase">Split L / R</span>
+              <span className="text-[#787369] text-[10px] uppercase">Notes L / R</span>
               <span className="text-[#f5f2ec] font-medium">
                 {metrics.summary.leftNotes} / {metrics.summary.rightNotes}
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[#787369] text-[10px] uppercase">Chords L / R</span>
+              <span className="text-[#f5f2ec] font-medium">
+                {metrics.summary.leftChords} / {metrics.summary.rightChords}
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[#787369] text-[10px] uppercase">Trills / Span</span>
+              <span className="text-[#f5f2ec] font-medium">
+                {metrics.summary.trills} · {metrics.handSize}
               </span>
             </div>
           </div>

@@ -94,7 +94,7 @@ import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
-import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
+import { PianoHandsOverlay, type HandsLabMetrics } from './components/PianoHandsOverlay';
 import { HandsLabPanel } from './components/HandsLabPanel';
 import { LiveSheetMusicStrip } from './components/LiveSheetMusicStrip';
 import type { FingeringEngineMode } from './hands/handthesiaAdapter';
@@ -718,7 +718,6 @@ export default function App() {
   const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
   const [showNoteLabels, setShowNoteLabels] = useState(true);
   const [showHandTargetMarkers, setShowHandTargetMarkers] = useState(false);
-  const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
   const [handsFingeringEngine, setHandsFingeringEngine] = useState<FingeringEngineMode>('handthesia');
   const [handSize, setHandSize] = useState<HandSize>('medium');
   const [isHandsLabOpen, setIsHandsLabOpen] = useState(false);
@@ -5134,7 +5133,6 @@ export default function App() {
                             isPlaying={isPlaying}
                             showTargetMarkers={showHandTargetMarkers}
                             subscribeToActiveKeys={subscribeToActiveKeys}
-                            engineMode={handsEngineMode}
                             fingeringEngine={handsFingeringEngine}
                             handSize={handSize}
                             tempoScale={tempoScale}
@@ -5163,8 +5161,6 @@ export default function App() {
                     {playerViewMode === 'hands-score' && !isPlayerFullscreen && (
                       <HandsLabPanel
                         isOpen={isHandsLabOpen}
-                        engineMode={handsEngineMode}
-                        onEngineModeChange={setHandsEngineMode}
                         fingeringEngine={handsFingeringEngine}
                         onFingeringEngineChange={setHandsFingeringEngine}
                         handSize={handSize}

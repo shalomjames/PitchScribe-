@@ -1,46 +1,59 @@
-# PitchScribe Realistic 3D Piano Hand Animation System
+# PitchScribe 3D Piano Hands
 
 ## Overview
-PitchScribe combines four modular subsystems to render anatomically accurate, musically intelligent piano hands synchronized with hardware DAC audio playback:
+The **Hands & Score** player view renders two rigged 3D hands over the concert-piano keyboard so learners can see both the fingering and the hand posture while a piece plays.
 
-1. **Meta Momentum Human Rig (MHR)** (`public/models/hand_mhr_L.glb`, `public/models/hand_mhr_R.glb`, `Apache-2.0`)
-   - High-resolution hand + forearm meshes (**11,984 vertices / 22,568 triangles** per hand, **731 KB** each after draco-free optimization via `scripts/optimize-mhr-hands.mjs` and `tools/build-hands-mhr.py`).
-   - 20-bone anatomical hierarchy per hand:
-     - Arm/Wrist: `forearm` -> `forearm_twist` -> `wrist_twist` -> `wrist`
-     - Thumb: `thumb_cmc` -> `thumb_mcp` -> `thumb_ip`
-     - Index / Middle / Ring / Pinky: `{finger}_prox` -> `{finger}_midd` -> `{finger}_dist` (plus `pinky_meta` palmar cupping bone)
-   - Rendered with PitchScribe's 3-step `MeshToonMaterial` ramp and skinned inverted-hull outline (`src/hands/rig.ts`).
+The system is built from these pieces:
 
-2. **Étude Motion & Kinematics Engine** (`src/hands/*`, `MIT-0`)
-   - **Anatomical Sizing (`spec.ts`, `rig.ts`, `profile.ts`)**: Greiner (1991) hand span calibration (`small`, `medium`, `large`) measuring tip pads, reach envelopes, and key heights directly from the rigged MHR mesh.
-   - **Analytical + WASM SIMD Chain IK (`chain.ts`, `kernel.ts`, `kernel.wasm`)**: Closed-loop thumb CMC Crisco roll, log-sum-exp fingertip pad contact support, and finger flexion limits.
-   - **7-DOF Arm & Palm Arch IK (`arm.ts`, `ik.ts`, `clearance.ts`)**: 2-bone elbow-shoulder wrist placement, wrist flexion/deviation clamping, palm-arch cupping for octaves/wide chords, and unplayed-key body clearance checks.
-   - **Minimum-Jerk Motion & Pose Solver (`motion.ts`, `pose.ts`)**: Anticipation reaches, attack/hold/release envelopes, thumb-under scale crossing, wrist rotation/elevation transitions, Furuya (2011) inter-finger enslaving, and relaxed hover postures.
-   - **Web Worker Bake Pipeline (`bake.ts`, `bakeCache.ts`, `bake.worker.ts`, `bakePool.ts`)**: Pre-bakes 60 FPS pose chunks off the main thread with delta-compressed OPFS persistence and progressive quick-pose fallback while chunks stream in.
+1. **Rigged Hand Models** (`public/models/hand_L.glb`, `public/models/hand_R.glb`)
+   - Two skinned hand + forearm meshes, each with a 21-bone hierarchy:
+     `Wrist` + `Thumb`, `Index`, `Middle`, `Ring`, `Pinky` (`_1 → _2 → _3 → _Tip`).
+   - Loaded by `src/lib/handRig.ts` with a 3-step toon material ramp and a skinned inverted-hull outline.
 
-3. **Hand-thesia Musical Intelligence** (`src/lib/handthesia/*`, `src/hands/handthesiaAdapter.ts`, `MIT`)
-   - Splits MIDI tracks into Left/Right hands (`splitHands`), detects scales/arpeggios/trills/chords (`groupNotes`, `findTrills`, `detectFigures`), and solves musical fingering (`fingerHand`).
-   - Integrated into Étude via `adaptMidiToPerformanceInput`, with selectable `'handthesia'` (musical idiom-aware) or `'etude'` (pure Viterbi) modes in Hands Lab.
+2. **Per-Finger IK & Wrist Motion** (`src/lib/handRig.ts`)
+   - Closed-form + damped Gauss-Newton fingertip IK with joint limits
+     (±15° knuckle splay, 0–85° MCP curl, 0–100° PIP curl, 0.65× DIP coupling).
+   - Critically damped wrist spring motion with look-ahead, thumb-under / cross-over
+     handling, wide-chord cupping, and two-hand crossing elevation.
+   - Zero-allocation per-frame stepping driven by `synchronizedPlayer`'s audio clock.
 
-4. **PitchScribe Synchronization & Overlay** (`src/components/PianoHandsOverlay.tsx`, `src/components/HandsLabPanel.tsx`)
-   - **Audio Clock**: Driven by `synchronizedPlayer.getCurrentTimelineSec()` during playback and `currentTimeMsRef` when paused/scrubbing.
-   - **Tempo & Transpose**: `tempoScale` (`0.5x–1.5x`) adjusts biomechanical attack/release parameters without drifting from the score clock; `activeNotes` already carries user transposition (`transpose: 0` in adapter to prevent double-transposition).
-   - **Isotropic Alignment**: Uniform `1 / KEYS.whitePitch` calibration anchored to `BLACK_FRONT` (`0.62 * keyLenZ`) and Middle C (`c4Col`).
-   - **Fallback & Comparison**: Legacy GLB rigs (`public/models/hand_L.glb`, `hand_R.glb`) remain available via `'legacy'` and translucent `'side-by-side'` comparison modes.
+3. **Fingering Planners**
+   - **Hand-thesia** (`src/lib/handthesia/*`, used by `buildHandFingeringSchedule` in
+     `src/lib/pianoFingering.ts`): beam-search left/right hand splitting and musical
+     figure-aware fingering (scales, arpeggios, trills, chords).
+   - **Etude alternative** (`src/hands/etudeFingering.ts`): lightweight reach-cost
+     planner for comparing an alternative fingering in the Hands Lab.
+   - Hand-span presets (`small`, `medium`, `large`) live in `src/hands/spec.ts` and
+     scale the rig root around the wrist anchor.
 
----
-
-## Reference Library & Offline Landmark Extraction
-- `src/hands/reference/benchmarks.ts` provides **7 interactive benchmarks** (`2-Oct C Scale`, `C Arpeggio`, `I-IV-V7-I`, `Wide Octaves`, `Minuet in G`, `Fast 2-Hand`, `Trills/Chromatic`) and **12 technique studies** covering all 12 categories (`scales`, `arpeggios`, `chords`, `progressions`, `octaves`, `trills`, `fast-passages`, `thumb-crossings`, `jumps`, `legato`, `staccato`, `two-hand`).
-- `scripts/extract_mediapipe_landmarks.py` allows offline extraction of normalized 21-landmark pianist reference frames from performance videos paired with MIDI using MediaPipe Hands (`Apache-2.0`).
-
----
+4. **Overlay & Hands Lab UI**
+   - `src/components/PianoHandsOverlay.tsx`: React Three Fiber canvas, hand GLB loading,
+     schedule dispatch, fingertip target markers, and throttled diagnostics
+     (render rate, max tip miss, key penetration, L/R note & chord counts).
+   - `src/components/HandsLabPanel.tsx`: fingering engine, span, tempo, target-marker
+     toggles, seven built-in benchmark passages, and live diagnostics.
+   - `src/hands/reference/benchmarks.ts`: seven practice passages covering all twelve
+     technique categories (`scales`, `arpeggios`, `chords`, `progressions`, `octaves`,
+     `trills`, `fast-passages`, `thumb-crossings`, `jumps`, `legato`, `staccato`,
+     `two-hand`).
+   - `src/hands/handthesiaAdapter.ts`: score normalization and musical-figure summary.
 
 ## Running Verification
 ```bash
 npx tsx scripts/test-hands-suite.ts
 ```
 
+The suite loads both hand GLBs, checks bone/finger structure and benchmark coverage,
+builds both fingering schedules for every benchmark, and steps the IK rig through
+each passage while checking for finite transforms and joint-limit violations.
+
 ## Known Limitations
-- Organic MHR distal finger pads can softly graze adjacent raised black-key side edges by ~0.5–2.8 mm during dense chords or full octaves while pressing adjacent white keys to full 10 mm dip.
-- Extreme chords exceeding a pianist's physical span (e.g., 10ths on a `small` hand) are automatically rolled/dropped via Étude's physical reachability constraint rather than hyper-extending finger joints.
+- This build uses the bundled skinned GLBs and the TypeScript IK stepper. The earlier
+  MHR / WASM worker-bake experiment referenced in older notes was never committed;
+  its missing modules were removed so the app builds and runs reliably.
+- Rapid wide leaps and very large chords can briefly show a larger fingertip miss
+  while the critically damped wrist catches up to the new hand position.
+- Hand-span presets visually scale the rig; the fingering planners still use the
+  calibrated medium-hand reach table.
+- The overlay requires WebGL; the rest of the player continues to work if the browser
+  loses its WebGL context.

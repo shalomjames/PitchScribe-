@@ -11,67 +11,29 @@ import {
   type InputNoteWithOptionalFingering,
 } from '../lib/pianoFingering';
 import {
+  HAND_KEY_SCALE,
+  WHITE_KEY_METRES,
   loadHandRig as loadLegacyHandRig,
   stepHandRig as stepLegacyHandRig,
   type HandRig as LegacyHandRig,
   type KeyStrikeGeometry,
 } from '../lib/handRig';
+import { HAND_SPECS, type HandSize } from '../hands/spec';
 import {
-  loadMhrHands,
-  applySize as applyMhrSize,
-  disposeMhrRig,
-  type Finger,
-  type HandRig as MhrHandRig,
-  type Side,
-} from '../hands/rig';
-import { HAND_SPECS } from '../hands/spec';
-import { measureProfile, type HandProfile } from '../hands/profile';
-import { DEFAULT_PROFILE } from '../hands/profileDefault';
-import { BLACK_FRONT, C4_KEY_CENTER_MM, KEYS, keyCenter } from '../hands/keyboard';
-import {
-  DEFAULT_PARAMS,
-  planHand,
-  planPerformance,
-  sampleHand,
-  type HandFrame,
-  type HandTrack,
-  type PerformancePlan,
-} from '../hands/motion';
-import { poseHand } from '../hands/pose';
-import { BAKE_CHUNK, BAKE_STEP, BakeStore, poseSize, rigData } from '../hands/bake';
-import { bakePool, type FromPool } from '../hands/bakePool';
-import { adaptMidiToPerformanceInput, type FingeringEngineMode, type MusicalFigureSummary } from '../hands/handthesiaAdapter';
-import type { HandSize } from '../hands/spec';
-import { contactPoint } from '../hands/ik';
-import { bodyClearance } from '../hands/clearance';
-
-export type HandsEngineMode = 'mhr-etude' | 'legacy' | 'side-by-side';
+  summarizeMusicalFigures,
+  type FingeringEngineMode,
+  type MusicalFigureSummary,
+} from '../hands/handthesiaAdapter';
+import { buildEtudeFingeringSchedule } from '../hands/etudeFingering';
 
 export interface HandsLabMetrics {
-  engineMode: HandsEngineMode;
   fingeringEngine: FingeringEngineMode;
   handSize: HandSize;
   fps: number;
-  bakeDone: number;
-  bakeTotal: number;
-  bakeWhole: boolean;
-  bufferMemoryKb: number;
   maxTipMissMm: number;
   maxPenetrationMm: number;
   summary: MusicalFigureSummary;
 }
-
-const OVERLAY_HEIGHT_FACTOR = 2.4;
-const CAM_ELEVATION_RAD = 0.34; // ~19.5 deg elevation toward pianist for clear 3D wrist arch & strike depth
-const COS_ALPHA = Math.cos(CAM_ELEVATION_RAD);
-const SIN_ALPHA = Math.sin(CAM_ELEVATION_RAD);
-const CAM_DIST = 50;
-
-const COLOR_REST = new THREE.Color(0x94a3b8);
-const COLOR_REACH = new THREE.Color(0xfbbf24);
-const COLOR_PRESS = new THREE.Color(0x34d399);
-
-const MHR_FINGERS: readonly Finger[] = [1, 2, 3, 4, 5];
 
 export interface PianoHandsOverlayProps {
   activeNotes: MIDINote[];
@@ -82,7 +44,6 @@ export interface PianoHandsOverlayProps {
   isPlaying: boolean;
   showTargetMarkers?: boolean;
   subscribeToActiveKeys?: (cb: (keys: Set<number>) => void) => () => void;
-  engineMode?: HandsEngineMode;
   fingeringEngine?: FingeringEngineMode;
   handSize?: HandSize;
   tempoScale?: number;
@@ -90,19 +51,16 @@ export interface PianoHandsOverlayProps {
 }
 
 interface HandsSceneProps {
-  activeNotes: MIDINote[];
   legacyScheduleRef: React.MutableRefObject<HandFingeringSchedule>;
   getKeyXRef: React.MutableRefObject<(midi: number) => number>;
-  c4ColRef: React.MutableRefObject<number>;
   defaultCentersRef: React.MutableRefObject<{ L: number; R: number }>;
   cameraViewportRef: React.MutableRefObject<{ startCol: number; spanCols: number }>;
   currentTimeMsRef: React.MutableRefObject<number>;
   manualActiveKeysRef: React.MutableRefObject<Set<number>>;
   showTargetMarkers: boolean;
-  engineMode: HandsEngineMode;
   fingeringEngine: FingeringEngineMode;
   handSize: HandSize;
-  tempoScale: number;
+  summary: MusicalFigureSummary;
   onMetricsUpdate?: (metrics: HandsLabMetrics) => void;
   onContextLostChange?: (lost: boolean) => void;
 }
@@ -129,70 +87,24 @@ function disposeLegacyRigResources(rig: LegacyHandRig): void {
   });
 }
 
-function setLegacyGhostStyle(rig: LegacyHandRig | null, ghost: boolean): void {
-  if (!rig) return;
-  rig.root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const m of mats) {
-      if (!m) continue;
-      if (m.userData?.sharedOutline) {
-        mesh.visible = !ghost;
-      } else {
-        m.transparent = ghost;
-        m.opacity = ghost ? 0.32 : 1.0;
-        m.needsUpdate = true;
-      }
-    }
-  });
-}
-
-function buildIdleTrack(side: Side, profile: HandProfile, tempo: number): HandTrack {
-  const dummyPitch = side === 'left' ? 48 : 64;
-  return planHand(
-    side,
-    [side === 'right' ? 0 : 1],
-    [{ id: `idle-${side}`, pitch: dummyPitch, onMs: 1e9, offMs: 1e9 + 200, grace: false }],
-    new Map([[`idle-${side}`, 2]]),
-    { tempo, profile, params: DEFAULT_PARAMS }
-  );
-}
-
 const MARKER_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
 const HandsScene: React.FC<HandsSceneProps> = ({
-  activeNotes,
   legacyScheduleRef,
   getKeyXRef,
-  c4ColRef,
   defaultCentersRef,
   cameraViewportRef,
   currentTimeMsRef,
   manualActiveKeysRef,
   showTargetMarkers,
-  engineMode,
   fingeringEngine,
   handSize,
-  tempoScale,
+  summary,
   onMetricsUpdate,
   onContextLostChange,
 }) => {
   const { camera, size, gl } = useThree();
 
-  // MHR Rigs
-  const [mhrRigs, setMhrRigs] = useState<{ left: MhrHandRig | null; right: MhrHandRig | null }>({
-    left: null,
-    right: null,
-  });
-  const mhrRigsRef = useRef<{ left: MhrHandRig | null; right: MhrHandRig | null }>({
-    left: null,
-    right: null,
-  });
-  const mhrProfileRef = useRef<HandProfile>(DEFAULT_PROFILE);
-  const mhrWorldGroupRef = useRef<THREE.Group | null>(null);
-
-  // Legacy Rigs (retained as fallback & side-by-side comparison)
   const [legacyRigs, setLegacyRigs] = useState<{ L: LegacyHandRig | null; R: LegacyHandRig | null }>({
     L: null,
     R: null,
@@ -202,52 +114,22 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     R: null,
   });
 
-  // Etude Performance Plan + BakeStore
-  const planRef = useRef<PerformancePlan | null>(null);
-  const idleTracksRef = useRef<{ left: HandTrack | null; right: HandTrack | null }>({
-    left: null,
-    right: null,
-  });
-  const bakeStoreRef = useRef<BakeStore | null>(null);
-  const planKeyRef = useRef<string>('');
-  const bakeProgressRef = useRef({ done: 0, total: 0, whole: true });
-  const frameScratchRef = useRef<{ left?: HandFrame; right?: HandFrame }>({});
-  const summaryRef = useRef<MusicalFigureSummary>({
-    trills: 0,
-    leftNotes: 0,
-    rightNotes: 0,
-    totalNotes: 0,
-    leftChords: 0,
-    rightChords: 0,
-    handSize,
-    engine: fingeringEngine,
-  });
-
-  // Debug markers & pre-allocated math scratch
   const markerMeshesRef = useRef<Array<THREE.Mesh | null>>(new Array(10).fill(null));
   const markerMatsRef = useRef<Array<THREE.MeshBasicMaterial | null>>(new Array(10).fill(null));
   const camCacheRef = useRef({ startCol: -1, spanCols: -1, w: -1, h: -1 });
-  const tipWorldScratchRef = useRef(new THREE.Vector3());
-  const downMapScratchRef = useRef<Map<number, number>>(new Map());
-  const pressingScratchRef = useRef<Partial<Record<Finger, number>>>({});
   const geomScratchRef = useRef<KeyStrikeGeometry>({
     keyLenZ: 3.2,
     getKeyX: (m) => getKeyXRef.current(m),
     defaultRestCenterX: 25,
   });
 
-  // FPS & throttled metrics state (zero setState inside hot frame)
   const metricsAccRef = useRef({
     frames: 0,
     elapsed: 0,
     lastReportMs: 0,
     maxTipMissMm: 0,
     maxPenetrationMm: 0,
-    lastWantSentMs: -Infinity,
   });
-
-  const needsMhr = engineMode === 'mhr-etude' || engineMode === 'side-by-side';
-  const needsLegacy = engineMode === 'legacy' || engineMode === 'side-by-side';
 
   // WebGL context loss resilience & software GL DPR adjustment
   useEffect(() => {
@@ -278,56 +160,16 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     };
   }, [gl, onContextLostChange]);
 
-  // Load MHR GLB hands once when MHR mode is active
+  // Load rigged hand GLBs once (public/models/hand_L.glb & hand_R.glb)
   useEffect(() => {
-    if (!needsMhr) return;
-    if (mhrRigsRef.current.left && mhrRigsRef.current.right) return;
-    let cancelled = false;
-    let loadedL: MhrHandRig | null = null;
-    let loadedR: MhrHandRig | null = null;
-
-    loadMhrHands({ spec: HAND_SPECS[handSize] })
-      .then((hands) => {
-        if (cancelled) {
-          disposeMhrRig(hands.left);
-          disposeMhrRig(hands.right);
-          return;
-        }
-        loadedL = hands.left;
-        loadedR = hands.right;
-        mhrRigsRef.current = { left: hands.left, right: hands.right };
-        setMhrRigs({ left: hands.left, right: hands.right });
-      })
-      .catch((err) => {
-        console.error('[PianoHandsOverlay] Failed to load MHR GLBs:', err);
-      });
-
-    return () => {
-      cancelled = true;
-      mhrRigsRef.current = { left: null, right: null };
-      if (loadedL) disposeMhrRig(loadedL);
-      if (loadedR) disposeMhrRig(loadedR);
-    };
-  }, [needsMhr]);
-
-  // Load Legacy GLB hands only when needed
-  useEffect(() => {
-    if (!needsLegacy) {
-      setLegacyGhostStyle(legacyRigsRef.current.L, false);
-      setLegacyGhostStyle(legacyRigsRef.current.R, false);
-      return;
-    }
-    if (legacyRigsRef.current.L && legacyRigsRef.current.R) {
-      setLegacyGhostStyle(legacyRigsRef.current.L, engineMode === 'side-by-side');
-      setLegacyGhostStyle(legacyRigsRef.current.R, engineMode === 'side-by-side');
-      return;
-    }
-
     let cancelled = false;
     let loadedL: LegacyHandRig | null = null;
     let loadedR: LegacyHandRig | null = null;
 
-    Promise.all([loadLegacyHandRig('L', '/models/hand_L.glb'), loadLegacyHandRig('R', '/models/hand_R.glb')])
+    Promise.all([
+      loadLegacyHandRig('L', '/models/hand_L.glb'),
+      loadLegacyHandRig('R', '/models/hand_R.glb'),
+    ])
       .then(([left, right]) => {
         if (cancelled) {
           disposeLegacyRigResources(left);
@@ -336,13 +178,11 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         }
         loadedL = left;
         loadedR = right;
-        setLegacyGhostStyle(left, engineMode === 'side-by-side');
-        setLegacyGhostStyle(right, engineMode === 'side-by-side');
         legacyRigsRef.current = { L: left, R: right };
         setLegacyRigs({ L: left, R: right });
       })
       .catch((err) => {
-        console.error('[PianoHandsOverlay] Failed to load legacy GLBs:', err);
+        console.error('[PianoHandsOverlay] Failed to load hand GLBs:', err);
       });
 
     return () => {
@@ -351,103 +191,25 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       if (loadedL) disposeLegacyRigResources(loadedL);
       if (loadedR) disposeLegacyRigResources(loadedR);
     };
-  }, [needsLegacy, engineMode]);
+  }, []);
 
-  // Apply MHR handSize, recompute HandProfile, rebuild idle tracks & upload rigData to Worker Pool
+  // Apply the selected hand-span preset to the loaded rigs.
   useEffect(() => {
-    const { left, right } = mhrRigs;
-    if (!left || !right) return;
-    applyMhrSize(left, HAND_SPECS[handSize]);
-    applyMhrSize(right, HAND_SPECS[handSize]);
-    const profile = measureProfile(right);
-    mhrProfileRef.current = profile;
-    idleTracksRef.current = {
-      left: buildIdleTrack('left', profile, tempoScale),
-      right: buildIdleTrack('right', profile, tempoScale),
-    };
-
-    const pool = bakePool();
-    if (pool) {
-      pool.postMessage({
-        type: 'rigs',
-        size: handSize,
-        rigs: { left: rigData(left), right: rigData(right) },
-      });
+    const spec = HAND_SPECS[handSize];
+    for (const rig of [legacyRigs.L, legacyRigs.R]) {
+      if (!rig) continue;
+      rig.root.scale.setScalar(HAND_KEY_SCALE * spec.scale);
     }
-  }, [mhrRigs, handSize, tempoScale]);
+  }, [legacyRigs, handSize]);
 
-  // Plan Hand-thesia + Etude motion & subscribe to progressive Worker Pool baking
+  // Reset accumulated diagnostics whenever the passage or planner changes.
   useEffect(() => {
-    if (!needsMhr) return;
-    const { left, right } = mhrRigs;
-    if (!left || !right) return;
-
-    const adapted = adaptMidiToPerformanceInput(activeNotes, {
-      transpose: 0, // activeNotes passed from App.tsx are already transposed
-      handSize,
-      fingeringEngine,
-    });
-    summaryRef.current = adapted.summary;
-
-    const profile = mhrProfileRef.current;
-    const planKey = `${fingeringEngine}|${handSize}|${tempoScale}|${activeNotes.length}|${activeNotes[0]?.note ?? 0}|${activeNotes[0]?.time ?? 0}|${activeNotes[activeNotes.length - 1]?.note ?? 0}|${activeNotes[activeNotes.length - 1]?.time ?? 0}`;
-    planKeyRef.current = planKey;
-    metricsAccRef.current.maxTipMissMm = 0;
-    metricsAccRef.current.maxPenetrationMm = 0;
-    bakeProgressRef.current = { done: 0, total: 0, whole: true };
-
-    // Immediate local plan so play/scrub responds in < 10 ms before workers finish baking
-    const quickPlan = planPerformance(adapted.scoreInput, {
-      tempo: tempoScale,
-      hand: handSize,
-      profile,
-      params: DEFAULT_PARAMS,
-    });
-    planRef.current = quickPlan;
-
-    bakeStoreRef.current?.dispose();
-    const initialSize = { left: poseSize(left), right: poseSize(right) };
-    bakeStoreRef.current = new BakeStore(planKey, initialSize);
-
-    const pool = bakePool();
-    if (!pool) return;
-
-    const handlePoolMessage = (e: { data: FromPool }) => {
-      const msg = e.data;
-      if (msg.key !== planKeyRef.current) return;
-      if (msg.type === 'planned') {
-        planRef.current = msg.plan;
-        bakeStoreRef.current?.dispose();
-        bakeStoreRef.current = new BakeStore(msg.key, msg.size);
-      } else if (msg.type === 'chunk') {
-        bakeStoreRef.current?.add(msg.side, msg.chunk, msg.data);
-      } else if (msg.type === 'progress') {
-        bakeProgressRef.current = { done: msg.done, total: msg.total, whole: msg.whole };
-      }
-    };
-
-    pool.addEventListener('message', handlePoolMessage);
-    const playheadMs = synchronizedPlayer.isPlaying
-      ? synchronizedPlayer.getCurrentTimelineSec() * 1000
-      : currentTimeMsRef.current;
-
-    pool.postMessage({
-      type: 'plan',
-      key: planKey,
-      scoreInput: adapted.scoreInput,
-      tempo: tempoScale,
-      hand: handSize,
-      pins: new Map(),
-      profile,
-      from: playheadMs,
-    });
-
-    return () => {
-      pool.removeEventListener('message', handlePoolMessage);
-      bakeStoreRef.current?.dispose();
-      bakeStoreRef.current = null;
-    };
-  }, [activeNotes, mhrRigs, needsMhr, fingeringEngine, handSize, tempoScale, currentTimeMsRef]);
+    const acc = metricsAccRef.current;
+    acc.maxTipMissMm = 0;
+    acc.maxPenetrationMm = 0;
+    acc.frames = 0;
+    acc.elapsed = 0;
+  }, [summary, fingeringEngine, handSize]);
 
   useFrame((_, delta) => {
     const cssW = size.width;
@@ -457,7 +219,7 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     const { startCol, spanCols } = cameraViewportRef.current;
     const effSpan = Math.max(1, spanCols);
     const whiteKeyWidth = cssW / effSpan;
-    const keyHeight = cssH / OVERLAY_HEIGHT_FACTOR;
+    const keyHeight = cssH / 2.4;
     const keyLenZ = keyHeight / Math.max(1, whiteKeyWidth);
 
     const ortho = camera as THREE.OrthographicCamera;
@@ -469,9 +231,15 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         c.w = cssW;
         c.h = cssH;
 
+        const OVERLAY_HEIGHT_FACTOR = 2.4;
+        const CAM_ELEVATION_RAD = 0.34;
+        const cosAlpha = Math.cos(CAM_ELEVATION_RAD);
+        const sinAlpha = Math.sin(CAM_ELEVATION_RAD);
+        const CAM_DIST = 50;
+
         const cx = startCol + effSpan * 0.5;
         const cz = OVERLAY_HEIGHT_FACTOR * 0.5 * keyLenZ;
-        const halfV = OVERLAY_HEIGHT_FACTOR * 0.5 * keyLenZ * COS_ALPHA;
+        const halfV = OVERLAY_HEIGHT_FACTOR * 0.5 * keyLenZ * cosAlpha;
 
         ortho.left = -effSpan * 0.5;
         ortho.right = effSpan * 0.5;
@@ -479,7 +247,7 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         ortho.bottom = -halfV;
         ortho.near = 0.1;
         ortho.far = 200;
-        ortho.position.set(cx, CAM_DIST * COS_ALPHA, cz + CAM_DIST * SIN_ALPHA);
+        ortho.position.set(cx, CAM_DIST * cosAlpha, cz + CAM_DIST * sinAlpha);
         ortho.lookAt(cx, 0, cz);
         ortho.updateProjectionMatrix();
       }
@@ -488,118 +256,12 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     const audioTimeSec = synchronizedPlayer.isPlaying
       ? synchronizedPlayer.getCurrentTimelineSec()
       : currentTimeMsRef.current / 1000;
-    const audioTimeMs = audioTimeSec * 1000;
 
     let frameMaxTipMissMm = 0;
     let frameMaxPenMm = 0;
 
-    // 1. Update MHR + Etude hands
-    const mhrLeft = mhrRigsRef.current.left;
-    const mhrRight = mhrRigsRef.current.right;
-    if (needsMhr && mhrLeft && mhrRight && mhrWorldGroupRef.current) {
-      const unitScale = 1 / KEYS.whitePitch;
-      mhrWorldGroupRef.current.position.set(
-        c4ColRef.current - C4_KEY_CENTER_MM * unitScale,
-        0,
-        0.62 * keyLenZ - BLACK_FRONT * unitScale
-      );
-      mhrWorldGroupRef.current.scale.setScalar(unitScale);
-
-      // Focus worker baking around playhead when seeking/jumping
-      const pool = bakePool();
-      if (
-        pool &&
-        planKeyRef.current &&
-        Math.abs(audioTimeMs - metricsAccRef.current.lastWantSentMs) > (BAKE_STEP * BAKE_CHUNK) * 0.5
-      ) {
-        metricsAccRef.current.lastWantSentMs = audioTimeMs;
-        pool.postMessage({ type: 'want', key: planKeyRef.current, t: audioTimeMs });
-      }
-
-      const plan = planRef.current;
-      const store = bakeStoreRef.current;
-      const sides = [
-        ['left', mhrLeft],
-        ['right', mhrRight],
-      ] as const;
-
-      for (let hi = 0; hi < 2; hi++) {
-        const [side, rig] = sides[hi];
-        const track = plan?.hands[side] ?? idleTracksRef.current[side];
-        if (!track) continue;
-
-        const frame = (frameScratchRef.current[side] = sampleHand(track, audioTimeMs, frameScratchRef.current[side]));
-        const hasBaked = store && plan?.hands[side] ? store.has(side, audioTimeMs) : false;
-        if (!hasBaked || !store!.pose(rig, side, audioTimeMs)) {
-          poseHand(rig, track, audioTimeMs, frame, undefined, true);
-        }
-
-        // Compute contact miss & unplayed-key penetration (no allocations)
-        for (let fi = 0; fi < 5; fi++) {
-          const f = MHR_FINGERS[fi];
-          if (frame.phase[f] === 'key') {
-            contactPoint(rig, f, tipWorldScratchRef.current);
-            const tPos = frame.tips[f];
-            const miss = Math.hypot(
-              tipWorldScratchRef.current.x - tPos.x,
-              tipWorldScratchRef.current.y - tPos.y,
-              tipWorldScratchRef.current.z - tPos.z
-            );
-            if (miss > frameMaxTipMissMm) frameMaxTipMissMm = miss;
-          }
-
-          // Update target markers in MHR local millimeter group space
-          if (showTargetMarkers) {
-            const idx = hi * 5 + fi;
-            const mesh = markerMeshesRef.current[idx];
-            const mat = markerMatsRef.current[idx];
-            if (mesh && mat) {
-              const pt = frame.tips[f];
-              mesh.visible = true;
-              mesh.position.set(pt.x, pt.y, pt.z);
-              const phase = frame.phase[f];
-              if (phase === 'key') {
-                mesh.scale.setScalar(1.2);
-                mat.color.copy(COLOR_PRESS);
-                mat.opacity = 0.95;
-              } else if (phase === 'reach' || phase === 'release') {
-                mesh.scale.setScalar(0.95);
-                mat.color.copy(COLOR_REACH);
-                mat.opacity = 0.85;
-              } else {
-                mesh.scale.setScalar(0.65);
-                mat.color.copy(COLOR_REST);
-                mat.opacity = 0.42;
-              }
-            }
-          }
-        }
-
-        const downMap = downMapScratchRef.current;
-        const pressing = pressingScratchRef.current;
-        downMap.clear();
-        for (let di = 0; di < frame.down.length; di++) {
-          downMap.set(frame.down[di].pitch, frame.down[di].depth);
-        }
-        for (let fi = 0; fi < 5; fi++) {
-          const f = MHR_FINGERS[fi];
-          delete pressing[f];
-          if (frame.phase[f] === 'key') {
-            const c = track.byFinger[f].find((item) => item.start <= audioTimeMs && audioTimeMs <= item.up);
-            if (c) pressing[f] = c.pitch;
-          }
-        }
-        const keyState = { down: downMap, own: pressing };
-        for (let fi = 0; fi < 5; fi++) {
-          const p = bodyClearance(rig, MHR_FINGERS[fi], keyState);
-          if (p > frameMaxPenMm) frameMaxPenMm = p;
-        }
-      }
-    }
-
-    // 2. Update Legacy GLB hands (when in legacy or side-by-side comparison mode)
     const { L: legacyL, R: legacyR } = legacyRigsRef.current;
-    if (needsLegacy && legacyL && legacyR) {
+    if (legacyL && legacyR) {
       const geom = geomScratchRef.current;
       geom.keyLenZ = keyLenZ;
       geom.getKeyX = getKeyXRef.current;
@@ -626,27 +288,39 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         legacyL.wristX
       );
 
-      if (!needsMhr && showTargetMarkers) {
-        for (let h = 0; h < 2; h++) {
-          const rig = h === 0 ? legacyL : legacyR;
-          for (let f = 0; f < 5; f++) {
+      for (let h = 0; h < 2; h++) {
+        const rig = h === 0 ? legacyL : legacyR;
+        for (let f = 0; f < 5; f++) {
+          const finger = rig.fingers[f];
+          const isPressing = finger.stateKind === 2;
+
+          if (isPressing) {
+            const missMm = finger.actualTip.distanceTo(finger.target) * WHITE_KEY_METRES * 1000;
+            if (missMm > frameMaxTipMissMm) frameMaxTipMissMm = missMm;
+
+            const penMm =
+              Math.max(0, finger.target.y - finger.actualTip.y) * WHITE_KEY_METRES * 1000;
+            if (penMm > frameMaxPenMm) frameMaxPenMm = penMm;
+          }
+
+          if (showTargetMarkers) {
             const idx = h * 5 + f;
             const mesh = markerMeshesRef.current[idx];
             const mat = markerMatsRef.current[idx];
             if (!mesh || !mat) continue;
             mesh.visible = true;
-            mesh.position.copy(rig.fingers[f].target);
-            if (rig.fingers[f].stateKind === 2) {
+            mesh.position.copy(finger.target);
+            if (finger.stateKind === 2) {
               mesh.scale.setScalar(1.15);
-              mat.color.copy(COLOR_PRESS);
+              mat.color.setHex(0x34d399);
               mat.opacity = 0.95;
-            } else if (rig.fingers[f].stateKind === 1) {
+            } else if (finger.stateKind === 1) {
               mesh.scale.setScalar(0.95);
-              mat.color.copy(COLOR_REACH);
+              mat.color.setHex(0xfbbf24);
               mat.opacity = 0.85;
             } else {
               mesh.scale.setScalar(0.65);
-              mat.color.copy(COLOR_REST);
+              mat.color.setHex(0x94a3b8);
               mat.opacity = 0.42;
             }
           }
@@ -654,7 +328,6 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       }
     }
 
-    // Hide markers when toggled off
     if (!showTargetMarkers) {
       for (let i = 0; i < 10; i++) {
         const mesh = markerMeshesRef.current[i];
@@ -662,7 +335,6 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       }
     }
 
-    // Throttled Hands Lab diagnostics report (~4 Hz, never every frame)
     const acc = metricsAccRef.current;
     acc.frames += 1;
     acc.elapsed += Math.min(0.25, delta);
@@ -675,27 +347,17 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       acc.frames = 0;
       acc.elapsed = 0;
       acc.lastReportMs = nowMs;
-
-      const prog = bakeProgressRef.current;
-      const bytes = bakeStoreRef.current?.byteLength() ?? 0;
       onMetricsUpdate({
-        engineMode,
         fingeringEngine,
         handSize,
         fps,
-        bakeDone: prog.done,
-        bakeTotal: prog.total,
-        bakeWhole: prog.whole,
-        bufferMemoryKb: Math.round(bytes / 1024),
         maxTipMissMm: Math.round(acc.maxTipMissMm * 100) / 100,
         maxPenetrationMm: Math.round(acc.maxPenetrationMm * 100) / 100,
-        summary: summaryRef.current,
+        summary,
       });
     }
   });
 
-  // Render target markers inside MHR world group when MHR is active (millimetre scale) or overlay world when legacy-only
-  const markerRadius = needsMhr ? 3.2 : 0.14;
   const markerElements = MARKER_INDICES.map((idx) => (
     <mesh
       key={idx}
@@ -705,7 +367,7 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       visible={showTargetMarkers}
       renderOrder={20}
     >
-      <sphereGeometry args={[markerRadius, 12, 10]} />
+      <sphereGeometry args={[0.14, 12, 10]} />
       <meshBasicMaterial
         ref={(el) => {
           markerMatsRef.current[idx] = el;
@@ -726,21 +388,9 @@ const HandsScene: React.FC<HandsSceneProps> = ({
       <directionalLight position={[28, 36, 18]} intensity={1.38} color={0xfff4e6} />
       <directionalLight position={[10, 14, -22]} intensity={0.45} color={0xc7d2fe} />
 
-      {needsMhr && (
-        <group ref={mhrWorldGroupRef}>
-          {mhrRigs.left && <primitive object={mhrRigs.left.root} />}
-          {mhrRigs.right && <primitive object={mhrRigs.right.root} />}
-          {markerElements}
-        </group>
-      )}
-
-      {needsLegacy && (
-        <>
-          {legacyRigs.L && <primitive object={legacyRigs.L.root} />}
-          {legacyRigs.R && <primitive object={legacyRigs.R.root} />}
-          {!needsMhr && markerElements}
-        </>
-      )}
+      {legacyRigs.L && <primitive object={legacyRigs.L.root} />}
+      {legacyRigs.R && <primitive object={legacyRigs.R.root} />}
+      {markerElements}
     </>
   );
 };
@@ -751,9 +401,9 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
   numWhiteKeys,
   cameraViewportRef,
   currentTimeMsRef,
+  isPlaying,
   showTargetMarkers = false,
   subscribeToActiveKeys,
-  engineMode = 'mhr-etude',
   fingeringEngine = 'handthesia',
   handSize = 'medium',
   tempoScale = 1.0,
@@ -786,16 +436,20 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
   const getKeyXRef = useRef(getKeyX);
   getKeyXRef.current = getKeyX;
 
-  const c4Col = useMemo(() => getKeyX(60), [getKeyX]);
-  const c4ColRef = useRef(c4Col);
-  c4ColRef.current = c4Col;
-
   const legacySchedule = useMemo<HandFingeringSchedule>(() => {
-    return buildHandFingeringSchedule(activeNotes as InputNoteWithOptionalFingering[], getKeyX);
-  }, [activeNotes, getKeyX]);
+    const notes = activeNotes as InputNoteWithOptionalFingering[];
+    return fingeringEngine === 'etude'
+      ? buildEtudeFingeringSchedule(notes, getKeyX)
+      : buildHandFingeringSchedule(notes, getKeyX);
+  }, [activeNotes, getKeyX, fingeringEngine]);
 
   const legacyScheduleRef = useRef(legacySchedule);
   legacyScheduleRef.current = legacySchedule;
+
+  const summary = useMemo<MusicalFigureSummary>(
+    () => summarizeMusicalFigures(activeNotes, { handSize, fingeringEngine }),
+    [activeNotes, handSize, fingeringEngine]
+  );
 
   const defaultCenters = useMemo(() => {
     const c4X = getKeyX(60);
@@ -807,13 +461,15 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
   const defaultCentersRef = useRef(defaultCenters);
   defaultCentersRef.current = defaultCenters;
 
-  // Keep keyCenter referenced cleanly for calibration sanity
-  void keyCenter;
+  // Playback state and tempo are owned by App/synchronizedPlayer; kept in the
+  // prop contract so the overlay renders against the same master clock.
+  void isPlaying;
+  void tempoScale;
 
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute top-0 left-0 w-full h-[240%] z-30 select-none [mask-image:linear-gradient(to_bottom,black_0%,black_84%,transparent_100%)]"
+      className="pointer-events-none absolute top-0 left-0 w-full h-[240%] z-30 select-none [mask-image:linear-gradient(to_bottom,black_0%,black_26%,transparent_41%)]"
     >
       {!contextLost && (
         <Canvas
@@ -824,19 +480,16 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
           className="w-full h-full block"
         >
           <HandsScene
-            activeNotes={activeNotes}
             legacyScheduleRef={legacyScheduleRef}
             getKeyXRef={getKeyXRef}
-            c4ColRef={c4ColRef}
             defaultCentersRef={defaultCentersRef}
             cameraViewportRef={cameraViewportRef}
             currentTimeMsRef={currentTimeMsRef}
             manualActiveKeysRef={manualActiveKeysRef}
             showTargetMarkers={showTargetMarkers}
-            engineMode={engineMode}
             fingeringEngine={fingeringEngine}
             handSize={handSize}
-            tempoScale={tempoScale}
+            summary={summary}
             onMetricsUpdate={onMetricsUpdate}
             onContextLostChange={setContextLost}
           />

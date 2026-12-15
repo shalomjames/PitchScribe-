@@ -104,8 +104,9 @@ serve(async (req: Request) => {
 
     const whopData = await res.json().catch(() => ({}));
     const checkoutUrl = whopData.purchase_url || whopData.url;
+    const checkoutConfigurationId = whopData.id || whopData.checkout_configuration_id || null;
 
-    return new Response(JSON.stringify({ url: checkoutUrl }), {
+    return new Response(JSON.stringify({ url: checkoutUrl, checkoutConfigurationId }), {
       status: 200,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

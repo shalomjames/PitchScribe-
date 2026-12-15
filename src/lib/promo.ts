@@ -10,7 +10,7 @@
  */
 export const PROMO_PERCENT = 70;
 export const PROMO_END = '2027-01-05T23:59:59+02:00';
-export const PROMO_CODE = 'HOLIDAY70';
+export const PROMO_CODE = 'PITCH70';
 export const PROMO_CHECKOUT_URL = '';
 
 export const PROMO_DISMISS_KEY = 'pitchscribe_promo_dismissed_until';

@@ -19,6 +19,7 @@ import {
   Eye, 
   SlidersHorizontal,
   Hand,
+  Loader2,
   Sparkles,
   Menu,
   X,
@@ -845,9 +846,13 @@ export default function App() {
 
   // Credit Balance & Pricing State
   const [creditBalance, setCreditBalance] = useState<number | null>(null);
+  const creditBalanceRef = useRef<number | null>(null);
+  const fetchUserLimitsRef = useRef<() => Promise<void>>(async () => {});
+  const userClipLimitsRef = useRef(userClipLimits);
   const [isCreditBalanceLoading, setIsCreditBalanceLoading] = useState(false);
   const [isPricingOpen, setIsPricingOpen] = useState(false);
   const [showOutOfCredits, setShowOutOfCredits] = useState(false);
+  const [paymentReturn, setPaymentReturn] = useState<'processing' | 'success' | 'timeout' | 'failed' | null>(null);
   const [promoDismissedUntil, setPromoDismissedUntil] = useState<number>(() => {
     try {
       const v = Number(localStorage.getItem(PROMO_DISMISS_KEY) || 0);
@@ -4155,6 +4160,60 @@ export default function App() {
     fetchCreditBalanceRef.current = fetchCreditBalance;
   }, [fetchCreditBalance]);
 
+  useEffect(() => { creditBalanceRef.current = creditBalance; }, [creditBalance]);
+  useEffect(() => { userClipLimitsRef.current = userClipLimits; }, [userClipLimits]);
+
+  const refreshBilling = useCallback(async (): Promise<{ balance: number | null; hasActivePlan: boolean }> => {
+    await fetchCreditBalance();
+    await fetchUserLimitsRef.current();
+    return { balance: creditBalanceRef.current, hasActivePlan: Boolean(userClipLimitsRef.current.hasActivePlan) };
+  }, [fetchCreditBalance]);
+
+  // Return from embedded Whop checkout (off-site step): read status BEFORE treating as a sale.
+  // Credits/plans still come only from webhooks — here we just poll until they land (max ~30s).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('status');
+    if (!status) return;
+    let pending: { baselineBalance: number | null; baselineHasPlan: boolean; startedAt: number } | null = null;
+    try {
+      const raw = sessionStorage.getItem('pitchscribe_whop_pending');
+      if (raw) pending = JSON.parse(raw);
+    } catch {}
+    params.delete('status');
+    params.delete('payment');
+    const qs = params.toString();
+    window.history.replaceState({}, document.title, qs ? `?${qs}` : window.location.pathname);
+    if (status === 'failed' || status === 'canceled') {
+      try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+      setPaymentReturn('failed');
+      return;
+    }
+    if (status === 'succeeded' && pending) {
+      const startedAt = pending.startedAt || Date.now();
+      setPaymentReturn('processing');
+      const deadline = Math.max(Date.now() + 30000, startedAt + 30000);
+      const timer = setInterval(async () => {
+        const res = await refreshBilling();
+        const credited =
+          (res.balance !== null && pending!.baselineBalance !== null && res.balance > pending!.baselineBalance) ||
+          (res.hasActivePlan && !pending!.baselineHasPlan);
+        if (credited) {
+          clearInterval(timer);
+          setPaymentReturn('success');
+          try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          setPaymentReturn('timeout');
+          try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+        }
+      }, 3000);
+      return () => clearInterval(timer);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Load when user is signed in
   useEffect(() => {
     fetchCreditBalance();
@@ -4178,6 +4237,8 @@ export default function App() {
       }
     } catch (_) {}
   }, [session?.user]);
+
+  useEffect(() => { fetchUserLimitsRef.current = fetchUserLimits; }, [fetchUserLimits]);
 
   useEffect(() => {
     fetchUserLimits();
@@ -8179,6 +8240,8 @@ export default function App() {
             onClose={() => setIsPricingOpen(false)}
             onRefreshCredits={fetchCreditBalance}
             creditBalance={creditBalance}
+            hasActivePlan={Boolean(userClipLimits.hasActivePlan)}
+            onPollBilling={refreshBilling}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);
               setIsManagePlanOpen(true);
@@ -8225,6 +8288,44 @@ export default function App() {
             >
               Maybe later
             </button>
+          </div>
+        </div>
+      )}
+
+
+      {paymentReturn && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="absolute inset-0 bg-black/70" />
+          <div className="relative w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center shadow-2xl">
+            {paymentReturn === 'processing' && (
+              <>
+                <Loader2 className="w-8 h-8 mx-auto mb-3 animate-spin text-[#c5a059]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Processing your payment…</p>
+                <p className="text-[11px] text-[#858076]">Confirming with our payment provider.</p>
+              </>
+            )}
+            {paymentReturn === 'success' && (
+              <>
+                <CheckCircle2 className="w-8 h-8 mx-auto mb-3 text-[#6ee7b7]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment complete — your credits are updated.</p>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full min-h-[44px] mt-3 rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {paymentReturn === 'timeout' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment received, your credits will appear shortly.</p>
+                <p className="text-[11px] text-[#858076] mb-4">This can take a few seconds while our payment provider confirms.</p>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {paymentReturn === 'failed' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Your payment didn't go through.</p>
+                <p className="text-[11px] text-[#858076] mb-4">No charge was made. You can try again whenever you're ready.</p>
+                <button type="button" onClick={() => { setPaymentReturn(null); setIsPricingOpen(true); }} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Try again</button>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full mt-2 min-h-[40px] rounded-lg text-[#a8a398] hover:text-[#f5f2ec] text-xs font-sans cursor-pointer">Not now</button>
+              </>
+            )}
           </div>
         </div>
       )}

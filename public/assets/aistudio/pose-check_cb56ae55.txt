@@ -1,0 +1,16 @@
+R rest: min area ratio 1.000; triangles <10% area 0; 1st/99th percentiles 1.00/1.00
+R 90-degree curl: min area ratio 0.145; triangles <10% area 0; 1st/99th percentiles 0.41/1.96
+R index down: min area ratio 0.186; triangles <10% area 0; 1st/99th percentiles 0.58/1.51
+R playing limit: min area ratio 0.141; triangles <10% area 0; 1st/99th percentiles 0.39/1.88
+R thumb opposition: min area ratio 0.160; triangles <10% area 0; 1st/99th percentiles 0.45/1.34
+  Thumb tip, Blender XYZ (mm): -22.1, 78.6, -68.8
+R splay -15: min area ratio 0.194; triangles <10% area 0; 1st/99th percentiles 0.68/1.29
+R splay +15: min area ratio 0.541; triangles <10% area 0; 1st/99th percentiles 0.73/1.33
+L rest: min area ratio 1.000; triangles <10% area 0; 1st/99th percentiles 1.00/1.00
+L 90-degree curl: min area ratio 0.145; triangles <10% area 0; 1st/99th percentiles 0.41/1.96
+L index down: min area ratio 0.186; triangles <10% area 0; 1st/99th percentiles 0.58/1.51
+L playing limit: min area ratio 0.141; triangles <10% area 0; 1st/99th percentiles 0.39/1.88
+L thumb opposition: min area ratio 0.160; triangles <10% area 0; 1st/99th percentiles 0.45/1.34
+  Thumb tip, Blender XYZ (mm): 22.1, 78.6, -68.8
+L splay -15: min area ratio 0.194; triangles <10% area 0; 1st/99th percentiles 0.68/1.29
+L splay +15: min area ratio 0.541; triangles <10% area 0; 1st/99th percentiles 0.73/1.33

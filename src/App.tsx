@@ -94,6 +94,12 @@ import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
+import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
+import { HandsLabPanel } from './components/HandsLabPanel';
+import { LiveSheetMusicStrip } from './components/LiveSheetMusicStrip';
+import type { FingeringEngineMode } from './hands/handthesiaAdapter';
+import type { HandSize } from './hands/spec';
+import type { BenchmarkSequence } from './hands/reference/types';
 
 const AuthScreen = React.lazy(() => import('./components/AuthScreen').then(m => ({ default: m.AuthScreen })));
 const ResetPasswordScreen = React.lazy(() => import('./components/ResetPasswordScreen').then(m => ({ default: m.ResetPasswordScreen })));
@@ -272,6 +278,8 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   themeId,
   isFullscreen = false,
   isHorizontal = false,
+  isHandsMode = false,
+  handsOverlay = null,
 }: {
   keysLayout: PianoKeyInfo[];
   numWhiteKeys: number;
@@ -283,6 +291,8 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   themeId?: string;
   isFullscreen?: boolean;
   isHorizontal?: boolean;
+  isHandsMode?: boolean;
+  handsOverlay?: React.ReactNode;
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
   const isDualColorTheme = themeId === 'emerald-cobalt';
@@ -294,109 +304,126 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
 
   return (
     <div
-      className={`player-keyboard relative w-full bg-[#0a0a0c] select-none touch-manipulation overflow-hidden border-b border-white/[0.05] shrink-0 ${
-        isFullscreen
-          ? isHorizontal
-            ? 'h-[clamp(86px,27%,156px)]'
-            : 'h-[clamp(96px,24%,176px)]'
-          : 'h-32 md:h-38'
+      className={`player-keyboard relative w-full ${isHandsMode ? 'bg-[#101116] overflow-visible z-20' : 'bg-[#0a0a0c] overflow-hidden'} select-none touch-manipulation border-b border-white/[0.05] shrink-0 ${
+        isHandsMode
+          ? isFullscreen
+            ? isHorizontal
+              ? 'h-[clamp(104px,24%,158px)]'
+              : 'h-[clamp(116px,23%,172px)]'
+            : 'h-[138px] sm:h-[156px] md:h-[172px]'
+          : isFullscreen
+            ? isHorizontal
+              ? 'h-[clamp(86px,27%,156px)]'
+              : 'h-[clamp(96px,24%,176px)]'
+            : 'h-32 md:h-38'
       }`}
     >
-      <div ref={trackRef} className="relative h-full w-full flex will-change-transform">
-        {/* White Keys */}
-        {keysLayout.map((key) => {
-          if (key.isBlack) return null;
+      <div className="relative h-full w-full overflow-hidden">
+        <div ref={trackRef} className="relative h-full w-full flex will-change-transform">
+          {/* White Keys */}
+          {keysLayout.map((key) => {
+            if (key.isBlack) return null;
 
-          const isActive = activeVisualKeys.has(key.note);
-          const isTreble = key.note >= 60;
-          const isC = key.label.startsWith('C');
+            const isActive = activeVisualKeys.has(key.note);
+            const isTreble = key.note >= 60;
+            const isC = key.label.startsWith('C');
 
-          const activeWhiteClass = isDualColorTheme
-            ? isTreble
-              ? 'bg-gradient-to-b from-[#dbeafe] via-[#6da6ff] to-[#357cf6] border-b-[2px] border-[#1d4ed8] shadow-[0_0_12px_rgba(53,124,246,0.45)] translate-y-[1px]'
-              : 'bg-gradient-to-b from-[#d1fae5] via-[#5be4a0] to-[#2ab873] border-b-[2px] border-[#15804d] shadow-[0_0_12px_rgba(42,184,115,0.45)] translate-y-[1px]'
-            : 'bg-gradient-to-b from-[#fbf4e4] via-[#eedbb6] to-[#d8ba7f] border-b-[2px] border-[#a9884a] warm-key-glow translate-y-[1px]';
+            const activeWhiteClass = isHandsMode
+              ? 'bg-gradient-to-b from-[#ffffff] via-[#ffffff] to-[#e6ecf5] border-b-[2px] border-[#cbd5e1] shadow-[0_0_24px_rgba(255,255,255,0.9),inset_0_-4px_12px_rgba(255,255,255,0.9)] translate-y-[1px] z-10'
+              : isDualColorTheme
+                ? isTreble
+                  ? 'bg-gradient-to-b from-[#dbeafe] via-[#6da6ff] to-[#357cf6] border-b-[2px] border-[#1d4ed8] shadow-[0_0_12px_rgba(53,124,246,0.45)] translate-y-[1px]'
+                  : 'bg-gradient-to-b from-[#d1fae5] via-[#5be4a0] to-[#2ab873] border-b-[2px] border-[#15804d] shadow-[0_0_12px_rgba(42,184,115,0.45)] translate-y-[1px]'
+                : 'bg-gradient-to-b from-[#fbf4e4] via-[#eedbb6] to-[#d8ba7f] border-b-[2px] border-[#a9884a] warm-key-glow translate-y-[1px]';
 
-          const activeWhiteTextClass = isDualColorTheme
-            ? isTreble
-              ? 'text-[#0b1f47] font-semibold'
-              : 'text-[#052e1b] font-semibold'
-            : 'text-[#382b14] font-semibold';
+            const inactiveWhiteClass = isHandsMode
+              ? 'bg-gradient-to-b from-[#cfd1d7] via-[#c3c5cc] to-[#adafb8] text-[#454852] active:from-[#e2e4ea] active:to-[#c7c9d2] border-b-[4px] border-[#82848e]'
+              : 'bg-gradient-to-b from-[#faf8f5] via-[#f4efe5] to-[#e4ded2] text-[#8a857b] active:from-[#ede9df] active:to-[#dcd6c8] border-b-[4px] border-[#c0bbae90]';
 
-          return (
-            <button
-              key={key.note}
-              onMouseDown={() => onKeyMouseDown(key.note)}
-              onMouseUp={() => onKeyMouseUp(key.note)}
-              onMouseLeave={() => onKeyMouseUp(key.note)}
-              onTouchStart={() => onKeyMouseDown(key.note)}
-              onTouchEnd={() => onKeyMouseUp(key.note)}
-              style={{ width: `${100 / numWhiteKeys}%` }}
-              className={`h-full shrink-0 border-r-[1.5px] border-[#161619] last:border-r-0 flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-colors duration-75 ${
-                isActive 
-                  ? activeWhiteClass
-                  : 'bg-gradient-to-b from-[#faf8f5] via-[#f4efe5] to-[#e4ded2] text-[#8a857b] active:from-[#ede9df] active:to-[#dcd6c8] border-b-[4px] border-[#c0bbae90]'
-              }`}
-            >
-              {showNoteLabels && (isC || numWhiteKeys < 20) && (
-                <span className={`w-full text-center text-[8px] sm:text-[10px] tracking-tighter leading-none whitespace-nowrap ${
-                  isActive ? activeWhiteTextClass : 'text-[#8c867c]'
-                }`}>
-                  {key.label}
-                </span>
-              )}
-            </button>
-          );
-        })}
+            const activeWhiteTextClass = isHandsMode
+              ? 'text-[#111318] font-semibold'
+              : isDualColorTheme
+                ? isTreble
+                  ? 'text-[#0b1f47] font-semibold'
+                  : 'text-[#052e1b] font-semibold'
+                : 'text-[#382b14] font-semibold';
 
-        {/* Black Keys */}
-        {keysLayout.map((key) => {
-          if (!key.isBlack) return null;
+            return (
+              <button
+                key={key.note}
+                onMouseDown={() => onKeyMouseDown(key.note)}
+                onMouseUp={() => onKeyMouseUp(key.note)}
+                onMouseLeave={() => onKeyMouseUp(key.note)}
+                onTouchStart={() => onKeyMouseDown(key.note)}
+                onTouchEnd={() => onKeyMouseUp(key.note)}
+                style={{ width: `${100 / numWhiteKeys}%` }}
+                className={`h-full shrink-0 border-r-[1.5px] border-[#161619] last:border-r-0 flex flex-col justify-end pb-2.5 text-[9px] md:text-[10px] font-sans select-none cursor-pointer relative transition-colors duration-75 ${
+                  isActive ? activeWhiteClass : inactiveWhiteClass
+                }`}
+              >
+                {((showNoteLabels && (isC || numWhiteKeys < 20)) || (isHandsMode && isC)) && (
+                  <span className={`w-full text-center text-[8px] sm:text-[10px] tracking-tighter leading-none whitespace-nowrap ${
+                    isActive ? activeWhiteTextClass : (isHandsMode ? 'text-[#2b2d35] font-medium' : 'text-[#8c867c]')
+                  }`}>
+                    {key.label}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
-          const isActive = activeVisualKeys.has(key.note);
-          const isTreble = key.note >= 60;
-          const colWidthPercent = 100 / numWhiteKeys;
-          
-          const leftOffset = (key.whiteIndex + 0.64) * colWidthPercent;
-          const keyWidth = colWidthPercent * 0.72;
+          {/* Black Keys */}
+          {keysLayout.map((key) => {
+            if (!key.isBlack) return null;
 
-          const activeBlackClass = isDualColorTheme
-            ? isTreble
-              ? 'bg-gradient-to-b from-[#4f8ff9] via-[#2b65cc] to-[#1a3e85] text-[#eff6ff] border-b-[2px] border-[#60a5fa] shadow-[0_0_12px_rgba(53,124,246,0.5)] translate-y-[1px]'
-              : 'bg-gradient-to-b from-[#34cc82] via-[#1f935a] to-[#125a37] text-[#ecfdf5] border-b-[2px] border-[#4ade80] shadow-[0_0_12px_rgba(42,184,115,0.5)] translate-y-[1px]'
-            : 'bg-gradient-to-b from-[#5c4923] via-[#3d3016] to-[#241c0b] text-[#eedcb7] border-b-[2px] border-[#8a6e33] shadow-[0_0_10px_rgba(216,186,127,0.3)] translate-y-[1px]';
+            const isActive = activeVisualKeys.has(key.note);
+            const isTreble = key.note >= 60;
+            const colWidthPercent = 100 / numWhiteKeys;
+            
+            const leftOffset = (key.whiteIndex + 0.64) * colWidthPercent;
+            const keyWidth = colWidthPercent * 0.72;
 
-          const activeBlackTextClass = isDualColorTheme ? 'text-[#ffffff]' : 'text-[#f2dfc0]';
+            const activeBlackClass = isHandsMode
+              ? 'bg-gradient-to-b from-[#ffffff] via-[#e2e6f0] to-[#b5bccb] text-[#111318] border-b-[2px] border-[#ffffff] shadow-[0_0_20px_rgba(255,255,255,0.85)] translate-y-[1px]'
+              : isDualColorTheme
+                ? isTreble
+                  ? 'bg-gradient-to-b from-[#4f8ff9] via-[#2b65cc] to-[#1a3e85] text-[#eff6ff] border-b-[2px] border-[#60a5fa] shadow-[0_0_12px_rgba(53,124,246,0.5)] translate-y-[1px]'
+                  : 'bg-gradient-to-b from-[#34cc82] via-[#1f935a] to-[#125a37] text-[#ecfdf5] border-b-[2px] border-[#4ade80] shadow-[0_0_12px_rgba(42,184,115,0.5)] translate-y-[1px]'
+                : 'bg-gradient-to-b from-[#5c4923] via-[#3d3016] to-[#241c0b] text-[#eedcb7] border-b-[2px] border-[#8a6e33] shadow-[0_0_10px_rgba(216,186,127,0.3)] translate-y-[1px]';
 
-          return (
-            <button
-              key={key.note}
-              onMouseDown={() => onKeyMouseDown(key.note)}
-              onMouseUp={() => onKeyMouseUp(key.note)}
-              onMouseLeave={() => onKeyMouseUp(key.note)}
-              onTouchStart={() => onKeyMouseDown(key.note)}
-              onTouchEnd={() => onKeyMouseUp(key.note)}
-              style={{ 
-                left: `${leftOffset}%`, 
-                width: `${keyWidth}%` 
-              }}
-              className={`h-[62%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[3px] border-x border-[#09090b] transition-colors duration-75 ${
-                isActive 
-                  ? activeBlackClass
-                  : 'bg-gradient-to-b from-[#222226] via-[#18181b] to-[#101012] text-[#6b675e] border-t border-white/[0.08] border-b-[4px] border-[#060608] shadow-lg active:border-b-[2px]'
-              }`}
-            >
-              {showNoteLabels && numWhiteKeys < 20 && (
-                <span className={`w-full text-center scale-90 tracking-tighter truncate leading-none ${
-                  isActive ? activeBlackTextClass : ''
-                }`}>
-                  {key.label}
-                </span>
-              )}
-            </button>
-          );
-        })}
+            const activeBlackTextClass = isHandsMode ? 'text-[#111318]' : (isDualColorTheme ? 'text-[#ffffff]' : 'text-[#f2dfc0]');
+
+            return (
+              <button
+                key={key.note}
+                onMouseDown={() => onKeyMouseDown(key.note)}
+                onMouseUp={() => onKeyMouseUp(key.note)}
+                onMouseLeave={() => onKeyMouseUp(key.note)}
+                onTouchStart={() => onKeyMouseDown(key.note)}
+                onTouchEnd={() => onKeyMouseUp(key.note)}
+                style={{ 
+                  left: `${leftOffset}%`, 
+                  width: `${keyWidth}%` 
+                }}
+                className={`h-[62%] absolute z-20 flex flex-col justify-end pb-1.5 text-[8px] font-sans text-center select-none cursor-pointer rounded-b-[3px] border-x border-[#09090b] transition-colors duration-75 ${
+                  isActive 
+                    ? activeBlackClass
+                    : 'bg-gradient-to-b from-[#222226] via-[#18181b] to-[#101012] text-[#6b675e] border-t border-white/[0.08] border-b-[4px] border-[#060608] shadow-lg active:border-b-[2px]'
+                }`}
+              >
+                {showNoteLabels && numWhiteKeys < 20 && !isHandsMode && (
+                  <span className={`w-full text-center scale-90 tracking-tighter truncate leading-none ${
+                    isActive ? activeBlackTextClass : ''
+                  }`}>
+                    {key.label}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
+      {handsOverlay}
     </div>
   );
 });
@@ -647,8 +674,8 @@ export default function App() {
   }, []);
 
   // Player State
-  const [songs, setSongs] = useState<Song[]>([]);
-  const [selectedSongId, setSelectedSongId] = useState<string>('');
+  const [songs, setSongs] = useState<Song[]>(SAMPLE_SONGS);
+  const [selectedSongId, setSelectedSongId] = useState<string>(SAMPLE_SONGS[0]?.id || '');
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [tempoScale, setTempoScale] = useState(1.0);
@@ -661,7 +688,7 @@ export default function App() {
   const [isOriginalAudioMuted, setIsOriginalAudioMuted] = useState(false);
   const [isMidiMuted, setIsMidiMuted] = useState(false);
   const [syncMode, setSyncMode] = useState<'sync' | 'midi-only'>('sync');
-  const [playerViewMode, setPlayerViewMode] = useState<'notes' | 'sheet-music'>('notes');
+  const [playerViewMode, setPlayerViewMode] = useState<'notes' | 'sheet-music' | 'hands-score'>('hands-score');
   const [isMixerOpen, setIsMixerOpen] = useState(false);
   const [isStepInspectionOpen, setIsStepInspectionOpen] = useState(false);
   const [isAdvancedAcousticsOpen, setIsAdvancedAcousticsOpen] = useState(false);
@@ -690,6 +717,13 @@ export default function App() {
   // Piano view configurations ('smart' = auto-zoom around active chords, 'auto' fits song range, 'standard' = 5-octave)
   const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
   const [showNoteLabels, setShowNoteLabels] = useState(true);
+  const [showHandTargetMarkers, setShowHandTargetMarkers] = useState(false);
+  const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
+  const [handsFingeringEngine, setHandsFingeringEngine] = useState<FingeringEngineMode>('handthesia');
+  const [handSize, setHandSize] = useState<HandSize>('medium');
+  const [isHandsLabOpen, setIsHandsLabOpen] = useState(false);
+  const [activeBenchmarkId, setActiveBenchmarkId] = useState<string | null>(null);
+  const [handsLabMetrics, setHandsLabMetrics] = useState<HandsLabMetrics | null>(null);
   const [waterfallSpeed, setWaterfallSpeed] = useState(0.11); // Pixels per MS (compact duration bars & ample lookahead)
 
   // A/B Looping
@@ -833,7 +867,7 @@ export default function App() {
   const statusActiveNotesListRef = useRef<HTMLSpanElement | null>(null);
   const lastDisplayedChordRef = useRef<string>('—');
   const lastDisplayedNotesKeyRef = useRef<string>('');
-  const playerViewModeRef = useRef<'notes' | 'sheet-music'>(playerViewMode);
+  const playerViewModeRef = useRef<'notes' | 'sheet-music' | 'hands-score'>(playerViewMode);
   playerViewModeRef.current = playerViewMode;
   const osmdCursorSyncRef = useRef<((timeMs: number) => void) | null>(null);
   const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
@@ -1053,7 +1087,8 @@ export default function App() {
   }, [isPlayerFullscreen, isPlayerHorizontal, isViewportPortrait]);
 
   useEffect(() => {
-    if (playerViewMode === 'notes') {
+    if (playerViewMode === 'notes' || playerViewMode === 'hands-score') {
+      shouldSnapCameraRef.current = true;
       renderTriggerRef.current?.();
     } else if (playerViewMode === 'sheet-music') {
       osmdCursorSyncRef.current?.(currentTimeMsRef.current);
@@ -1719,6 +1754,16 @@ export default function App() {
 
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
+  const ambientDustRef = useRef<Array<{ x: number; y: number; vy: number; vx: number; size: number; alpha: number }>>(
+    Array.from({ length: 34 }, () => ({
+      x: Math.random(),
+      y: Math.random(),
+      vy: 0.0005 + Math.random() * 0.001,
+      vx: (Math.random() - 0.5) * 0.0004,
+      size: 0.8 + Math.random() * 1.8,
+      alpha: 0.22 + Math.random() * 0.55,
+    }))
+  );
 
   const instrumentRef = useRef<InstrumentType>(instrument);
   instrumentRef.current = instrument;
@@ -2168,15 +2213,33 @@ export default function App() {
     }
   };
 
-  // Subtle warm amber dust motes instead of bright confetti
+  // Subtle warm amber dust motes (or luminous white mist sparks in Monochrome Glow mode)
   const spawnImpactParticles = (pitch: number) => {
     const canvas = canvasRef.current;
-    if (!canvas || particlesRef.current.length > 28) return;
+    const isHandsScore = playerViewModeRef.current === 'hands-score';
+    const maxCount = isHandsScore ? 48 : 28;
+    if (!canvas || particlesRef.current.length > maxCount) return;
 
+    const dpr = window.devicePixelRatio || 1;
     const { startCol, spanCols } = cameraViewportRef.current;
     const { x, width } = getNoteColumnX(pitch, canvas.width, startCol, spanCols);
     const centerX = x + width / 2;
-    const playheadY = canvas.height - 4 * (window.devicePixelRatio || 1);
+    const playheadY = canvas.height - 4 * dpr;
+
+    if (isHandsScore) {
+      for (let i = 0; i < 3; i++) {
+        particlesRef.current.push({
+          x: centerX + (Math.random() - 0.5) * Math.max(8, width * 0.9),
+          y: playheadY - Math.random() * 4 * dpr,
+          vx: (Math.random() - 0.5) * 2.4 * dpr,
+          vy: (-1.4 - Math.random() * 2.5) * dpr,
+          size: 1.0 + Math.random() * 2.1,
+          color: '#ffffff',
+          alpha: 0.85,
+        });
+      }
+      return;
+    }
 
     const particleColor = (pitch >= 60 && activeTheme.treblePrimary) ? activeTheme.treblePrimary : activeTheme.primary;
     for (let i = 0; i < 2; i++) {
@@ -2483,16 +2546,44 @@ export default function App() {
           keyboardTrackRef.current.style.transform = `translate3d(${translatePct}%, 0, 0)`;
         }
 
+        const isHandsScoreMode = playerViewModeRef.current === 'hands-score';
+
         // --- CANVAS WATERFALL RENDERING ---
-        ctx.fillStyle = '#08080a';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        if (isHandsScoreMode) {
+          const smokyGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+          smokyGrad.addColorStop(0, '#101216');
+          smokyGrad.addColorStop(0.55, '#191b22');
+          smokyGrad.addColorStop(1, '#232630');
+          ctx.fillStyle = smokyGrad;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          // Soft ambient drifting embers/dust specks in background
+          const dust = ambientDustRef.current;
+          for (let di = 0; di < dust.length; di++) {
+            const m = dust[di];
+            m.y -= m.vy;
+            m.x += m.vx;
+            if (m.y < -0.02) {
+              m.y = 1.02;
+              m.x = Math.random();
+            }
+            if (m.x < 0) m.x = 1;
+            if (m.x > 1) m.x = 0;
+            ctx.fillStyle = `rgba(255, 255, 255, ${m.alpha})`;
+            const sz = Math.max(1, m.size * dpr);
+            ctx.fillRect(m.x * canvas.width, m.y * canvas.height, sz, sz);
+          }
+        } else {
+          ctx.fillStyle = '#08080a';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
 
         // 1. Subtle rhythmic beat grid lines (batched single stroke)
         const beatIntervalMs = (60000 / (Math.max(30, activeSong ? activeSong.bpm : 120) * tempoScale));
         const beatPx = beatIntervalMs * waterfallSpeed * dpr;
         if (beatPx > 20) {
           const beatOffset = (currentPlaybackTimeMs * waterfallSpeed * dpr) % beatPx;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.015)';
+          ctx.strokeStyle = isHandsScoreMode ? 'rgba(255, 255, 255, 0.028)' : 'rgba(255, 255, 255, 0.015)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           for (let y = playheadY - beatOffset; y >= 0; y -= beatPx) {
@@ -2506,7 +2597,7 @@ export default function App() {
         const colWidth = canvas.width / viewportSpanCols;
         ctx.lineWidth = 1;
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.02)';
+        ctx.strokeStyle = isHandsScoreMode ? 'rgba(255, 255, 255, 0.025)' : 'rgba(255, 255, 255, 0.02)';
         ctx.beginPath();
         for (let idx = 0; idx < regularWhiteLaneIndices.length; idx++) {
           const relIdx = regularWhiteLaneIndices[idx] - viewportStartCol;
@@ -2517,7 +2608,7 @@ export default function App() {
         }
         ctx.stroke();
 
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.strokeStyle = isHandsScoreMode ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.08)';
         ctx.beginPath();
         for (let idx = 0; idx < octaveWhiteLaneIndices.length; idx++) {
           const relIdx = octaveWhiteLaneIndices[idx] - viewportStartCol;
@@ -2530,7 +2621,15 @@ export default function App() {
 
         // 3. Sleek playhead horizon line above the keys
         const isDualTheme = activeTheme.id === 'emerald-cobalt';
-        if (isDualTheme) {
+        if (isHandsScoreMode) {
+          const monoHorizon = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
+          monoHorizon.addColorStop(0, 'rgba(255, 255, 255, 0)');
+          monoHorizon.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)');
+          monoHorizon.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
+          ctx.fillStyle = monoHorizon;
+          ctx.fillRect(0, playheadY - 22 * dpr, canvas.width, canvas.height - (playheadY - 22 * dpr));
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        } else if (isDualTheme) {
           const horizonGlow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
           horizonGlow.addColorStop(0, 'rgba(210, 230, 255, 0)');
           horizonGlow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
@@ -2540,7 +2639,7 @@ export default function App() {
         } else {
           ctx.strokeStyle = 'rgba(216, 186, 127, 0.65)';
         }
-        ctx.lineWidth = 1.2 * dpr;
+        ctx.lineWidth = (isHandsScoreMode ? 1.8 : 1.2) * dpr;
         ctx.beginPath();
         ctx.moveTo(0, playheadY);
         ctx.lineTo(canvas.width, playheadY);
@@ -2563,7 +2662,7 @@ export default function App() {
 
           if (isActive) {
             notesHittingThisFrame.add(note.note);
-            if (isPlaying && Math.random() > 0.88) {
+            if (isPlaying && Math.random() > (isHandsScoreMode ? 0.72 : 0.88)) {
               spawnImpactParticles(note.note);
             }
           }
@@ -2590,61 +2689,125 @@ export default function App() {
           const radius = Math.max(0, Math.min(4.5 * dpr, drawWidth * 0.25, noteHeight * 0.25, maxRadius));
 
           const isTreble = note.note >= 60;
-          const noteFill = isActive
-            ? (isTreble && activeTheme.trebleSecondary ? activeTheme.trebleSecondary : activeTheme.secondary)
-            : (isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary);
-          const noteGlow = (isTreble && activeTheme.trebleGlow) ? activeTheme.trebleGlow : activeTheme.glow;
 
-          if (isActive) {
-            ctx.fillStyle = noteGlow;
-            ctx.globalAlpha = 0.55;
+          if (isHandsScoreMode) {
+            // Monochrome Glow Aesthetic: LH dark charcoal with white outline; RH bright luminous white
+            if (isActive) {
+              // Subtle wispy mist/splash aura at horizon strike
+              const strikeCx = drawX + drawWidth / 2;
+              const mistRadius = Math.max(18 * dpr, drawWidth * 1.4);
+              const mistGrad = ctx.createRadialGradient(strikeCx, playheadY, 1 * dpr, strikeCx, playheadY, mistRadius);
+              mistGrad.addColorStop(0, isTreble ? 'rgba(255, 255, 255, 0.52)' : 'rgba(255, 255, 255, 0.28)');
+              mistGrad.addColorStop(0.55, 'rgba(255, 255, 255, 0.10)');
+              mistGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+              ctx.fillStyle = mistGrad;
+              ctx.beginPath();
+              ctx.arc(strikeCx, playheadY, mistRadius, Math.PI, 0);
+              ctx.fill();
+            }
+
+            ctx.save();
+            if (isTreble) {
+              ctx.shadowColor = isActive ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.55)';
+              ctx.shadowBlur = (isActive ? 14 : 6) * dpr;
+              ctx.fillStyle = isActive ? '#ffffff' : '#f4f6fa';
+            } else {
+              ctx.shadowColor = isActive ? 'rgba(255, 255, 255, 0.65)' : 'rgba(255, 255, 255, 0.24)';
+              ctx.shadowBlur = (isActive ? 10 : 4) * dpr;
+              ctx.fillStyle = isActive ? '#1c2029' : '#101217';
+            }
+
             ctx.beginPath();
             if (typeof ctx.roundRect === 'function') {
-              ctx.roundRect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr, radius + 2 * dpr);
+              ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
             } else {
-              ctx.rect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr);
+              ctx.rect(drawX, topY, drawWidth, noteHeight);
             }
             ctx.fill();
-            ctx.globalAlpha = 1.0;
-          }
+            ctx.restore();
 
-          ctx.fillStyle = noteFill;
-          ctx.beginPath();
-          if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
-          } else {
-            ctx.rect(drawX, topY, drawWidth, noteHeight);
-          }
-          ctx.fill();
+            ctx.strokeStyle = isTreble
+              ? 'rgba(255, 255, 255, 0.98)'
+              : (isActive ? 'rgba(255, 255, 255, 0.98)' : 'rgba(255, 255, 255, 0.86)');
+            ctx.lineWidth = Math.max(1.15, (isTreble ? 1.0 : 1.35) * dpr);
+            ctx.stroke();
 
-          // Subtle crisp edge definition
-          ctx.strokeStyle = isActive ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.20)';
-          ctx.lineWidth = Math.max(1, 0.85 * dpr);
-          ctx.stroke();
+            // Note name anchored cleanly at bottom of bar (black ink on white RH bars, white ink on dark LH bars)
+            const visibleTop = Math.max(0, topY);
+            const visibleBottom = Math.min(playheadY, bottomY);
+            const visibleHeight = visibleBottom - visibleTop;
 
-          // Bold note name (e.g. C, Bb, G) anchored cleanly at the bottom of EVERY falling note
-          const visibleTop = Math.max(0, topY);
-          const visibleBottom = Math.min(playheadY, bottomY);
-          const visibleHeight = visibleBottom - visibleTop;
+            if (showNoteLabels && visibleHeight >= 6 * dpr && drawWidth >= 3.5 * dpr) {
+              const noteLabel = midiToCleanNoteName(note.note, accidentalPref);
+              const maxFitByWidth = noteLabel.length > 1 ? drawWidth * 0.62 : drawWidth * 0.72;
+              const fontSize = Math.max(6.5 * dpr, Math.min(13.5 * dpr, maxFitByWidth, visibleHeight * 0.68));
+              const labelX = drawX + drawWidth / 2;
+              const bottomAnchorOffset = Math.min(visibleHeight / 2, Math.max(fontSize * 0.72, drawWidth * 0.44));
+              const labelY = visibleBottom - bottomAnchorOffset;
 
-          if (showNoteLabels && visibleHeight >= 6 * dpr && drawWidth >= 3.5 * dpr) {
-            const noteLabel = midiToCleanNoteName(note.note, accidentalPref);
-            const maxFitByWidth = noteLabel.length > 1 ? drawWidth * 0.62 : drawWidth * 0.72;
-            const fontSize = Math.max(6.5 * dpr, Math.min(13.5 * dpr, maxFitByWidth, visibleHeight * 0.68));
-            const labelX = drawX + drawWidth / 2;
-            const bottomAnchorOffset = Math.min(visibleHeight / 2, Math.max(fontSize * 0.72, drawWidth * 0.44));
-            const labelY = visibleBottom - bottomAnchorOffset;
-
-            ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            if (activeTheme.labelColor === '#ffffff') {
-              ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
-              ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
-              ctx.strokeText(noteLabel, labelX, labelY);
+              ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillStyle = isTreble ? '#14161d' : '#ffffff';
+              ctx.fillText(noteLabel, labelX, labelY);
             }
-            ctx.fillStyle = activeTheme.labelColor || '#161005';
-            ctx.fillText(noteLabel, labelX, labelY);
+          } else {
+            const noteFill = isActive
+              ? (isTreble && activeTheme.trebleSecondary ? activeTheme.trebleSecondary : activeTheme.secondary)
+              : (isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary);
+            const noteGlow = (isTreble && activeTheme.trebleGlow) ? activeTheme.trebleGlow : activeTheme.glow;
+
+            if (isActive) {
+              ctx.fillStyle = noteGlow;
+              ctx.globalAlpha = 0.55;
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr, radius + 2 * dpr);
+              } else {
+                ctx.rect(drawX - 2 * dpr, topY - 2 * dpr, drawWidth + 4 * dpr, noteHeight + 4 * dpr);
+              }
+              ctx.fill();
+              ctx.globalAlpha = 1.0;
+            }
+
+            ctx.fillStyle = noteFill;
+            ctx.beginPath();
+            if (typeof ctx.roundRect === 'function') {
+              ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+            } else {
+              ctx.rect(drawX, topY, drawWidth, noteHeight);
+            }
+            ctx.fill();
+
+            // Subtle crisp edge definition
+            ctx.strokeStyle = isActive ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.20)';
+            ctx.lineWidth = Math.max(1, 0.85 * dpr);
+            ctx.stroke();
+
+            // Bold note name (e.g. C, Bb, G) anchored cleanly at the bottom of EVERY falling note
+            const visibleTop = Math.max(0, topY);
+            const visibleBottom = Math.min(playheadY, bottomY);
+            const visibleHeight = visibleBottom - visibleTop;
+
+            if (showNoteLabels && visibleHeight >= 6 * dpr && drawWidth >= 3.5 * dpr) {
+              const noteLabel = midiToCleanNoteName(note.note, accidentalPref);
+              const maxFitByWidth = noteLabel.length > 1 ? drawWidth * 0.62 : drawWidth * 0.72;
+              const fontSize = Math.max(6.5 * dpr, Math.min(13.5 * dpr, maxFitByWidth, visibleHeight * 0.68));
+              const labelX = drawX + drawWidth / 2;
+              const bottomAnchorOffset = Math.min(visibleHeight / 2, Math.max(fontSize * 0.72, drawWidth * 0.44));
+              const labelY = visibleBottom - bottomAnchorOffset;
+
+              ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              if (activeTheme.labelColor === '#ffffff') {
+                ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.28)';
+                ctx.strokeText(noteLabel, labelX, labelY);
+              }
+              ctx.fillStyle = activeTheme.labelColor || '#161005';
+              ctx.fillText(noteLabel, labelX, labelY);
+            }
           }
         }
 
@@ -2655,8 +2818,8 @@ export default function App() {
             const p = particles[i];
             p.x += p.vx;
             p.y += p.vy;
-            p.vy += 0.03;
-            p.alpha -= 0.024;
+            p.vy += 0.03 * dpr;
+            p.alpha -= isHandsScoreMode ? 0.032 : 0.024;
 
             if (p.alpha <= 0) {
               particles.splice(i, 1);
@@ -2754,6 +2917,9 @@ export default function App() {
   }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, keyboardRange, tempoScale, transpose, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
 
   const handleSongChange = (songId: string) => {
+    if (!songId.startsWith('bench-')) {
+      setActiveBenchmarkId(null);
+    }
     setSelectedSongId(songId);
     setTranspose(0);
     setIsPlaying(false);
@@ -2778,6 +2944,23 @@ export default function App() {
     osmdCursorSyncRef.current?.(0);
     shouldSnapCameraRef.current = true;
     if (renderTriggerRef.current) renderTriggerRef.current();
+  };
+
+  const handleSelectBenchmark = (bm: BenchmarkSequence) => {
+    const benchSong: Song = {
+      id: bm.id,
+      title: bm.title,
+      composer: 'PitchScribe Hands Lab',
+      difficulty: 'Intermediate',
+      genre: 'Etude Benchmark',
+      bpm: bm.bpm,
+      durationMs: bm.durationMs,
+      key: 'C Major',
+      notes: bm.notes,
+    };
+    setSongs((prev) => [benchSong, ...prev.filter((s) => s.id !== benchSong.id)]);
+    setActiveBenchmarkId(bm.id);
+    handleSongChange(bm.id);
   };
 
   const handlePlayPause = async () => {
@@ -4601,7 +4784,7 @@ export default function App() {
                     <div
                       role="tablist"
                       aria-label="Player display mode"
-                      className="inline-grid grid-cols-2 gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full shrink-0"
+                      className="inline-flex items-center gap-0.5 sm:gap-1 p-1 bg-[#16161a] border border-white/[0.06] rounded-full shrink-0"
                     >
                       <button
                         type="button"
@@ -4610,7 +4793,7 @@ export default function App() {
                         onClick={() => {
                           setPlayerViewMode('notes');
                         }}
-                        className={`min-h-[34px] px-3 sm:px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                        className={`min-h-[34px] px-2.5 sm:px-3.5 py-1 text-[11px] sm:text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                           playerViewMode === 'notes'
                             ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
                             : 'text-[#858076] hover:text-[#c9c4b9]'
@@ -4625,13 +4808,28 @@ export default function App() {
                         onClick={() => {
                           setPlayerViewMode('sheet-music');
                         }}
-                        className={`min-h-[34px] px-3 sm:px-3.5 py-1 text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap ${
+                        className={`min-h-[34px] px-2.5 sm:px-3.5 py-1 text-[11px] sm:text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                           playerViewMode === 'sheet-music'
                             ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
                             : 'text-[#858076] hover:text-[#c9c4b9]'
                         }`}
                       >
                         Sheet Music
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={playerViewMode === 'hands-score'}
+                        onClick={() => {
+                          setPlayerViewMode('hands-score');
+                        }}
+                        className={`min-h-[34px] px-2.5 sm:px-3.5 py-1 text-[11px] sm:text-xs font-sans rounded-full transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                          playerViewMode === 'hands-score'
+                            ? 'bg-[#c5a059] text-[#09090b] font-semibold shadow-sm'
+                            : 'text-[#858076] hover:text-[#c9c4b9]'
+                        }`}
+                      >
+                        Hands &amp; Score
                       </button>
                     </div>
 
@@ -4786,7 +4984,7 @@ export default function App() {
                 <div
                   onClick={isPlayerFullscreen ? handleFullscreenBoardTap : undefined}
                   onDoubleClick={isPlayerFullscreen ? handleFullscreenBoardDoubleTap : undefined}
-                  className={`player-canvas relative w-full bg-[#08080a] overflow-hidden ${isPlayerFullscreen ? 'cursor-pointer' : ''} ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}
+                  className={`player-canvas ${playerViewMode === 'hands-score' ? 'player-canvas-hands-score' : ''} relative w-full bg-[#08080a] overflow-hidden ${isPlayerFullscreen ? 'cursor-pointer' : ''} ${playerViewMode === 'sheet-music' ? 'hidden' : ''}`}
                 >
                   <canvas 
                     ref={canvasRef} 
@@ -4881,12 +5079,34 @@ export default function App() {
                           <Keyboard className="w-3.5 h-3.5 text-[#c5a059]" />
                           <span>Click keys or play home row [A S D F G H J K L]</span>
                         </div>
-                        <button 
-                          onClick={() => setShowNoteLabels(!showNoteLabels)}
-                          className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
-                        >
-                          {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {playerViewMode === 'hands-score' && (
+                            <>
+                              <button
+                                onClick={() => setIsHandsLabOpen((v) => !v)}
+                                className={`text-[11px] transition-colors cursor-pointer ${
+                                  isHandsLabOpen
+                                    ? 'text-[#c5a059] font-medium'
+                                    : 'text-[#858076] hover:text-[#ede8df]'
+                                }`}
+                              >
+                                {isHandsLabOpen ? 'Close Lab' : 'Hands Lab'}
+                              </button>
+                              <button
+                                onClick={() => setShowHandTargetMarkers((v) => !v)}
+                                className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                              >
+                                {showHandTargetMarkers ? 'Hide Targets' : 'Show Targets'}
+                              </button>
+                            </>
+                          )}
+                          <button 
+                            onClick={() => setShowNoteLabels(!showNoteLabels)}
+                            className="text-[11px] text-[#858076] hover:text-[#ede8df] transition-colors cursor-pointer"
+                          >
+                            {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -4902,7 +5122,62 @@ export default function App() {
                       themeId={activeTheme.id}
                       isFullscreen={isPlayerFullscreen}
                       isHorizontal={isPlayerHorizontal || !isViewportPortrait}
+                      isHandsMode={playerViewMode === 'hands-score'}
+                      handsOverlay={
+                        playerViewMode === 'hands-score' ? (
+                          <PianoHandsOverlay
+                            activeNotes={activeNotes}
+                            keysLayoutMap={keysLayoutMap}
+                            numWhiteKeys={numWhiteKeys}
+                            cameraViewportRef={cameraViewportRef}
+                            currentTimeMsRef={currentTimeMsRef}
+                            isPlaying={isPlaying}
+                            showTargetMarkers={showHandTargetMarkers}
+                            subscribeToActiveKeys={subscribeToActiveKeys}
+                            engineMode={handsEngineMode}
+                            fingeringEngine={handsFingeringEngine}
+                            handSize={handSize}
+                            tempoScale={tempoScale}
+                            onMetricsUpdate={setHandsLabMetrics}
+                          />
+                        ) : null
+                      }
                     />
+
+                    {/* 3b. Bottom Live Sheet Music & Chords Strip (Hands & Score mode) */}
+                    {playerViewMode === 'hands-score' && (
+                      <LiveSheetMusicStrip
+                        songTitle={activeSong.title}
+                        activeNotes={activeNotes}
+                        allChords={allChords}
+                        bpm={activeSong.bpm}
+                        accidentalPreference={getAccidentalPreference(activeSong?.key, transpose)}
+                        currentTimeMsRef={currentTimeMsRef}
+                        isFullscreen={isPlayerFullscreen}
+                        onBoardTap={isPlayerFullscreen ? handleFullscreenBoardTap : undefined}
+                        onBoardDoubleTap={isPlayerFullscreen ? handleFullscreenBoardDoubleTap : undefined}
+                      />
+                    )}
+
+                    {/* 3c. Collapsible Hands Lab Drawer (Hands & Score mode, non-fullscreen) */}
+                    {playerViewMode === 'hands-score' && !isPlayerFullscreen && (
+                      <HandsLabPanel
+                        isOpen={isHandsLabOpen}
+                        engineMode={handsEngineMode}
+                        onEngineModeChange={setHandsEngineMode}
+                        fingeringEngine={handsFingeringEngine}
+                        onFingeringEngineChange={setHandsFingeringEngine}
+                        handSize={handSize}
+                        onHandSizeChange={setHandSize}
+                        tempoScale={tempoScale}
+                        onTempoChange={setTempoScale}
+                        showTargetMarkers={showHandTargetMarkers}
+                        onToggleTargetMarkers={() => setShowHandTargetMarkers((v) => !v)}
+                        activeBenchmarkId={activeBenchmarkId}
+                        onSelectBenchmark={handleSelectBenchmark}
+                        metrics={handsLabMetrics}
+                      />
+                    )}
                   </>
                 )}
 

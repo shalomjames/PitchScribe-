@@ -1,0 +1,18 @@
+PITCHSCRIBE 3D PIANO HANDS - THIRD-PARTY NOTICES
+==================================================
+
+1. Meta Momentum Human Rig (MHR) - Apache License 2.0
+   https://github.com/facebookresearch/MHR
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+
+2. Etude - MIT-0 License
+   https://github.com/knervous/Etude
+   Copyright (c) 2026 Paul Johnson
+
+3. Hand-thesia (pygame-piano-animator) - MIT License
+   https://github.com/V9011N/pygame-piano-animator
+
+4. MediaPipe Hands - Apache License 2.0
+   https://github.com/google-ai-edge/mediapipe
+
+5. Human Skin Texture - CC0 1.0 Universal

@@ -173,6 +173,25 @@ input[type="range"] {
   .player-keyboard { height: clamp(84px, 30dvh, 150px) !important; }
 }
 
+.player-canvas-hands-score {
+  height: clamp(210px, calc(100dvh - 455px), 340px);
+}
+@media (min-width: 640px) {
+  .player-canvas-hands-score {
+    height: clamp(230px, calc(100dvh - 460px), 360px);
+  }
+}
+@media (min-width: 1024px) {
+  .player-canvas-hands-score {
+    height: 360px;
+  }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .player-canvas-hands-score {
+    height: clamp(110px, calc(100dvh - 230px), 240px);
+  }
+}
+
 .player-console-fullscreen .player-canvas {
   height: auto !important;
   flex: 1 1 0%;

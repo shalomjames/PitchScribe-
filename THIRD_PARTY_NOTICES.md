@@ -19,12 +19,21 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-## 2. Bundled Hand Rig Assets
+## 2. Étude (MHR hand runtime) and MHR-derived hand asset
+- **Repository**: https://github.com/knervous/Etude @ a079336dc75f4193c2bf83cc6db551679d9fdb54
+- **License**: MIT-0 (code, `src/hands/etude/LICENSE`); the hand model (`public/models/etude-hand.glb`,
+  upstream `public/hand.glb`) is built from Meta's MHR body-model mean hand (Apache-2.0).
+- **Usage**: Anatomical 20-bone hand/forearm rig (`rig.ts`), sizing, motion planning (`motion.ts`),
+  IK (`ik.ts`, `chain.ts`, `kernel.wasm`), pose solving and worker baking (`pose.ts`, `bake*.ts`).
+  Full upstream notices: `docs/etude-third-party-notices.txt`. PitchScribe's MIDI->Score bridge is
+  `src/hands/etude/midiScore.ts` (not upstream code). See `docs/etude-integration.md`.
+
+## 3. Bundled Hand Rig Assets (legacy fallback)
 - **Files**: `public/models/hand_L.glb`, `public/models/hand_R.glb`
 - **License**: CC0 1.0 Universal (`CC0-1.0`)
 - **Usage**: Skinned hand and forearm meshes with procedural skin texture used by the
   3D piano hands overlay.
 
-## 3. Three.js & React Three Fiber
+## 4. Three.js & React Three Fiber
 - **Three.js**: MIT License — https://github.com/mrdoob/three.js
 - **@react-three/fiber**: MIT License — https://github.com/pmndrs/react-three-fiber

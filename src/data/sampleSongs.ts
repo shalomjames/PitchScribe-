@@ -90,82 +90,6 @@ const MELODY_NOTES: MIDINote[] = [
   { note: 60, time: 15500, duration: 1100, velocity: 85, channel: 0 },
 ];
 
-// 2. Chord Progression Baseline: Expressive Cadence with Repeated Chords & Wrist Bounce
-const CHORD_NOTES: MIDINote[] = [
-  // C Major - Beat 1 (Sustained)
-  { note: 48, time: 500, duration: 800, velocity: 86, channel: 1 },
-  { note: 55, time: 500, duration: 800, velocity: 84, channel: 1 },
-  { note: 60, time: 500, duration: 800, velocity: 90, channel: 0 },
-  { note: 64, time: 500, duration: 800, velocity: 88, channel: 0 },
-  { note: 67, time: 500, duration: 800, velocity: 88, channel: 0 },
-  { note: 72, time: 500, duration: 800, velocity: 92, channel: 0 }, // C-E-G-C octave chord
-
-  // C Major - Repeated Rhythmic Pulse (Tests wrist bounce on repeated strike)
-  { note: 60, time: 1400, duration: 320, velocity: 92, channel: 0 },
-  { note: 64, time: 1400, duration: 320, velocity: 90, channel: 0 },
-  { note: 67, time: 1400, duration: 320, velocity: 90, channel: 0 },
-  { note: 72, time: 1400, duration: 320, velocity: 94, channel: 0 },
-
-  { note: 60, time: 1800, duration: 320, velocity: 94, channel: 0 },
-  { note: 64, time: 1800, duration: 320, velocity: 92, channel: 0 },
-  { note: 67, time: 1800, duration: 320, velocity: 92, channel: 0 },
-  { note: 72, time: 1800, duration: 320, velocity: 96, channel: 0 },
-
-  // A minor (Am)
-  { note: 45, time: 2400, duration: 900, velocity: 85, channel: 1 },
-  { note: 52, time: 2400, duration: 900, velocity: 84, channel: 1 },
-  { note: 57, time: 2400, duration: 900, velocity: 88, channel: 0 },
-  { note: 60, time: 2400, duration: 900, velocity: 88, channel: 0 },
-  { note: 64, time: 2400, duration: 900, velocity: 90, channel: 0 },
-  { note: 69, time: 2400, duration: 900, velocity: 92, channel: 0 },
-
-  // Am Repeated Pulse
-  { note: 57, time: 3400, duration: 320, velocity: 90, channel: 0 },
-  { note: 60, time: 3400, duration: 320, velocity: 90, channel: 0 },
-  { note: 64, time: 3400, duration: 320, velocity: 92, channel: 0 },
-  { note: 69, time: 3400, duration: 320, velocity: 94, channel: 0 },
-
-  // F Major
-  { note: 41, time: 4000, duration: 900, velocity: 86, channel: 1 },
-  { note: 48, time: 4000, duration: 900, velocity: 85, channel: 1 },
-  { note: 53, time: 4000, duration: 900, velocity: 88, channel: 0 },
-  { note: 57, time: 4000, duration: 900, velocity: 88, channel: 0 },
-  { note: 60, time: 4000, duration: 900, velocity: 90, channel: 0 },
-  { note: 65, time: 4000, duration: 900, velocity: 92, channel: 0 },
-
-  // G Dominant 7th (G7)
-  { note: 43, time: 5200, duration: 900, velocity: 88, channel: 1 },
-  { note: 50, time: 5200, duration: 900, velocity: 86, channel: 1 },
-  { note: 55, time: 5200, duration: 900, velocity: 88, channel: 0 },
-  { note: 59, time: 5200, duration: 900, velocity: 90, channel: 0 },
-  { note: 62, time: 5200, duration: 900, velocity: 90, channel: 0 },
-  { note: 67, time: 5200, duration: 900, velocity: 94, channel: 0 },
-
-  // Grand C Major Resolution
-  { note: 48, time: 6400, duration: 1800, velocity: 90, channel: 1 },
-  { note: 55, time: 6400, duration: 1800, velocity: 88, channel: 1 },
-  { note: 60, time: 6400, duration: 1800, velocity: 92, channel: 0 },
-  { note: 64, time: 6400, duration: 1800, velocity: 90, channel: 0 },
-  { note: 67, time: 6400, duration: 1800, velocity: 92, channel: 0 },
-  { note: 72, time: 6400, duration: 1800, velocity: 96, channel: 0 },
-];
-
-// 3. Two-Octave Scale Baseline: C Major (C4 to C6, Ascending & Descending)
-const SCALE_PITCHES_ASC = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 83, 84];
-const SCALE_PITCHES_DESC = [83, 81, 79, 77, 76, 74, 72, 71, 69, 67, 65, 64, 62, 60];
-const SCALE_NOTES: MIDINote[] = [];
-let scaleClock = 600;
-const STEP_MS = 260;
-for (const p of SCALE_PITCHES_ASC) {
-  SCALE_NOTES.push({ note: p, time: scaleClock, duration: 230, velocity: 86, channel: 0 });
-  scaleClock += STEP_MS;
-}
-scaleClock += 100; // brief crest pause at top C6
-for (const p of SCALE_PITCHES_DESC) {
-  SCALE_NOTES.push({ note: p, time: scaleClock, duration: 230, velocity: 86, channel: 0 });
-  scaleClock += STEP_MS;
-}
-
 // 4. Two-Hand Polyphony Baseline: J.S. Bach - Minuet in G Major (BWV Anh. 114)
 const BACH_NOTES: MIDINote[] = [
   // Measure 1
@@ -250,35 +174,6 @@ export const SAMPLE_SONGS: Song[] = [
       { chord: 'C', time: 12500, duration: 2000 },
       { chord: 'C', time: 14500, duration: 2500 },
     ],
-  },
-  {
-    id: 'baseline-chord-progression',
-    title: 'Chord Progression & Cadence',
-    composer: 'Harmonic Baseline',
-    difficulty: 'Intermediate',
-    genre: 'Classical / Harmonic',
-    durationMs: 9000,
-    bpm: 90,
-    key: 'C Major',
-    notes: CHORD_NOTES,
-    chords: [
-      { chord: 'C', time: 500, duration: 1800 },
-      { chord: 'Am', time: 2400, duration: 1500 },
-      { chord: 'F', time: 4000, duration: 1100 },
-      { chord: 'G7', time: 5200, duration: 1100 },
-      { chord: 'C', time: 6400, duration: 2200 },
-    ],
-  },
-  {
-    id: 'baseline-two-octave-scale',
-    title: 'Two-Octave Scale (C Major)',
-    composer: 'Technique Baseline',
-    difficulty: 'Intermediate',
-    genre: 'Exercise',
-    durationMs: scaleClock + 1000,
-    bpm: 110,
-    key: 'C Major',
-    notes: SCALE_NOTES,
   },
   {
     id: 'baseline-two-hand-passage',

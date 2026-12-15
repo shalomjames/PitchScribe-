@@ -188,6 +188,19 @@ interface Theme {
   trebleSecondary?: string; // Optional treble/right-hand active strike color
   trebleGlow?: string;      // Optional treble/right-hand active glow
   labelColor?: string;      // Note name label color inside falling bars
+  // Optional presentation extensions (absent = Champagne Gold behavior, unchanged):
+  noteStyle?: 'solid' | 'neon'; // 'neon' = transparent fill + bright outline (no shadowBlur)
+  noteFillTint?: string;        // rgba fill for neon notes (bass)
+  trebleNoteFillTint?: string;  // rgba fill for neon treble notes
+  bgTop?: string;               // waterfall background gradient stops (pre-rendered via cached gradient)
+  bgMid?: string;
+  bgBottom?: string;
+  dustColor?: string;           // ambient dust tint prefix, e.g. 'rgba(190,214,255,'
+  stars?: boolean;              // pre-rendered static starfield blit
+  rain?: boolean;               // cheap pooled falling streaks
+  particleRate?: number;        // spawn-rate multiplier (default 1)
+  particleSpeed?: number;       // particle vy multiplier (default 1)
+  horizonColor?: string;        // playhead horizon line color
 }
 
 // Hands default-on threshold: songs with at most this many instruments (the count shown in the
@@ -196,21 +209,28 @@ interface Theme {
 const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 2;
 
 const VISUAL_THEMES: Theme[] = [
-  {
-    name: 'Emerald & Cobalt',
-    id: 'emerald-cobalt',
-    primary: '#2ab873',
-    secondary: '#45e095',
-    glow: 'rgba(42, 184, 115, 0.45)',
-    treblePrimary: '#357cf6',
-    trebleSecondary: '#64a1ff',
-    trebleGlow: 'rgba(53, 124, 246, 0.45)',
-    labelColor: '#ffffff',
-  },
+  // Default theme — rendered exactly as before (solid notes, smoky background).
   { name: 'Champagne Gold', id: 'champagne', primary: '#d8ba7f', secondary: '#f7f2e7', glow: 'rgba(216, 186, 127, 0.4)', labelColor: '#161005' },
-  { name: 'Concert Ivory', id: 'ivory', primary: '#ded7c8', secondary: '#ffffff', glow: 'rgba(222, 215, 200, 0.35)', labelColor: '#161005' },
-  { name: 'Aged Ochre', id: 'ochre', primary: '#c49552', secondary: '#f0d9b5', glow: 'rgba(196, 149, 82, 0.4)', labelColor: '#161005' },
-  { name: 'Smoky Platinum', id: 'platinum', primary: '#b8b5af', secondary: '#e8e6e3', glow: 'rgba(184, 181, 175, 0.35)', labelColor: '#161005' }
+  {
+    name: 'Midnight Neon', id: 'midnight-neon',
+    primary: '#ff9e45', secondary: '#ffd9a8', glow: 'rgba(255, 158, 69, 0.5)',
+    treblePrimary: '#c4b5fd', trebleSecondary: '#e9d5ff', trebleGlow: 'rgba(196, 181, 253, 0.55)',
+    labelColor: '#ffffff',
+    noteStyle: 'neon',
+    noteFillTint: 'rgba(255, 158, 69, 0.10)', trebleNoteFillTint: 'rgba(196, 181, 253, 0.10)',
+    bgTop: '#020617', bgMid: '#0a1836', bgBottom: '#132c52',
+    dustColor: 'rgba(190, 214, 255,', stars: true, particleRate: 0.7, particleSpeed: 0.55,
+    horizonColor: 'rgba(216, 180, 254, 0.95)',
+  },
+  {
+    name: 'Ember Rain', id: 'ember-rain',
+    primary: '#f5c542', secondary: '#ffedb0', glow: 'rgba(245, 197, 66, 0.5)',
+    labelColor: '#201300',
+    noteStyle: 'solid',
+    bgTop: '#050505', bgMid: '#0d0b09', bgBottom: '#1a130a',
+    dustColor: 'rgba(255, 220, 150,', rain: true, particleRate: 1.15, particleSpeed: 1.0,
+    horizonColor: 'rgba(255, 224, 138, 0.95)',
+  },
 ];
 
 const SHARP_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -302,6 +322,8 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
   const isDualColorTheme = themeId === 'emerald-cobalt';
+  const isMidnightTheme = themeId === 'midnight-neon';
+  const isEmberTheme = themeId === 'ember-rain';
 
   useEffect(() => {
     if (!subscribeToActiveKeys) return;
@@ -334,7 +356,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             const isTreble = key.note >= 60;
             const isC = key.label.startsWith('C');
 
-            const activeWhiteClass = isHandsMode
+            const activeWhiteClass = isMidnightTheme
+              ? 'bg-gradient-to-b from-[#f5efff] via-[#e9d5ff] to-[#c4b5fd] border-b-[2px] border-[#a78bfa] shadow-[0_0_24px_rgba(196,141,255,0.9),inset_0_-4px_12px_rgba(255,255,255,0.9)] translate-y-[1px] z-10'
+              : isEmberTheme
+              ? 'bg-gradient-to-b from-[#fffbe8] via-[#ffe9a8] to-[#f5c542] border-b-[2px] border-[#d9a521] shadow-[0_0_24px_rgba(245,197,66,0.9),inset_0_-4px_12px_rgba(255,240,200,0.9)] translate-y-[1px] z-10'
+              : isHandsMode
               ? 'bg-gradient-to-b from-[#ffffff] via-[#ffffff] to-[#e6ecf5] border-b-[2px] border-[#cbd5e1] shadow-[0_0_24px_rgba(255,255,255,0.9),inset_0_-4px_12px_rgba(255,255,255,0.9)] translate-y-[1px] z-10'
               : isDualColorTheme
                 ? isTreble
@@ -389,7 +415,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             const leftOffset = (key.whiteIndex + 0.64) * colWidthPercent;
             const keyWidth = colWidthPercent * 0.72;
 
-            const activeBlackClass = isHandsMode
+            const activeBlackClass = isMidnightTheme
+              ? 'bg-gradient-to-b from-[#e9d5ff] via-[#d8b4fe] to-[#a855f7] text-[#2e1065] border-b-[2px] border-[#c084fc] shadow-[0_0_20px_rgba(217,70,239,0.85)] translate-y-[1px]'
+              : isEmberTheme
+              ? 'bg-gradient-to-b from-[#ffe3ec] via-[#ffb3c8] to-[#f472b6] text-[#500724] border-b-[2px] border-[#fb7185] shadow-[0_0_20px_rgba(244,114,182,0.85)] translate-y-[1px]'
+              : isHandsMode
               ? 'bg-gradient-to-b from-[#ffffff] via-[#e2e6f0] to-[#b5bccb] text-[#111318] border-b-[2px] border-[#ffffff] shadow-[0_0_20px_rgba(255,255,255,0.85)] translate-y-[1px]'
               : isDualColorTheme
                 ? isTreble
@@ -718,7 +748,7 @@ export default function App() {
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
   const [isPreparingPlayback, setIsPreparingPlayback] = useState<boolean>(false);
   const [loadingInstrument, setLoadingInstrument] = useState<string>('grand');
-  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Emerald & Cobalt
+  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default: Champagne Gold
   
   // Piano view configurations ('smart' = auto-zoom around active chords, 'auto' fits song range, 'standard' = 5-octave)
   const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
@@ -1849,7 +1879,9 @@ export default function App() {
 
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
-  const gradientCacheRef = useRef<{ h: number; dpr: number; smoky: CanvasGradient; mono: CanvasGradient; glow: CanvasGradient } | null>(null);
+  const gradientCacheRef = useRef<{ h: number; dpr: number; themeId: string; smoky: CanvasGradient; mono: CanvasGradient; glow: CanvasGradient } | null>(null);
+  const starCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const rainSeedsRef = useRef<Array<{ x: number; yOff: number; len: number; spd: number; a: number }> | null>(null);
   const ambientDustRef = useRef<Array<{ x: number; y: number; vy: number; vx: number; size: number; alpha: number }>>(
     Array.from({ length: 34 }, () => ({
       x: Math.random(),
@@ -2328,7 +2360,7 @@ export default function App() {
           x: centerX + (Math.random() - 0.5) * Math.max(8, width * 0.9),
           y: playheadY - Math.random() * 4 * dpr,
           vx: (Math.random() - 0.5) * 2.4 * dpr,
-          vy: (-1.4 - Math.random() * 2.5) * dpr,
+          vy: (-1.4 - Math.random() * 2.5) * dpr * (activeTheme.particleSpeed ?? 1),
           size: 1.0 + Math.random() * 2.1,
           color: '#ffffff',
           alpha: 0.85,
@@ -2343,7 +2375,7 @@ export default function App() {
         x: centerX + (Math.random() - 0.5) * 6,
         y: playheadY + (Math.random() - 0.5) * 2,
         vx: (Math.random() - 0.5) * 1.5,
-        vy: -1.0 - Math.random() * 1.8,
+        vy: (-1.0 - Math.random() * 1.8) * (activeTheme.particleSpeed ?? 1),
         size: 1.2 + Math.random() * 1.8,
         color: particleColor,
         alpha: 0.75
@@ -2647,14 +2679,18 @@ export default function App() {
         // --- CANVAS WATERFALL RENDERING ---
         // Gradients depend only on canvas height/dpr: build once per size, reuse every frame.
         let gc = gradientCacheRef.current;
-        if (!gc || gc.h !== canvas.height || gc.dpr !== dpr) {
+        if (!gc || gc.h !== canvas.height || gc.dpr !== dpr || gc.themeId !== activeTheme.id) {
           const smoky = ctx.createLinearGradient(0, 0, 0, canvas.height);
-          smoky.addColorStop(0, '#101216'); smoky.addColorStop(0.55, '#191b22'); smoky.addColorStop(1, '#232630');
+          if (activeTheme.bgTop) {
+            smoky.addColorStop(0, activeTheme.bgTop); smoky.addColorStop(0.55, activeTheme.bgMid || activeTheme.bgTop); smoky.addColorStop(1, activeTheme.bgBottom || activeTheme.bgMid || activeTheme.bgTop);
+          } else {
+            smoky.addColorStop(0, '#101216'); smoky.addColorStop(0.55, '#191b22'); smoky.addColorStop(1, '#232630');
+          }
           const mono = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
           mono.addColorStop(0, 'rgba(255, 255, 255, 0)'); mono.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)'); mono.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
           const glow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
           glow.addColorStop(0, 'rgba(210, 230, 255, 0)'); glow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
-          gc = { h: canvas.height, dpr, smoky, mono, glow };
+          gc = { h: canvas.height, dpr, themeId: activeTheme.id, smoky, mono, glow };
           gradientCacheRef.current = gc;
         }
         if (isHandsScoreMode) {
@@ -2673,13 +2709,60 @@ export default function App() {
             }
             if (m.x < 0) m.x = 1;
             if (m.x > 1) m.x = 0;
-            ctx.fillStyle = `rgba(255, 255, 255, ${m.alpha})`;
+            ctx.fillStyle = activeTheme.dustColor ? `${activeTheme.dustColor}${m.alpha})` : `rgba(255, 255, 255, ${m.alpha})`;
             const sz = Math.max(1, m.size * dpr);
             ctx.fillRect(m.x * canvas.width, m.y * canvas.height, sz, sz);
           }
+        } else if (activeTheme.bgTop) {
+          ctx.fillStyle = gc.smoky;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
         } else {
           ctx.fillStyle = '#08080a';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        // Theme sky dressing (cheap): pre-rendered starfield blit / pooled rain streaks.
+        if (activeTheme.stars) {
+          const starKey = `${canvas.width}x${canvas.height}`;
+          let sc = starCacheRef.current;
+          if (!sc || sc.key !== starKey) {
+            const c = document.createElement('canvas');
+            c.width = canvas.width; c.height = canvas.height;
+            const g = c.getContext('2d');
+            if (g) {
+              let seed = 987654321;
+              const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+              for (let i = 0; i < 90; i++) {
+                g.fillStyle = `rgba(200, 220, 255, ${0.25 + rnd() * 0.55})`;
+                g.beginPath(); g.arc(rnd() * canvas.width, rnd() * canvas.height, (0.6 + rnd() * 1.3) * dpr, 0, Math.PI * 2); g.fill();
+              }
+              for (let i = 0; i < 12; i++) {
+                g.fillStyle = `rgba(170, 200, 255, ${0.10 + rnd() * 0.10})`;
+                g.beginPath(); g.arc(rnd() * canvas.width, rnd() * canvas.height, (2 + rnd() * 3) * dpr, 0, Math.PI * 2); g.fill();
+              }
+            }
+            sc = { key: starKey, canvas: c };
+            starCacheRef.current = sc;
+          }
+          ctx.drawImage(sc.canvas, 0, 0);
+        }
+        if (activeTheme.rain) {
+          if (!rainSeedsRef.current) {
+            let seed = 246813579;
+            const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+            rainSeedsRef.current = Array.from({ length: 26 }, () => ({ x: rnd(), yOff: rnd(), len: 22 + rnd() * 46, spd: 0.7 + rnd() * 0.7, a: 0.05 + rnd() * 0.13 }));
+          }
+          const nowMs = performance.now();
+          ctx.lineWidth = Math.max(1, dpr);
+          for (const s of rainSeedsRef.current) {
+            const y = (((s.yOff + nowMs * 0.00022 * s.spd) % 1.15) - 0.07) * canvas.height;
+            const x = s.x * canvas.width;
+            ctx.strokeStyle = `rgba(255, 230, 180, ${s.a})`;
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x - s.len * 0.06 * dpr, y + s.len * dpr);
+            ctx.stroke();
+          }
         }
 
         // 1. Subtle rhythmic beat grid lines (batched single stroke)
@@ -2736,6 +2819,7 @@ export default function App() {
         } else {
           ctx.strokeStyle = 'rgba(216, 186, 127, 0.65)';
         }
+        if (activeTheme.horizonColor) ctx.strokeStyle = activeTheme.horizonColor;
         ctx.lineWidth = (isHandsScoreMode ? 1.8 : 1.2) * dpr;
         ctx.beginPath();
         ctx.moveTo(0, playheadY);
@@ -2759,7 +2843,7 @@ export default function App() {
 
           if (isActive) {
             notesHittingThisFrame.add(note.note);
-            if (isPlaying && Math.random() > (isHandsScoreMode ? 0.72 : 0.88)) {
+            if (isPlaying && Math.random() < (isHandsScoreMode ? 0.28 : 0.12) * (activeTheme.particleRate ?? 1)) {
               spawnImpactParticles(note.note);
             }
           }
@@ -2803,6 +2887,41 @@ export default function App() {
               ctx.fill();
             }
 
+            const traceNotePath = () => {
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+            };
+            const isChampagneTheme = activeTheme.id === 'champagne';
+            const neonHands = !isChampagneTheme && activeTheme.noteStyle === 'neon';
+            if (neonHands) {
+              const neonColor = isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary;
+              ctx.fillStyle = isTreble && activeTheme.trebleNoteFillTint ? activeTheme.trebleNoteFillTint : (activeTheme.noteFillTint || 'rgba(255, 255, 255, 0.08)');
+              traceNotePath();
+              ctx.fill();
+              ctx.strokeStyle = neonColor;
+              ctx.globalAlpha = 0.35;
+              ctx.lineWidth = 3.4 * dpr;
+              traceNotePath();
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+              ctx.lineWidth = 1.5 * dpr;
+              traceNotePath();
+              ctx.stroke();
+            } else if (!isChampagneTheme) {
+              ctx.fillStyle = isActive
+                ? (isTreble && activeTheme.trebleSecondary ? activeTheme.trebleSecondary : activeTheme.secondary)
+                : (isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary);
+              traceNotePath();
+              ctx.fill();
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+              ctx.lineWidth = Math.max(1.15, 1.2 * dpr);
+              traceNotePath();
+              ctx.stroke();
+            } else {
             ctx.save();
             if (isTreble) {
               ctx.shadowColor = isActive ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.55)';
@@ -2814,12 +2933,7 @@ export default function App() {
               ctx.fillStyle = isActive ? '#1c2029' : '#101217';
             }
 
-            ctx.beginPath();
-            if (typeof ctx.roundRect === 'function') {
-              ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
-            } else {
-              ctx.rect(drawX, topY, drawWidth, noteHeight);
-            }
+            traceNotePath();
             ctx.fill();
             ctx.restore();
 
@@ -2828,6 +2942,7 @@ export default function App() {
               : (isActive ? 'rgba(255, 255, 255, 0.98)' : 'rgba(255, 255, 255, 0.86)');
             ctx.lineWidth = Math.max(1.15, (isTreble ? 1.0 : 1.35) * dpr);
             ctx.stroke();
+            }
 
             // Note name anchored cleanly at bottom of bar (black ink on white RH bars, white ink on dark LH bars)
             const visibleTop = Math.max(0, topY);
@@ -2845,7 +2960,16 @@ export default function App() {
               ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
-              ctx.fillStyle = isTreble ? '#14161d' : '#ffffff';
+              if (neonHands) {
+                ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+                ctx.strokeText(noteLabel, labelX, labelY);
+                ctx.fillStyle = '#ffffff';
+              } else if (!isChampagneTheme) {
+                ctx.fillStyle = activeTheme.labelColor || '#ffffff';
+              } else {
+                ctx.fillStyle = isTreble ? '#14161d' : '#ffffff';
+              }
               ctx.fillText(noteLabel, labelX, labelY);
             }
           } else {
@@ -2867,6 +2991,36 @@ export default function App() {
               ctx.globalAlpha = 1.0;
             }
 
+            if (activeTheme.noteStyle === 'neon') {
+              const neonColor = isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary;
+              ctx.fillStyle = isTreble && activeTheme.trebleNoteFillTint ? activeTheme.trebleNoteFillTint : (activeTheme.noteFillTint || 'rgba(255, 255, 255, 0.08)');
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.fill();
+              ctx.strokeStyle = neonColor;
+              ctx.globalAlpha = 0.35;
+              ctx.lineWidth = 3.4 * dpr;
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+              ctx.lineWidth = 1.5 * dpr;
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.stroke();
+            } else {
             ctx.fillStyle = noteFill;
             ctx.beginPath();
             if (typeof ctx.roundRect === 'function') {
@@ -2880,6 +3034,7 @@ export default function App() {
             ctx.strokeStyle = isActive ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.20)';
             ctx.lineWidth = Math.max(1, 0.85 * dpr);
             ctx.stroke();
+            }
 
             // Bold note name (e.g. C, Bb, G) anchored cleanly at the bottom of EVERY falling note
             const visibleTop = Math.max(0, topY);

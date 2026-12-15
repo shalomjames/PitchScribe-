@@ -17,7 +17,8 @@ import {
   FileMusic, 
   ArrowRight, 
   Eye, 
-  SlidersHorizontal, 
+  SlidersHorizontal,
+  Hand,
   Sparkles,
   Menu,
   X,
@@ -192,7 +193,7 @@ interface Theme {
 // Hands default-on threshold: songs with at most this many instruments (the count shown in the
 // song header, parsed from activeSong.composer) show 3D hands by default; above it, hands start
 // hidden (notes are typically too many for two hands) with a "Show hands anyway" toggle.
-const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 1;
+const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 2;
 
 const VISUAL_THEMES: Theme[] = [
   {
@@ -727,6 +728,7 @@ export default function App() {
   const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
   // null = follow the per-song default (HANDS_MAX_INSTRUMENTS_DEFAULT_ON); boolean = user's choice.
   const [handsUserOverride, setHandsUserOverride] = useState<boolean | null>(null);
+  const [handsPanelOpen, setHandsPanelOpen] = useState(false);
   const [handSize, setHandSize] = useState<HandSize>('medium');
   const [isHandsLabOpen, setIsHandsLabOpen] = useState(false);
   const [activeBenchmarkId, setActiveBenchmarkId] = useState<string | null>(null);
@@ -1156,6 +1158,7 @@ export default function App() {
   // Reset the hands on/off choice when a different song loads (choice persists across view switches)
   useEffect(() => {
     setHandsUserOverride(null);
+    setHandsPanelOpen(false);
   }, [selectedSongId]);
 
   // Reset selectedTrackIds every time a new song loads, so toggles never carry over
@@ -1191,6 +1194,74 @@ export default function App() {
   }, [activeSong]);
   const handsDefaultOn = instrumentCount <= HANDS_MAX_INSTRUMENTS_DEFAULT_ON;
   const handsVisible = handsUserOverride ?? handsDefaultOn;
+  // Small hand-icon button (same pattern/style as the Mixer settings button): badge dot when hands
+  // are off; tap opens a small panel (explanation only when the song defaults hands off) and tap
+  // again / tap outside closes it. Closed = nothing rendered over keyboard or notes.
+  const handsSettingsControl = (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setHandsPanelOpen(prev => !prev)}
+        aria-label="Hands settings"
+        aria-expanded={handsPanelOpen}
+        title="Hands settings"
+        className={`relative min-h-[36px] min-w-[36px] px-2 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+          handsPanelOpen
+            ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#d8ba7f]'
+            : 'bg-[#16161a] border-white/[0.08] text-[#a8a398] hover:text-[#f5f2ec] hover:border-white/[0.16]'
+        }`}
+      >
+        <Hand className="w-4 h-4" />
+        {!handsVisible && (
+          <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 border border-[#0c0c0e]" />
+        )}
+      </button>
+      {handsPanelOpen && (
+        <>
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="fixed inset-0 z-40 cursor-default"
+            onClick={() => setHandsPanelOpen(false)}
+          />
+          <div className="absolute right-0 bottom-full mb-2 z-50 w-64 rounded-xl border border-white/[0.08] bg-[#141419] p-3 shadow-2xl">
+            {!handsDefaultOn && (
+              <p className="text-[11px] leading-snug text-[#a8a398] mb-2.5">
+                Hands are off for songs with more than {HANDS_MAX_INSTRUMENTS_DEFAULT_ON} instruments, because there are more notes than two hands can play.
+              </p>
+            )}
+            <label className="flex items-center justify-between gap-2 text-xs text-[#ede8df] cursor-pointer">
+              <span>{handsDefaultOn ? 'Show hands' : 'Show hands anyway (may look unrealistic)'}</span>
+              <input
+                type="checkbox"
+                checked={handsVisible}
+                onChange={(e) => setHandsUserOverride(e.target.checked)}
+                className="accent-[#c5a059] h-4 w-4 cursor-pointer shrink-0"
+              />
+            </label>
+          </div>
+        </>
+      )}
+    </div>
+  );
+  // Rule diagnostics (also exposed for automated checks): received count must match the header.
+  useEffect(() => {
+    const info = {
+      songId: selectedSongId,
+      composer: activeSong?.composer ?? null,
+      headerCount: /^\s*(\d+)\s+Instruments?\b/.exec(activeSong?.composer ?? '')?.[1] ?? null,
+      instrumentCount,
+      noteBearingTracks: activeSong?.tracks?.filter((t) => t.notes && t.notes.length > 0).length ?? 0,
+      totalTracks: activeSong?.tracks?.length ?? 0,
+      handsDefaultOn,
+      handsUserOverride,
+      handsVisible,
+      threshold: HANDS_MAX_INSTRUMENTS_DEFAULT_ON,
+    };
+    console.info('[HandsRule]', JSON.stringify(info));
+    (window as unknown as { __handsRule?: typeof info }).__handsRule = info;
+  }, [selectedSongId, activeSong, instrumentCount, handsDefaultOn, handsUserOverride, handsVisible]);
 
   // Derive track-filtered MIDI note events (untransposed) so SynchronizedAudioPlayer handles transposition losslessly once
   const rawActiveNotes = useMemo<MIDINote[]>(() => {
@@ -5136,6 +5207,7 @@ export default function App() {
                           >
                             {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
                           </button>
+                          {playerViewMode === 'hands-score' && handsSettingsControl}
                         </div>
                       </div>
                     )}
@@ -5173,22 +5245,6 @@ export default function App() {
                         ) : null
                       }
                     />
-
-                    {/* Hands-off notice for multi-instrument songs (default off, user can override) */}
-                    {playerViewMode === 'hands-score' && !handsDefaultOn && (
-                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 bg-[#12141a] border-b border-white/[0.05] text-[11px] text-[#a8a398]">
-                        <span>Hands are off for songs with multiple instruments, because the notes are too many for two hands.</span>
-                        <label className="flex items-center gap-1.5 shrink-0 cursor-pointer text-[#d8d2c4]">
-                          <input
-                            type="checkbox"
-                            checked={handsVisible}
-                            onChange={(e) => setHandsUserOverride(e.target.checked)}
-                            className="accent-[#c5a059] h-3.5 w-3.5 cursor-pointer"
-                          />
-                          Show hands anyway (may look unrealistic)
-                        </label>
-                      </div>
-                    )}
 
                     {/* 3b. Bottom Live Sheet Music & Chords Strip (Hands & Score mode) */}
                     {playerViewMode === 'hands-score' && (
@@ -5623,6 +5679,7 @@ export default function App() {
                           {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
                         </button>
                       )}
+                      {playerViewMode === 'hands-score' && isPlayerFullscreen && handsSettingsControl}
                       <button
                         type="button"
                         onClick={() => setIsMixerOpen(prev => !prev)}

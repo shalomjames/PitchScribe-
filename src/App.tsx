@@ -96,6 +96,15 @@ import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
+import {
+  PROMO_PERCENT,
+  PROMO_CODE,
+  PROMO_CHECKOUT_URL,
+  PROMO_DISMISS_KEY,
+  PROMO_DISMISS_MS,
+  isPromoRunning,
+  promoEndLabel,
+} from './lib/promo';
 import { HandsLabPanel } from './components/HandsLabPanel';
 import { LiveSheetMusicStrip } from './components/LiveSheetMusicStrip';
 import type { FingeringEngineMode } from './hands/handthesiaAdapter';
@@ -838,6 +847,13 @@ export default function App() {
   const [creditBalance, setCreditBalance] = useState<number | null>(null);
   const [isCreditBalanceLoading, setIsCreditBalanceLoading] = useState(false);
   const [isPricingOpen, setIsPricingOpen] = useState(false);
+  const [showOutOfCredits, setShowOutOfCredits] = useState(false);
+  const [promoDismissedUntil, setPromoDismissedUntil] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(PROMO_DISMISS_KEY) || 0);
+      return Number.isFinite(v) ? v : 0;
+    } catch { return 0; }
+  });
   const [isManagePlanOpen, setIsManagePlanOpen] = useState(false);
   const [isLegalOpen, setIsLegalOpen] = useState(false);
   const [legalSlug, setLegalSlug] = useState<LegalDocSlug>('terms');
@@ -1224,6 +1240,23 @@ export default function App() {
   }, [activeSong]);
   const handsDefaultOn = instrumentCount <= HANDS_MAX_INSTRUMENTS_DEFAULT_ON;
   const handsVisible = handsUserOverride ?? handsDefaultOn;
+  const promoNowMs = Date.now();
+  const promoRunning = isPromoRunning(promoNowMs);
+  const promoEligible = !userClipLimits.hasActivePlan;
+  const showPromoBar = promoRunning && promoEligible && promoNowMs >= promoDismissedUntil && !isPlayerFullscreen;
+  const openPromoCheckout = () => {
+    setShowOutOfCredits(false);
+    if (PROMO_CHECKOUT_URL) {
+      window.open(PROMO_CHECKOUT_URL, '_blank', 'noopener,noreferrer');
+    } else {
+      setIsPricingOpen(true);
+    }
+  };
+  const dismissPromoBar = () => {
+    const until = Date.now() + PROMO_DISMISS_MS;
+    setPromoDismissedUntil(until);
+    try { localStorage.setItem(PROMO_DISMISS_KEY, String(until)); } catch {}
+  };
   // Small hand-icon button (same pattern/style as the Mixer settings button): badge dot when hands
   // are off; tap opens a small panel (explanation only when the song defaults hands off) and tap
   // again / tap outside closes it. Closed = nothing rendered over keyboard or notes.
@@ -4446,8 +4479,7 @@ export default function App() {
     const estimatedCredits = Math.ceil(selectedDuration * 2.0);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
-      setTranscribeErrorCode('insufficient_credits');
-      setTranscribeError(`This needs about ${estimatedCredits} credits and you have ${creditBalance}.`);
+      setShowOutOfCredits(true);
       return;
     }
 
@@ -4807,7 +4839,31 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#09090b] text-[#ede8df] selection:bg-[#c5a059]/20 selection:text-[#f4f0e6]">
       
       {/* 1. MINIMAL TOP BAR */}
-      <header className="app-header sticky top-0 z-50 flex items-center justify-between px-3 sm:px-6 py-2.5 sm:py-3.5 bg-[#09090b]/95 backdrop-blur-md border-b border-white/[0.05] max-w-full overflow-hidden">
+      <header className="app-header sticky top-0 z-50 flex flex-col bg-[#09090b]/95 backdrop-blur-md border-b border-white/[0.05] max-w-full overflow-hidden">
+        {showPromoBar && (
+          <div className="relative w-full bg-[#c5a059] text-[#09090b] overflow-hidden">
+            <button
+              type="button"
+              onClick={openPromoCheckout}
+              aria-label={`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}
+              className="promo-marquee-host block w-full py-1.5 text-[11px] font-semibold tracking-wide cursor-pointer"
+            >
+              <span className="promo-marquee-track inline-flex whitespace-nowrap">
+                <span className="pr-12">{`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}</span>
+                <span aria-hidden="true" className="pr-12">{`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={dismissPromoBar}
+              aria-label="Dismiss promotion"
+              className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center w-7 h-7 rounded-full hover:bg-black/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        <div className="flex items-center justify-between w-full px-3 sm:px-6 py-2.5 sm:py-3.5">
         
         {/* Brand identity: Editorial high-contrast serif */}
         <button
@@ -4883,6 +4939,7 @@ export default function App() {
           accept=".mid,.midi"
           className="hidden"
         />
+        </div>
       </header>
 
       {isMenuOpen && (
@@ -8132,6 +8189,44 @@ export default function App() {
             }}
           />
         </Suspense>
+      )}
+
+      {showOutOfCredits && (
+        <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center p-3" role="dialog" aria-modal="true" aria-labelledby="out-of-credits-title">
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="absolute inset-0 bg-black/70 cursor-default"
+            onClick={() => setShowOutOfCredits(false)}
+          />
+          <div className="relative w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-5 shadow-2xl">
+            <h3 id="out-of-credits-title" className="font-editorial text-xl text-[#f5f2ec] mb-1.5">You're out of credits</h3>
+            {promoRunning && promoEligible ? (
+              <p className="text-sm text-[#a8a398] leading-relaxed mb-4">
+                Get {PROMO_PERCENT}% off any plan until {promoEndLabel()}.
+              </p>
+            ) : (
+              <p className="text-sm text-[#a8a398] leading-relaxed mb-4">
+                Upgrade to keep transcribing songs.
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={openPromoCheckout}
+              className="w-full min-h-[48px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer transition-colors"
+            >
+              {promoRunning && promoEligible ? `Get ${PROMO_PERCENT}% off` : 'View plans'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOutOfCredits(false)}
+              className="w-full mt-2 min-h-[40px] rounded-lg text-[#a8a398] hover:text-[#f5f2ec] text-xs font-sans cursor-pointer transition-colors"
+            >
+              Maybe later
+            </button>
+          </div>
+        </div>
       )}
 
       {isManagePlanOpen && (

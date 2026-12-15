@@ -209,3 +209,20 @@ input[type="range"] {
   transform: translate(-50%, -50%) rotate(90deg);
   transform-origin: center center;
 }
+
+/* Promo news bar: pure CSS transform marquee (no JS animation loop). */
+@keyframes promo-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.promo-marquee-track {
+  animation: promo-marquee 24s linear infinite;
+  will-change: transform;
+}
+.promo-marquee-host:hover .promo-marquee-track,
+.promo-marquee-host:active .promo-marquee-track {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .promo-marquee-track { animation: none; }
+}

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
+import { PROMO_CODE, PROMO_END } from '../lib/promo';
 
 export interface BillingPlan {
   tier: string;
@@ -176,6 +177,16 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         if (typeof data.url === 'string' && data.url.startsWith('https://')) {
           checkoutUrl = data.url;
         }
+      }
+
+      // Apply the running promo automatically (Whop hosted checkout accepts ?promoCode=…;
+      // an expired/invalid code simply opens checkout at full price with a notice there).
+      if (checkoutUrl && PROMO_CODE && Date.now() < Date.parse(PROMO_END)) {
+        try {
+          const u = new URL(checkoutUrl);
+          u.searchParams.set('promoCode', PROMO_CODE);
+          checkoutUrl = u.toString();
+        } catch {}
       }
 
       // 3. If checkoutUrl is valid https link

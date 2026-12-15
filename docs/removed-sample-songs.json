@@ -1,0 +1,31 @@
+{
+  "note": "Built-in sample songs removed from the app song list (code entries). No database rows were deleted from this workspace: anon SELECT on public.songs is permission-denied (42501), and the repo contains no song seeding. Before deleting any DB rows, verify in the Supabase dashboard whether rows with these titles exist, export them, and delete only matching rows.",
+  "db_candidate_titles_to_check": [
+    "Single-Note Melody (Ode to Joy)",
+    "Chord Progression & Cadence",
+    "Two-Octave Scale (C Major)",
+    "Two-Hand Polyphony (Bach Minuet in G)"
+  ],
+  "removed_code_entries": [
+    {
+      "id": "baseline-single-note-melody",
+      "title": "Single-Note Melody (Ode to Joy)",
+      "composer": "L. v. Beethoven"
+    },
+    {
+      "id": "baseline-chord-progression",
+      "title": "Chord Progression & Cadence",
+      "composer": "Harmonic Baseline"
+    },
+    {
+      "id": "baseline-two-octave-scale",
+      "title": "Two-Octave Scale (C Major)",
+      "composer": "Technique Baseline"
+    },
+    {
+      "id": "baseline-two-hand-passage",
+      "title": "Two-Hand Polyphony (Bach Minuet in G)",
+      "composer": "J. S. Bach"
+    }
+  ]
+}

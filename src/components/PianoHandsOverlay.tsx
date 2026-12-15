@@ -148,12 +148,22 @@ function disposeLegacyRigResources(rig: LegacyHandRig): void {
 
 function disposeEtudeRig(rig: MhrHandRig): void {
   const geoms = new Set<THREE.BufferGeometry>();
+  const textures = new Set<THREE.Texture>();
   rig.root.traverse((obj) => {
     const mesh = obj as THREE.SkinnedMesh;
     if (!mesh.isMesh) return;
     if (mesh.geometry && !geoms.has(mesh.geometry)) { geoms.add(mesh.geometry); mesh.geometry.dispose(); }
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const m of mats) if (m) m.dispose();
+    for (const m of mats) {
+      if (!m) continue;
+      // Material.dispose() does not free GPU textures; toggling hands off/on would otherwise
+      // leak the 2048px maps and re-upload them on top (low-memory tab crashes).
+      const std = m as THREE.MeshStandardMaterial;
+      for (const tex of [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.aoMap, std.emissiveMap]) {
+        if (tex && !textures.has(tex)) { textures.add(tex); tex.dispose(); }
+      }
+      m.dispose();
+    }
   });
 }
 

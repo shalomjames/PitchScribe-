@@ -189,6 +189,11 @@ interface Theme {
   labelColor?: string;      // Note name label color inside falling bars
 }
 
+// Hands default-on threshold: songs with at most this many instruments (the count shown in the
+// song header, parsed from activeSong.composer) show 3D hands by default; above it, hands start
+// hidden (notes are typically too many for two hands) with a "Show hands anyway" toggle.
+const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 1;
+
 const VISUAL_THEMES: Theme[] = [
   {
     name: 'Emerald & Cobalt',
@@ -720,6 +725,8 @@ export default function App() {
   const [showHandTargetMarkers, setShowHandTargetMarkers] = useState(false);
   const [handsFingeringEngine, setHandsFingeringEngine] = useState<FingeringEngineMode>('handthesia');
   const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
+  // null = follow the per-song default (HANDS_MAX_INSTRUMENTS_DEFAULT_ON); boolean = user's choice.
+  const [handsUserOverride, setHandsUserOverride] = useState<boolean | null>(null);
   const [handSize, setHandSize] = useState<HandSize>('medium');
   const [isHandsLabOpen, setIsHandsLabOpen] = useState(false);
   const [activeBenchmarkId, setActiveBenchmarkId] = useState<string | null>(null);
@@ -1146,6 +1153,11 @@ export default function App() {
   activeSongRef.current = activeSong;
   isTranscribingRef.current = isTranscribing;
 
+  // Reset the hands on/off choice when a different song loads (choice persists across view switches)
+  useEffect(() => {
+    setHandsUserOverride(null);
+  }, [selectedSongId]);
+
   // Reset selectedTrackIds every time a new song loads, so toggles never carry over
   const prevSelectedSongIdRef = useRef<string>(selectedSongId);
   useEffect(() => {
@@ -1167,6 +1179,18 @@ export default function App() {
     }
     return Math.max(1000, activeSong.notes && activeSong.notes.length > 0 ? activeSong.notes[activeSong.notes.length - 1].time + 2000 : 30000);
   }, [activeSong]);
+
+  // Instrument count exactly as shown in the song header (activeSong.composer starts with
+  // "<n> Instrument(s)" for imported/transcribed songs; absent count = single instrument).
+  const instrumentCount = useMemo(() => {
+    const m = /^\s*(\d+)\s+Instruments?\b/.exec(activeSong?.composer ?? '');
+    if (m) return Math.max(1, parseInt(m[1], 10));
+    // No count in the header string: fall back to tracks that actually carry notes.
+    const noteTracks = activeSong?.tracks?.filter((t) => t.notes && t.notes.length > 0).length ?? 0;
+    return Math.max(1, noteTracks);
+  }, [activeSong]);
+  const handsDefaultOn = instrumentCount <= HANDS_MAX_INSTRUMENTS_DEFAULT_ON;
+  const handsVisible = handsUserOverride ?? handsDefaultOn;
 
   // Derive track-filtered MIDI note events (untransposed) so SynchronizedAudioPlayer handles transposition losslessly once
   const rawActiveNotes = useMemo<MIDINote[]>(() => {
@@ -3091,12 +3115,18 @@ export default function App() {
         const newSong: Song = {
           id: `custom-${Date.now()}`,
           title: parsed.title,
-          composer: 'Imported Score',
+          composer: `${parsed.numTracks || 1} ${parsed.numTracks === 1 ? 'Instrument' : 'Instruments'} · MIDI Score`,
           difficulty: 'Intermediate',
           genre: 'User File',
           durationMs: parsed.durationMs,
           notes: parsed.notes,
           bpm: parsed.bpm,
+          tracks: parsed.tracks.map(t => ({
+            id: t.id,
+            name: t.name,
+            instrument: t.instrument,
+            notes: t.notes,
+          })),
         };
 
         setSongs(prev => [newSong, ...prev]);
@@ -5124,7 +5154,7 @@ export default function App() {
                       isHorizontal={isPlayerHorizontal || !isViewportPortrait}
                       isHandsMode={playerViewMode === 'hands-score'}
                       handsOverlay={
-                        playerViewMode === 'hands-score' ? (
+                        playerViewMode === 'hands-score' && handsVisible ? (
                           <PianoHandsOverlay
                             activeNotes={activeNotes}
                             keysLayoutMap={keysLayoutMap}
@@ -5143,6 +5173,22 @@ export default function App() {
                         ) : null
                       }
                     />
+
+                    {/* Hands-off notice for multi-instrument songs (default off, user can override) */}
+                    {playerViewMode === 'hands-score' && !handsDefaultOn && (
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 bg-[#12141a] border-b border-white/[0.05] text-[11px] text-[#a8a398]">
+                        <span>Hands are off for songs with multiple instruments, because the notes are too many for two hands.</span>
+                        <label className="flex items-center gap-1.5 shrink-0 cursor-pointer text-[#d8d2c4]">
+                          <input
+                            type="checkbox"
+                            checked={handsVisible}
+                            onChange={(e) => setHandsUserOverride(e.target.checked)}
+                            className="accent-[#c5a059] h-3.5 w-3.5 cursor-pointer"
+                          />
+                          Show hands anyway (may look unrealistic)
+                        </label>
+                      </div>
+                    )}
 
                     {/* 3b. Bottom Live Sheet Music & Chords Strip (Hands & Score mode) */}
                     {playerViewMode === 'hands-score' && (

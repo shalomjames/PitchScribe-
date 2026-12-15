@@ -63,6 +63,21 @@ export interface HandsLabMetrics {
 }
 
 const OVERLAY_HEIGHT_FACTOR = 2.4;
+
+// --- Hand placement tuning (position/scale only; movement & fingering unchanged) ---
+// Fractions are measured from the keyboard front (bottom) edge: 0 = front edge, 1 = back of the keys.
+const HAND_SCALE_PER_KEY = 1.0; // hand size relative to true mm-per-key (1 = exact; >1 = bigger hands vs keys)
+const FINGERTIP_Y_WHITE = 0.5; // fingertip landing height on white keys (fraction up the key)
+const FINGERTIP_Y_BLACK = 0.66; // fingertip landing height on black keys (further back than white)
+const WHITE_CONTACT_Z_MM = -40; // Étude white-key contact depth (profile.whiteDepth, fingers 2-4)
+const BLACK_CONTACT_Z_MM = -61; // Étude black-key contact (BLACK_FRONT -55 minus 6mm blackContact)
+const BLACK_CONTACT_Y_MM = 12.7; // KEYS.blackHeight
+const HAND_Z_SQUASH_MIN = 0.25;
+const HAND_Z_SQUASH_MAX = 1.25;
+const MIN_HAND_GAP_MM = 90; // minimum wrist-centre separation so the two hands never overlap
+const MAX_HAND_SHIFT_MM = 60; // max placement-only shift applied to either hand by the gap guard
+const CLIP_FADE_BELOW_KEYBOARD = 0.02; // canvas fraction below the keyboard bottom edge over which arms fade out
+
 const CAM_ELEVATION_RAD = 0.34; // ~19.5 deg elevation toward pianist for clear 3D wrist arch & strike depth
 const COS_ALPHA = Math.cos(CAM_ELEVATION_RAD);
 const SIN_ALPHA = Math.sin(CAM_ELEVATION_RAD);
@@ -225,6 +240,10 @@ const HandsScene: React.FC<HandsSceneProps> = ({
   const planKeyRef = useRef<string>('');
   const bakeProgressRef = useRef({ done: 0, total: 0, whole: true });
   const bakedBytesRef = useRef(0);
+  const wristInfoRef = useRef<Record<Side, { x: number; active: boolean }>>({
+    left: { x: 0, active: false },
+    right: { x: 0, active: false },
+  });
   const frameScratchRef = useRef<{ left?: HandFrame; right?: HandFrame }>({});
   const summaryRef = useRef<MusicalFigureSummary>({
     trills: 0,
@@ -548,17 +567,31 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     const mhrRight = mhrRigsRef.current.right;
     if (needsMhr && mhrLeft && mhrRight && mhrWorldGroupRef.current) {
       const unitScale = 1 / KEYS.whitePitch;
-      // PitchScribe's HTML keyboard is a flat 2.5D projection: a physically true depth (front edge to
-      // elbow ~430 mm) would project taller than the whole canvas. Following the legacy rig's implicit
-      // depth compression, foreshorten overlay-world Z toward the camera axis; x/y anatomy and key
-      // contact in Étude millimetres are unchanged (metrics convert back through this group).
-      const Z_SQUASH = 0.4;
+      // Placement derivation (position/scale only): solve the overlay group's Z offset and depth
+      // squash from the current key geometry so Étude's white/black fingertip contacts land at
+      // FINGERTIP_Y_WHITE / FINGERTIP_Y_BLACK (fractions from the keys' front edge) in EVERY view.
+      // Camera: screenY(y,z) = y*sinA - (z-cz)*cosA, cz = OVERLAY_HEIGHT_FACTOR*keyLenZ/2,
+      // halfV = OVERLAY_HEIGHT_FACTOR*keyLenZ/2*COS_ALPHA; keyboard band spans screenY
+      // [halfV*(1-2/H), +halfV] on this top-anchored canvas.
+      const S = HAND_SCALE_PER_KEY;
+      const czCam = (OVERLAY_HEIGHT_FACTOR * keyLenZ) / 2;
+      const halfV = czCam * COS_ALPHA;
+      const bandBottom = halfV * (1 - 2 / OVERLAY_HEIGHT_FACTOR);
+      const bandScreen = (2 * halfV) / OVERLAY_HEIGHT_FACTOR;
+      const targetW = bandBottom + FINGERTIP_Y_WHITE * bandScreen;
+      const targetB = bandBottom + FINGERTIP_Y_BLACK * bandScreen;
+      let squash =
+        (targetB - targetW - BLACK_CONTACT_Y_MM * unitScale * S * SIN_ALPHA) /
+        ((WHITE_CONTACT_Z_MM - BLACK_CONTACT_Z_MM) * unitScale * S * COS_ALPHA);
+      squash = Math.max(HAND_Z_SQUASH_MIN, Math.min(HAND_Z_SQUASH_MAX, squash));
+      // screenY(0, WHITE_Z) = -(posZ + WHITE_Z*u*sq*S - czCam)*cosA = targetW  ->  solve posZ
+      const posZ = -targetW / COS_ALPHA - WHITE_CONTACT_Z_MM * unitScale * squash * S + czCam;
       mhrWorldGroupRef.current.position.set(
-        c4ColRef.current - C4_KEY_CENTER_MM * unitScale,
+        c4ColRef.current - C4_KEY_CENTER_MM * unitScale * S,
         0,
-        1.2 * keyLenZ + 40 * unitScale * Z_SQUASH - 1.3
+        posZ
       );
-      mhrWorldGroupRef.current.scale.set(unitScale, unitScale, unitScale * Z_SQUASH);
+      mhrWorldGroupRef.current.scale.set(unitScale * S, unitScale * S, unitScale * squash * S);
 
       // Focus worker baking around playhead when seeking/jumping
       const pool = bakePool();
@@ -590,6 +623,8 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         if (!track) continue;
 
         const frame = (frameScratchRef.current[side] = sampleHand(track, audioTimeMs, frameScratchRef.current[side]));
+        wristInfoRef.current[side].x = frame.wrist.x;
+        wristInfoRef.current[side].active = MHR_FINGERS.some((f) => frame.phase[f] !== 'idle');
         const hasBaked = store && plan?.hands[side] ? store.has(side, audioTimeMs) : false;
         if (!hasBaked || !store!.pose(rig, side, audioTimeMs)) {
           poseHand(rig, track, audioTimeMs, frame, undefined, true);
@@ -656,6 +691,18 @@ const HandsScene: React.FC<HandsSceneProps> = ({
           const p = bodyClearance(rig, MHR_FINGERS[fi], keyState);
           if (p > frameMaxPenMm) frameMaxPenMm = p;
         }
+      }
+    }
+
+    // Minimum-gap guard (placement only): if both wrists are active and closer than
+    // MIN_HAND_GAP_MM in Étude mm, shift each hand rigidly away from the other along X.
+    // Runs parentless, so root.matrix translation X is the wrist position in mm.
+    if (needsMhr && mhrLeft && mhrRight && mhrWorldGroupRef.current) {
+      const gap = wristInfoRef.current.right.x - wristInfoRef.current.left.x;
+      if (wristInfoRef.current.left.active && wristInfoRef.current.right.active && gap < MIN_HAND_GAP_MM) {
+        const shift = Math.min((MIN_HAND_GAP_MM - gap) / 2, MAX_HAND_SHIFT_MM);
+        mhrLeft.root.matrix.elements[12] -= shift;
+        mhrRight.root.matrix.elements[12] += shift;
       }
     }
 
@@ -839,18 +886,26 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
   }, [subscribeToActiveKeys]);
 
   const getKeyX = useMemo(() => {
-    const totalWhite = Math.max(1, numWhiteKeys);
+    // Absolute white-key index (A0 = 0), matching the layout's whiteIndex numbering.
+    const absWhite = (midi: number): number => {
+      const m = isBlackKeyMidi(midi) ? midi - 1 : midi;
+      const pc = ((m % 12) + 12) % 12;
+      const whitesBefore = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6][pc];
+      return Math.floor(m / 12) * 7 + whitesBefore - 12;
+    };
+    const layoutMinMidi = keysLayoutMap.keys().next().value as number | undefined;
+    const layoutMinWhite = layoutMinMidi !== undefined ? absWhite(layoutMinMidi) : 0;
     return (midi: number): number => {
       const info = keysLayoutMap.get(midi);
       if (info) {
         return info.isBlack ? info.whiteIndex + 1.0 : info.whiteIndex + 0.5;
       }
-      const c4Info = keysLayoutMap.get(60);
-      const baseWhiteIdx = c4Info ? c4Info.whiteIndex : Math.floor(totalWhite * 0.5);
-      const estWhiteOffset = ((midi - 60) / 12) * 7;
-      return baseWhiteIdx + estWhiteOffset + (isBlackKeyMidi(midi) ? 0.5 : 0.0) + 0.5;
+      // Pitch outside the current layout: place it by absolute white distance from the layout's
+      // first key (correct even when C4 itself is not in the layout).
+      const rel = absWhite(midi) - layoutMinWhite;
+      return isBlackKeyMidi(midi) ? rel + 1.0 : rel + 0.5;
     };
-  }, [keysLayoutMap, numWhiteKeys]);
+  }, [keysLayoutMap]);
 
   const getKeyXRef = useRef(getKeyX);
   getKeyXRef.current = getKeyX;
@@ -885,7 +940,15 @@ export const PianoHandsOverlay: React.FC<PianoHandsOverlayProps> = ({
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute top-0 left-0 w-full h-[240%] z-30 select-none [mask-image:linear-gradient(to_bottom,black_0%,black_84%,transparent_100%)]"
+      className="pointer-events-none absolute top-0 left-0 w-full z-30 select-none"
+      style={{
+        height: `${OVERLAY_HEIGHT_FACTOR * 100}%`,
+        // Clip at the keyboard's bottom edge (canvas fraction 1/OVERLAY_HEIGHT_FACTOR from the top):
+        // hands draw freely over the keys and fade out immediately below the keyboard, so forearms
+        // never cover the sheet-music strip or its title.
+        maskImage: `linear-gradient(to bottom, black 0%, black ${(100 / OVERLAY_HEIGHT_FACTOR).toFixed(2)}%, transparent ${(100 / OVERLAY_HEIGHT_FACTOR + CLIP_FADE_BELOW_KEYBOARD * 100).toFixed(2)}%)`,
+        WebkitMaskImage: `linear-gradient(to bottom, black 0%, black ${(100 / OVERLAY_HEIGHT_FACTOR).toFixed(2)}%, transparent ${(100 / OVERLAY_HEIGHT_FACTOR + CLIP_FADE_BELOW_KEYBOARD * 100).toFixed(2)}%)`,
+      }}
     >
       {!contextLost && (
         <Canvas

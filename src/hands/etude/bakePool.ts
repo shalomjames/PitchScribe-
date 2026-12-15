@@ -55,8 +55,15 @@ const LOADED = Date.now()
 function workerCount(): number {
   const cores = navigator.hardwareConcurrency || 4
   const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-  const n = Math.max(1, Math.min(6, cores - 2))
-  return memory !== undefined && memory <= 2 ? Math.min(n, 2) : n
+  let n = Math.max(1, Math.min(6, cores - 2))
+  // PitchScribe deviation: phones have few cores and Safari reports no deviceMemory, so cap bake
+  // workers there — baking must not compete with rendering on the main thread's budget.
+  const coarse = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches
+  const smallScreen = typeof window !== 'undefined' && window.innerWidth < 820
+  if (coarse || smallScreen) n = Math.min(n, 2)
+  if (memory !== undefined && memory <= 4) n = Math.min(n, 2)
+  if (memory !== undefined && memory <= 2) n = 1
+  return Math.max(1, n)
 }
 
 interface Job {
@@ -300,6 +307,8 @@ export class BakePool {
   }
 
   private dispatch(): void {
+    // PitchScribe deviation: don't burn CPU baking while the tab is hidden.
+    if (typeof document !== 'undefined' && document.hidden) return
     const job = this.job
     if (!job) return
     for (const [i, w] of this.workers.entries()) {

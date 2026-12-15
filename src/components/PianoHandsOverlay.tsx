@@ -250,6 +250,9 @@ const HandsScene: React.FC<HandsSceneProps> = ({
   const planKeyRef = useRef<string>('');
   const bakeProgressRef = useRef({ done: 0, total: 0, whole: true });
   const bakedBytesRef = useRef(0);
+  const lastPoseMsRef = useRef(-1);
+  const lastManualKeysRef = useRef<Set<number>>(new Set());
+  const lastDiagMsRef = useRef(0);
   const wristInfoRef = useRef<Record<Side, { x: number; active: boolean }>>({
     left: { x: 0, active: false },
     right: { x: 0, active: false },
@@ -331,7 +334,12 @@ const HandsScene: React.FC<HandsSceneProps> = ({
     let loadedL: MhrHandRig | null = null;
     let loadedR: MhrHandRig | null = null;
 
-    loadEtudeHands('/models/etude-hand.glb', ETUDE_HAND_SPECS[handSize])
+    // Small/coarse-pointer devices get the 1024px-texture variant (same geometry/skeleton,
+    // ~22MB GPU instead of ~85MB); large screens keep the full 2048px asset.
+    const smallDevice =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth < 820);
+    loadEtudeHands(smallDevice ? '/models/etude-hand-1024.glb' : '/models/etude-hand.glb', ETUDE_HAND_SPECS[handSize])
       .then((hands) => {
         if (cancelled) {
           disposeEtudeRig(hands.left);
@@ -621,6 +629,14 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         ['right', mhrRight],
       ] as const;
 
+      const poseFrozen =
+        audioTimeMs === lastPoseMsRef.current && manualActiveKeysRef.current === lastManualKeysRef.current;
+      if (!poseFrozen) {
+        lastPoseMsRef.current = audioTimeMs;
+        lastManualKeysRef.current = manualActiveKeysRef.current;
+      const runDiag = performance.now() - lastDiagMsRef.current >= 250;
+      if (runDiag) lastDiagMsRef.current = performance.now();
+
       // Étude's IK (solveFinger/solveHand) works in scene-root millimetres: its target transform reads
       // the rig's parent chain. Parenting the rigs under the scaled overlay group would corrupt every
       // solve (targets land metres away), so pose parentless in mm space and re-attach for rendering.
@@ -640,10 +656,10 @@ const HandsScene: React.FC<HandsSceneProps> = ({
           poseHand(rig, track, audioTimeMs, frame, undefined, true);
         }
 
-        // Compute contact miss & unplayed-key penetration (no allocations)
+        // Compute contact miss & unplayed-key penetration (throttled diagnostics, ~4Hz)
         for (let fi = 0; fi < 5; fi++) {
           const f = MHR_FINGERS[fi];
-          if (frame.phase[f] === 'key') {
+          if (runDiag && frame.phase[f] === 'key') {
             // Parentless during posing, so contactPoint is already in Étude millimetres.
             contactPoint(rig, f, tipWorldScratchRef.current);
             const tPos = frame.tips[f];
@@ -697,9 +713,11 @@ const HandsScene: React.FC<HandsSceneProps> = ({
           }
         }
         const keyState = { down: downMap, own: pressing };
-        for (let fi = 0; fi < 5; fi++) {
-          const p = bodyClearance(rig, MHR_FINGERS[fi], keyState);
-          if (p > frameMaxPenMm) frameMaxPenMm = p;
+        if (runDiag) {
+          for (let fi = 0; fi < 5; fi++) {
+            const p = bodyClearance(rig, MHR_FINGERS[fi], keyState);
+            if (p > frameMaxPenMm) frameMaxPenMm = p;
+          }
         }
       }
     }
@@ -722,6 +740,8 @@ const HandsScene: React.FC<HandsSceneProps> = ({
         if (rig.root.parent !== mhrWorldGroupRef.current) mhrWorldGroupRef.current.add(rig.root);
       }
     }
+
+      } // end if (!poseFrozen)
 
     // 2. Update Legacy GLB hands (when in legacy or side-by-side comparison mode)
     const { L: legacyL, R: legacyR } = legacyRigsRef.current;

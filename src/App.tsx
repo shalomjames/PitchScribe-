@@ -1849,6 +1849,7 @@ export default function App() {
 
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
+  const gradientCacheRef = useRef<{ h: number; dpr: number; smoky: CanvasGradient; mono: CanvasGradient; glow: CanvasGradient } | null>(null);
   const ambientDustRef = useRef<Array<{ x: number; y: number; vy: number; vx: number; size: number; alpha: number }>>(
     Array.from({ length: 34 }, () => ({
       x: Math.random(),
@@ -2644,12 +2645,20 @@ export default function App() {
         const isHandsScoreMode = playerViewModeRef.current === 'hands-score';
 
         // --- CANVAS WATERFALL RENDERING ---
+        // Gradients depend only on canvas height/dpr: build once per size, reuse every frame.
+        let gc = gradientCacheRef.current;
+        if (!gc || gc.h !== canvas.height || gc.dpr !== dpr) {
+          const smoky = ctx.createLinearGradient(0, 0, 0, canvas.height);
+          smoky.addColorStop(0, '#101216'); smoky.addColorStop(0.55, '#191b22'); smoky.addColorStop(1, '#232630');
+          const mono = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
+          mono.addColorStop(0, 'rgba(255, 255, 255, 0)'); mono.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)'); mono.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
+          const glow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
+          glow.addColorStop(0, 'rgba(210, 230, 255, 0)'); glow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
+          gc = { h: canvas.height, dpr, smoky, mono, glow };
+          gradientCacheRef.current = gc;
+        }
         if (isHandsScoreMode) {
-          const smokyGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
-          smokyGrad.addColorStop(0, '#101216');
-          smokyGrad.addColorStop(0.55, '#191b22');
-          smokyGrad.addColorStop(1, '#232630');
-          ctx.fillStyle = smokyGrad;
+          ctx.fillStyle = gc.smoky;
           ctx.fillRect(0, 0, canvas.width, canvas.height);
 
           // Soft ambient drifting embers/dust specks in background
@@ -2717,18 +2726,11 @@ export default function App() {
         // 3. Sleek playhead horizon line above the keys
         const isDualTheme = activeTheme.id === 'emerald-cobalt';
         if (isHandsScoreMode) {
-          const monoHorizon = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
-          monoHorizon.addColorStop(0, 'rgba(255, 255, 255, 0)');
-          monoHorizon.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)');
-          monoHorizon.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
-          ctx.fillStyle = monoHorizon;
+          ctx.fillStyle = gc.mono;
           ctx.fillRect(0, playheadY - 22 * dpr, canvas.width, canvas.height - (playheadY - 22 * dpr));
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
         } else if (isDualTheme) {
-          const horizonGlow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
-          horizonGlow.addColorStop(0, 'rgba(210, 230, 255, 0)');
-          horizonGlow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
-          ctx.fillStyle = horizonGlow;
+          ctx.fillStyle = gc.glow;
           ctx.fillRect(0, playheadY - 10 * dpr, canvas.width, canvas.height - (playheadY - 10 * dpr));
           ctx.strokeStyle = 'rgba(232, 242, 255, 0.65)';
         } else {

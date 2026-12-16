@@ -49,6 +49,7 @@ interface PricingScreenProps {
   onPlansLoaded?: (plans: BillingPlan[]) => void;
   autoCheckoutTier?: string | null;
   onConsumeAutoCheckout?: () => void;
+  buyerEmail?: string;
   onOpenManagePlan?: () => void;
   onOpenLegal?: (slug: LegalDocSlug) => void;
 }
@@ -66,6 +67,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   onPlansLoaded,
   autoCheckoutTier,
   onConsumeAutoCheckout,
+  buyerEmail,
   onOpenManagePlan,
   onOpenLegal,
 }) => {
@@ -201,9 +203,23 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   };
 
   const closeEmbed = () => {
-    stopPoll();
+    // Closing the sheet never cancels a submitted payment: while processing, keep polling
+    // in the background and report via the toast below the sheet.
+    const wasProcessing = embedPhase === 'processing';
     setEmbed(null);
+    if (!wasProcessing) {
+      stopPoll();
+      setEmbedPhase('loading');
+    }
   };
+
+  // Auto-dismiss terminal toasts once the sheet is closed.
+  useEffect(() => {
+    if (embed) return;
+    if (embedPhase !== 'success' && embedPhase !== 'timeout') return;
+    const t = setTimeout(() => setEmbedPhase('loading'), 6000);
+    return () => clearTimeout(t);
+  }, [embedPhase, embed]);
 
   const handleEmbedFallback = () => {
     stopPoll();
@@ -333,7 +349,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#09090b]/95 backdrop-blur-md overflow-y-auto flex flex-col p-4 sm:p-6 md:p-8 animate-fadeIn">
+    <div className="fixed inset-0 z-50 bg-[#09090b]/95 backdrop-blur-md overflow-y-auto flex flex-col p-4 sm:p-6 md:p-8 animate-fadeIn" inert={embed !== null}>
       {/* Top Header with Close Button */}
       <div className="max-w-4xl w-full mx-auto flex items-center justify-between pb-6 border-b border-white/[0.06]">
         <div className="flex items-center gap-2.5">
@@ -560,19 +576,15 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
             {embed.configId && (
             <WhopCheckoutSheet
               checkoutConfigurationId={embed.configId}
+              buyerEmail={buyerEmail}
               planLabel={embed.tierName}
               onClose={closeEmbed}
               onComplete={() => { setEmbedPhase('processing'); startPoll(); }}
               onLoadingChange={(loading) => { if (!loading) setEmbedPhase(prev => prev === 'loading' ? 'ready' : prev); }}
               onLoadFailed={() => setEmbedPhase('error')}
-            />
-            )}
-          </React.Suspense>
-        </WhopEmbedErrorBoundary>
-      )}
-      {embed && (embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout' || embedPhase === 'error') && (
-        <div className="fixed inset-0 z-[85] bg-[#0c0c0e]/95 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center">
+              overlay={(embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout' || embedPhase === 'error') ? (
+                <div className="absolute inset-0 z-10 bg-[#0c0c0e]/95 flex items-center justify-center p-4">
+                  <div className="w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center">
             {embedPhase === 'processing' && (
               <>
                 <Loader2 className="w-8 h-8 mx-auto mb-3 animate-spin text-[#c5a059]" />
@@ -603,8 +615,37 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
               </>
             )}
           </div>
+                </div>
+              ) : undefined}
+            />
+            )}
+          </React.Suspense>
+        </WhopEmbedErrorBoundary>
+      )}
+      {!embed && (embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout') && (
+        <div className="fixed left-3 right-3 z-[86] flex items-center gap-2.5 rounded-xl border border-white/[0.12] bg-[#141419]/95 px-4 py-3 shadow-2xl" style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }} role="status">
+          {embedPhase === 'processing' && (
+            <>
+              <Loader2 className="w-4 h-4 shrink-0 animate-spin text-[#c5a059]" />
+              <p className="text-xs font-sans text-[#ede8df]">Processing your payment…</p>
+            </>
+          )}
+          {embedPhase === 'success' && (
+            <>
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-[#6ee7b7]" />
+              <p className="text-xs font-sans text-[#ede8df] flex-1">Payment complete — your credits are updated.</p>
+              <button type="button" onClick={() => setEmbedPhase('loading')} className="shrink-0 min-h-[36px] px-3 rounded-md bg-[#c5a059] text-[#09090b] text-[11px] font-sans font-semibold cursor-pointer">Done</button>
+            </>
+          )}
+          {embedPhase === 'timeout' && (
+            <>
+              <p className="text-xs font-sans text-[#ede8df] flex-1">Payment received, your credits will appear shortly.</p>
+              <button type="button" onClick={() => setEmbedPhase('loading')} className="shrink-0 min-h-[36px] px-3 rounded-md bg-[#c5a059] text-[#09090b] text-[11px] font-sans font-semibold cursor-pointer">Done</button>
+            </>
+          )}
         </div>
       )}
+
     </div>
 
 

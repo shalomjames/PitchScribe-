@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
-import { PROMO_CODE, PROMO_END } from '../lib/promo';
+import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, promoDiscountedPriceCents } from '../lib/promo';
 import { isPromoRunning } from '../lib/promo';
 
 // Whop embedded checkout, lazy-loaded only when a plan is tapped (keeps Whop out of the player bundle).
@@ -42,6 +42,7 @@ interface PricingScreenProps {
   creditBalance?: number | null;
   hasActivePlan?: boolean;
   onPollBilling?: () => Promise<{ balance: number | null; hasActivePlan: boolean }>;
+  currentTier?: string;
   onOpenManagePlan?: () => void;
   onOpenLegal?: (slug: LegalDocSlug) => void;
 }
@@ -53,6 +54,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   creditBalance,
   hasActivePlan,
   onPollBilling,
+  currentTier,
   onOpenManagePlan,
   onOpenLegal,
 }) => {
@@ -69,6 +71,13 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   const [embed, setEmbed] = useState<{ configId: string; fallbackUrl: string; tierName: string } | null>(null);
   const [embedPhase, setEmbedPhase] = useState<'loading' | 'ready' | 'processing' | 'success' | 'timeout'>('loading');
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const promoActive = Boolean(PROMO_CODE) && Date.now() < Date.parse(PROMO_END);
+  const [promoCopied, setPromoCopied] = useState(false);
+  const copyPromoCode = async () => {
+    try { await navigator.clipboard.writeText(PROMO_CODE); } catch { /* clipboard unavailable: code stays visible to copy manually */ }
+    setPromoCopied(true);
+    setTimeout(() => setPromoCopied(false), 2000);
+  };
   const pollBaselineRef = React.useRef<WhopPendingCheckout | null>(null);
   const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
 
@@ -323,6 +332,11 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
 
   if (!isOpen) return null;
 
+  const formatMoney = (priceCents: number): string => {
+    const dollars = priceCents / 100;
+    return `$${dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2)}`;
+  };
+
   const formatPrice = (priceCents: number): string => {
     const dollars = priceCents / 100;
     const formatted = dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2);
@@ -432,6 +446,24 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
               </div>
             )}
 
+            {promoActive && (
+              <div className="rounded-xl border border-[#c5a059]/40 bg-gradient-to-b from-[#1d180e] to-[#141418] p-4 text-center flex flex-col items-center gap-1.5">
+                <p className="text-sm font-sans font-semibold text-[#f5e3b3]">
+                  {`Holiday sale: ${PROMO_PERCENT}% off all plans until ${new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'Africa/Kigali' }).format(new Date(Date.parse(PROMO_END)))}`}
+                </p>
+                <div className="flex items-center gap-2 text-[11px] text-[#a8a398]">
+                  <span>{`Code ${PROMO_CODE} applied at checkout`}</span>
+                  <button
+                    type="button"
+                    onClick={copyPromoCode}
+                    className="min-h-[32px] px-2.5 rounded-md border border-[#c5a059]/40 bg-[#1a1a22] text-[#d8ba7f] text-[11px] font-sans font-medium cursor-pointer"
+                  >
+                    {promoCopied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {plans.map((plan) => {
                 const isPopular = plan.tier === 'plus';
@@ -459,11 +491,41 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                       <h3 className="font-editorial text-2xl text-[#f5f2ec] font-normal">
                         {plan.name}
                       </h3>
-                      <div className="flex items-baseline gap-1">
-                        <span className="text-3xl font-tabular font-bold text-[#f5f2ec]">
-                          {formatPrice(plan.price_cents)}
-                        </span>
-                      </div>
+                      {(() => {
+                        const validPrice = Number.isFinite(plan.price_cents) && plan.price_cents > 0;
+                        const isOwnedPlan = Boolean(hasActivePlan) && currentTier === plan.tier;
+                        const discountedCents = validPrice ? promoDiscountedPriceCents(plan.price_cents) : 0;
+                        const showDiscount = promoActive && validPrice && !isOwnedPlan;
+                        if (!showDiscount) {
+                          return (
+                            <div className="flex items-baseline gap-1">
+                              <span className="text-3xl font-tabular font-bold text-[#f5f2ec]">
+                                {formatPrice(plan.price_cents)}
+                              </span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-tabular text-[#858076] line-through">
+                                {formatPrice(plan.price_cents)}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-sans font-bold bg-[#c5a059] text-[#09090b]">
+                                {`${PROMO_PERCENT}% off`}
+                              </span>
+                            </div>
+                            <div className="flex items-baseline gap-1">
+                              <span className="text-3xl font-tabular font-bold text-[#f5e3b3]">
+                                {formatPrice(discountedCents)}
+                              </span>
+                            </div>
+                            <span className="text-[11px] font-sans text-[#6ee7b7]">
+                              {`Save ${formatMoney(plan.price_cents - discountedCents)}`}
+                            </span>
+                          </div>
+                        );
+                      })()}
                       <div className="flex flex-col gap-1.5 pt-2 border-t border-white/[0.06] text-xs font-sans text-[#c9c4b9]">
                         <span className="font-medium text-[#ede8df]">
                           {plan.monthly_credits.toLocaleString()} credits per month
@@ -503,6 +565,12 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                 );
               })}
             </div>
+
+            {promoActive && (
+              <p className="text-center text-[11px] text-[#858076] font-sans leading-relaxed -mt-2">
+                {promoTermsLine()}
+              </p>
+            )}
 
             {/* Note & Refresh Credits Controls Under the Cards */}
             <div className="flex flex-col items-center gap-2.5 pt-4 text-center">

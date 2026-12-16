@@ -13,6 +13,32 @@ export const PROMO_END = '2027-01-05T23:59:59+02:00';
 export const PROMO_CODE = 'PITCH70';
 export const PROMO_CHECKOUT_URL = '';
 
+/**
+ * How the Whop code's discount applies over time — set this to match the code created in Whop:
+ * 'forever' = every payment, 'once' = first payment only, 'unknown' = make no renewal claim.
+ */
+export type PromoApplies = 'forever' | 'once' | 'unknown';
+export const PROMO_APPLIES: PromoApplies = 'unknown';
+
+/** Terms line under the prices, worded from PROMO_APPLIES (plus the checkout-truth line). */
+export function promoTermsLine(): string {
+  const tail = 'Final price and taxes are shown at checkout.';
+  switch (PROMO_APPLIES) {
+    case 'forever':
+      return `${PROMO_PERCENT}% off every payment while subscribed. ${tail}`;
+    case 'once':
+      return `Discount applies to your first payment. ${tail}`;
+    default:
+      return `${PROMO_PERCENT}% off with code ${PROMO_CODE}. ${tail}`;
+  }
+}
+
+/** Discounted price in cents. Whop rounds percentage discounts half-up to the currency's
+ *  smallest unit (OpenAPI spec), which for positive cents is exactly Math.round. */
+export function promoDiscountedPriceCents(priceCents: number): number {
+  return Math.round((priceCents * (100 - PROMO_PERCENT)) / 100);
+}
+
 export const PROMO_DISMISS_KEY = 'pitchscribe_promo_dismissed_until';
 export const PROMO_DISMISS_MS = 24 * 60 * 60 * 1000;
 

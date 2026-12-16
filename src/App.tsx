@@ -8241,6 +8241,7 @@ export default function App() {
             onRefreshCredits={fetchCreditBalance}
             creditBalance={creditBalance}
             hasActivePlan={Boolean(userClipLimits.hasActivePlan)}
+            currentTier={userClipLimits.tier}
             onPollBilling={refreshBilling}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);

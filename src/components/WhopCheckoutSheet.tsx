@@ -12,6 +12,8 @@ interface WhopCheckoutSheetProps {
   /** Fires when Whop reports completion. Fulfillment must come from webhooks, never this callback. */
   onComplete: () => void;
   onLoadingChange?: (loading: boolean) => void;
+  /** Fires when the embed fails and the hosted redirect fallback is used. */
+  onFallbackRedirect?: () => void;
 }
 
 const WHOP_ELEMENTS_SCRIPT = 'https://cdn.whop.com/elements/amber/elements.js';
@@ -52,6 +54,7 @@ export const WhopCheckoutSheet: React.FC<WhopCheckoutSheetProps> = ({
   onClose,
   onComplete,
   onLoadingChange,
+  onFallbackRedirect,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<any>(null);
@@ -62,6 +65,7 @@ export const WhopCheckoutSheet: React.FC<WhopCheckoutSheetProps> = ({
   const fallback = () => {
     if (fellBackRef.current) return;
     fellBackRef.current = true;
+    onFallbackRedirect?.();
     try { window.open(fallbackUrl, '_blank', 'noopener,noreferrer'); } catch {}
     onClose();
   };

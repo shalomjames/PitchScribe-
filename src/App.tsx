@@ -98,6 +98,7 @@ import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
 import { CompactPlanCard, type BillingPlanRow } from './components/PlanCards';
+import { trackEvent } from './lib/analytics';
 import {
   PROMO_PERCENT,
   PROMO_CODE,
@@ -854,6 +855,11 @@ export default function App() {
   const userClipLimitsRef = useRef(userClipLimits);
   const [isCreditBalanceLoading, setIsCreditBalanceLoading] = useState(false);
   const [isPricingOpen, setIsPricingOpen] = useState(false);
+  const [pricingSource, setPricingSource] = useState<string>('unknown');
+  const openPricing = (source: string) => {
+    setPricingSource(source);
+    setIsPricingOpen(true);
+  };
   const [paymentReturn, setPaymentReturn] = useState<'processing' | 'success' | 'timeout' | 'failed' | null>(null);
   const [billingPlans, setBillingPlans] = useState<BillingPlanRow[] | null>(null);
   const billingPlansPromiseRef = useRef<Promise<BillingPlanRow[]> | null>(null);
@@ -1261,7 +1267,7 @@ export default function App() {
     if (PROMO_CHECKOUT_URL) {
       window.open(PROMO_CHECKOUT_URL, '_blank', 'noopener,noreferrer');
     } else {
-      setIsPricingOpen(true);
+      openPricing('sale_banner');
     }
   };
   const ensureBillingPlans = useCallback(async (): Promise<BillingPlanRow[]> => {
@@ -1305,7 +1311,7 @@ export default function App() {
       setTimeout(() => {
         if (canAutoShowCreditsPrompt('finished')) {
           markCreditsPromptShown('finished');
-          setCreditsPrompt({ kind: 'finished' });
+          showCreditsPrompt({ kind: 'finished' });
         }
       }, 2000);
     }
@@ -1320,15 +1326,50 @@ export default function App() {
     if (creditBalance === 0 && canAutoShowCreditsPrompt('tab')) {
       markCreditsPromptShown('tab');
       setShowTabCreditsCard(true);
+      trackEvent('credits_prompt_shown', { trigger: 'transcribe_tab', sale_active: isPromoRunning() });
       void ensureBillingPlans();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, creditBalance, isCreditBalanceLoading]);
 
+  const promptTriggerOf = (kind: 'out' | 'finished' | 'clip'): string =>
+    kind === 'finished' ? 'last_credit' : kind === 'clip' ? 'clip_limit' : 'upload_gate';
+
+  const showCreditsPrompt = (prompt: { kind: 'out' | 'finished' | 'clip'; durationSec?: number }) => {
+    setCreditsPrompt(prompt);
+    trackEvent('credits_prompt_shown', { trigger: promptTriggerOf(prompt.kind), sale_active: isPromoRunning() });
+  };
+
+  const dismissCreditsPrompt = () => {
+    if (creditsPrompt) {
+      trackEvent('credits_prompt_dismissed', { trigger: promptTriggerOf(creditsPrompt.kind) });
+    }
+    setCreditsPrompt(null);
+  };
+
+  const oneCreditNotedRef = useRef(false);
+  useEffect(() => {
+    if (creditBalance === 1 && !oneCreditNotedRef.current) {
+      oneCreditNotedRef.current = true;
+      trackEvent('credits_prompt_shown', { trigger: 'one_credit_left', sale_active: isPromoRunning() });
+    }
+  }, [creditBalance]);
+
+  const headerPillNotedRef = useRef(false);
+  useEffect(() => {
+    if (session && creditBalance === 0 && !headerPillNotedRef.current) {
+      headerPillNotedRef.current = true;
+      trackEvent('credits_prompt_shown', { trigger: 'header_pill', sale_active: isPromoRunning() });
+    }
+  }, [session, creditBalance]);
+
   const openCheckoutForTier = (tier: string) => {
+    if (creditsPrompt) {
+      trackEvent('credits_plan_tapped', { tier, trigger: promptTriggerOf(creditsPrompt.kind), sale_active: isPromoRunning() });
+    }
     setCreditsPrompt(null);
     setPendingCheckoutTier(tier);
-    setIsPricingOpen(true);
+    openPricing('credits_modal');
   };
 
   const dismissPromoBar = () => {
@@ -3550,7 +3591,7 @@ export default function App() {
     setDragActive(false);
 
     if (creditBalance === 0) {
-      setCreditsPrompt({ kind: 'out' });
+      showCreditsPrompt({ kind: 'out' });
       return;
     }
     const file = e.dataTransfer.files?.[0];
@@ -4282,6 +4323,7 @@ export default function App() {
           (res.hasActivePlan && !pending!.baselineHasPlan);
         if (credited) {
           clearInterval(timer);
+          trackEvent('checkout_completed', { tier: (pending as { tier?: string } | null)?.tier ?? 'unknown' });
           setPaymentReturn('success');
           try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
         } else if (Date.now() > deadline) {
@@ -4338,7 +4380,7 @@ export default function App() {
       }
 
       if (window.location.pathname === '/pricing' || window.location.search.includes('pricing=1')) {
-        setIsPricingOpen(true);
+        openPricing('deep_link');
       }
     }
   }, [fetchUserLimits, fetchCreditBalance]);
@@ -4543,7 +4585,7 @@ export default function App() {
       const maxLimit = userClipLimits.maxClipSeconds;
 
       if (duration > maxLimit) {
-        setCreditsPrompt({ kind: 'clip', durationSec: duration });
+        showCreditsPrompt({ kind: 'clip', durationSec: duration });
         setIsTrimmingActive(true);
         setTrimStartStr('0:00');
         // Ends slightly under the plan limit (e.g. 59.5s for a 60s limit)
@@ -4623,7 +4665,7 @@ export default function App() {
     const estimatedCredits = Math.ceil(selectedDuration * 2.0);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
-      setCreditsPrompt({ kind: 'out' });
+      showCreditsPrompt({ kind: 'out' });
       return;
     }
 
@@ -4969,7 +5011,7 @@ export default function App() {
   }
 
   const menuItems = [
-    { key: 'pricing', label: 'Pricing', icon: CreditCard, active: isPricingOpen, onSelect: () => setIsPricingOpen(true) },
+    { key: 'pricing', label: 'Pricing', icon: CreditCard, active: isPricingOpen, onSelect: () => openPricing('menu') },
     { key: 'plan', label: 'Manage plan', icon: Settings, active: false, onSelect: () => setIsManagePlanOpen(true) },
     { key: 'player', label: 'Digital Piano Studio', icon: Music, active: activeTab === 'player', onSelect: () => setActiveTab('player') },
     { key: 'transcriber', label: 'Audio Transcription', icon: FileAudio, active: activeTab === 'transcriber', onSelect: () => setActiveTab('transcriber') },
@@ -5067,7 +5109,7 @@ export default function App() {
           {session && creditBalance !== null && (
             <button
               type="button"
-              onClick={() => setIsPricingOpen(true)}
+              onClick={() => openPricing('header_pill')}
               className="min-h-[36px] px-2.5 rounded-full border border-white/[0.08] bg-[#16161a] text-[11px] font-sans text-[#d8ba7f] hover:text-[#f5e3b3] hover:border-[#c5a059]/40 transition-colors cursor-pointer whitespace-nowrap"
             >
               {creditBalance.toLocaleString()} credits
@@ -7349,7 +7391,7 @@ export default function App() {
                   {creditBalance === 1 && (
                     <button
                       type="button"
-                      onClick={() => setIsPricingOpen(true)}
+                      onClick={() => openPricing('one_credit_left')}
                       className="self-start text-[11px] text-[#d8ba7f] underline hover:text-[#f5e3b3] cursor-pointer"
                     >
                       1 credit left. Get more
@@ -7358,7 +7400,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsPricingOpen(true)}
+                  onClick={() => openPricing('credits_row')}
                   className="min-h-[44px] px-3.5 py-2 bg-[#c5a059]/15 hover:bg-[#c5a059]/25 text-[#d8ba7f] hover:text-[#f5f2ec] border border-[#c5a059]/30 rounded-md text-xs font-sans font-medium transition-all cursor-pointer flex items-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
@@ -7547,7 +7589,7 @@ export default function App() {
                                       Free accounts are limited to 1-minute uploads.{' '}
                                       <button
                                         type="button"
-                                        onClick={() => setIsPricingOpen(true)}
+                                        onClick={() => openPricing('transcriber_cta')}
                                         className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
                                       >
                                         Upgrade to transcribe longer tracks.
@@ -7638,7 +7680,7 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 mt-3 w-full sm:w-auto">
                       <button
                         onClick={() => {
-                          if (creditBalance === 0) { setCreditsPrompt({ kind: 'out' }); return; }
+                          if (creditBalance === 0) { showCreditsPrompt({ kind: 'out' }); return; }
                           const fileInput = document.createElement('input');
                           fileInput.type = 'file';
                           fileInput.accept = 'audio/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.webm,.mp4,.mov,.m4v';
@@ -7740,7 +7782,7 @@ export default function App() {
                             Free accounts are limited to 1-minute uploads.{' '}
                             <button
                               type="button"
-                              onClick={() => setIsPricingOpen(true)}
+                              onClick={() => openPricing('transcriber_cta')}
                               className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
                             >
                               Upgrade to transcribe longer tracks.
@@ -7755,7 +7797,7 @@ export default function App() {
                         <div className="mt-2 flex items-center">
                           <button
                             type="button"
-                            onClick={() => setIsPricingOpen(true)}
+                            onClick={() => openPricing('transcriber_cta')}
                             className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
@@ -7769,7 +7811,7 @@ export default function App() {
                           {!userClipLimits.hasActivePlan && (
                             <button
                               type="button"
-                              onClick={() => setIsPricingOpen(true)}
+                              onClick={() => openPricing('transcriber_cta')}
                               className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
                             >
                               <Sparkles className="w-3.5 h-3.5" />
@@ -8378,6 +8420,7 @@ export default function App() {
             autoCheckoutTier={pendingCheckoutTier}
             onConsumeAutoCheckout={() => setPendingCheckoutTier(null)}
             onPollBilling={refreshBilling}
+            analyticsSource={pricingSource}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);
               setIsManagePlanOpen(true);
@@ -8397,7 +8440,7 @@ export default function App() {
             aria-hidden="true"
             tabIndex={-1}
             className="absolute inset-0 bg-black/70 cursor-default"
-            onClick={() => setCreditsPrompt(null)}
+            onClick={dismissCreditsPrompt}
           />
           <div className="relative w-full max-w-sm max-h-[88dvh] overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#141419] p-5 shadow-2xl">
             {(() => {
@@ -8448,14 +8491,14 @@ export default function App() {
                   <div className="flex items-center justify-between mt-4">
                     <button
                       type="button"
-                      onClick={() => { setCreditsPrompt(null); setIsPricingOpen(true); }}
+                      onClick={() => { setCreditsPrompt(null); openPricing('credits_modal'); }}
                       className="min-h-[44px] px-3 text-xs font-sans text-[#d8ba7f] hover:text-[#f5e3b3] cursor-pointer"
                     >
                       See all plans
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCreditsPrompt(null)}
+                      onClick={dismissCreditsPrompt}
                       className="min-h-[44px] px-3 text-xs font-sans text-[#a8a398] hover:text-[#f5f2ec] cursor-pointer"
                     >
                       Maybe later
@@ -8497,7 +8540,7 @@ export default function App() {
               <>
                 <p className="text-sm font-sans text-[#ede8df] mb-1">Your payment didn't go through.</p>
                 <p className="text-[11px] text-[#858076] mb-4">No charge was made. You can try again whenever you're ready.</p>
-                <button type="button" onClick={() => { setPaymentReturn(null); setIsPricingOpen(true); }} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Try again</button>
+                <button type="button" onClick={() => { setPaymentReturn(null); openPricing('payment_failure'); }} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Try again</button>
                 <button type="button" onClick={() => setPaymentReturn(null)} className="w-full mt-2 min-h-[40px] rounded-lg text-[#a8a398] hover:text-[#f5f2ec] text-xs font-sans cursor-pointer">Not now</button>
               </>
             )}
@@ -8511,7 +8554,7 @@ export default function App() {
             <ManagePlanScreen
               isOpen={isManagePlanOpen}
               onClose={() => setIsManagePlanOpen(false)}
-              onOpenPricing={() => setIsPricingOpen(true)}
+              onOpenPricing={() => openPricing('manage_plan')}
               creditBalance={creditBalance}
             />
           </Suspense>

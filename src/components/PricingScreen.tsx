@@ -2,9 +2,9 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
-import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine } from '../lib/promo';
+import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, isPromoRunning } from '../lib/promo';
+import { trackEvent } from '../lib/analytics';
 import { PlanPriceBlock } from './PlanCards';
-import { isPromoRunning } from '../lib/promo';
 
 // Whop embedded checkout, lazy-loaded only when a plan is tapped (keeps Whop out of the player bundle).
 const WhopCheckoutSheet = React.lazy(() =>
@@ -43,6 +43,7 @@ interface PricingScreenProps {
   creditBalance?: number | null;
   hasActivePlan?: boolean;
   onPollBilling?: () => Promise<{ balance: number | null; hasActivePlan: boolean }>;
+  analyticsSource?: string;
   currentTier?: string;
   cachedPlans?: BillingPlan[] | null;
   onPlansLoaded?: (plans: BillingPlan[]) => void;
@@ -59,6 +60,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   creditBalance,
   hasActivePlan,
   onPollBilling,
+  analyticsSource,
   currentTier,
   cachedPlans,
   onPlansLoaded,
@@ -125,6 +127,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      trackEvent('pricing_screen_opened', { source: analyticsSource ?? 'unknown' });
       fetchPlans();
       setCheckoutError(null);
       setIsAlreadySubscribed(false);
@@ -190,6 +193,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
           (baseline.baselineBalance === null && res.hasActivePlan);
         if (credited) {
           stopPoll();
+          trackEvent('checkout_completed', { tier: baseline.tier });
           setEmbedPhase('success');
           try { sessionStorage.removeItem(WHOP_PENDING_KEY); } catch {}
           void onRefreshCredits?.();
@@ -306,7 +310,9 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         try { sessionStorage.setItem(WHOP_PENDING_KEY, JSON.stringify(pending)); } catch {}
         setEmbedPhase('loading');
         setEmbed({ configId, fallbackUrl: checkoutUrl, tierName: plan?.name || tier });
+        trackEvent('checkout_opened', { tier, mode: 'embedded', sale_active: isPromoRunning() });
       } else if (checkoutUrl && checkoutUrl.startsWith('https://')) {
+        trackEvent('checkout_opened', { tier, mode: 'redirect_fallback', sale_active: isPromoRunning() });
         if (newTab && !newTab.closed) {
           newTab.location.href = checkoutUrl;
         } else {
@@ -631,6 +637,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
               onClose={closeEmbed}
               onComplete={() => { setEmbedPhase('processing'); startPoll(); }}
               onLoadingChange={(loading) => { if (!loading) setEmbedPhase(prev => prev === 'loading' ? 'ready' : prev); }}
+              onFallbackRedirect={() => trackEvent('checkout_opened', { tier: pollBaselineRef.current?.tier ?? 'unknown', mode: 'redirect_fallback', sale_active: isPromoRunning() })}
             />
           </React.Suspense>
         </WhopEmbedErrorBoundary>

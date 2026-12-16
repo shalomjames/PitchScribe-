@@ -2,7 +2,8 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
-import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, promoDiscountedPriceCents } from '../lib/promo';
+import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine } from '../lib/promo';
+import { PlanPriceBlock } from './PlanCards';
 import { isPromoRunning } from '../lib/promo';
 
 // Whop embedded checkout, lazy-loaded only when a plan is tapped (keeps Whop out of the player bundle).
@@ -38,11 +39,15 @@ export interface BillingPlan {
 interface PricingScreenProps {
   isOpen: boolean;
   onClose: () => void;
-  onRefreshCredits?: () => Promise<void> | void;
+  onRefreshCredits?: () => Promise<unknown> | void;
   creditBalance?: number | null;
   hasActivePlan?: boolean;
   onPollBilling?: () => Promise<{ balance: number | null; hasActivePlan: boolean }>;
   currentTier?: string;
+  cachedPlans?: BillingPlan[] | null;
+  onPlansLoaded?: (plans: BillingPlan[]) => void;
+  autoCheckoutTier?: string | null;
+  onConsumeAutoCheckout?: () => void;
   onOpenManagePlan?: () => void;
   onOpenLegal?: (slug: LegalDocSlug) => void;
 }
@@ -55,6 +60,10 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   hasActivePlan,
   onPollBilling,
   currentTier,
+  cachedPlans,
+  onPlansLoaded,
+  autoCheckoutTier,
+  onConsumeAutoCheckout,
   onOpenManagePlan,
   onOpenLegal,
 }) => {
@@ -82,6 +91,12 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
 
   const fetchPlans = useCallback(async () => {
+    if (cachedPlans && cachedPlans.length > 0) {
+      setPlans(cachedPlans);
+      setIsLoading(false);
+      setError(null);
+      return;
+    }
     setIsLoading(true);
     setError(null);
 
@@ -97,6 +112,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
       }
 
       setPlans(data || []);
+      onPlansLoaded?.(data || []);
     } catch (err: any) {
       console.error('[PricingScreen] Failed to load billing plans:', err?.message);
       setError("We couldn't load the plans.");
@@ -330,17 +346,21 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
     }
   };
 
+  const autoConsumedRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!isOpen || !autoCheckoutTier || checkoutTier || isLoading || plans.length === 0) return;
+    if (autoConsumedRef.current === autoCheckoutTier) return;
+    autoConsumedRef.current = autoCheckoutTier;
+    onConsumeAutoCheckout?.();
+    void handleChoosePlan(autoCheckoutTier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, autoCheckoutTier, isLoading, plans]);
+
   if (!isOpen) return null;
 
   const formatMoney = (priceCents: number): string => {
     const dollars = priceCents / 100;
     return `$${dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2)}`;
-  };
-
-  const formatPrice = (priceCents: number): string => {
-    const dollars = priceCents / 100;
-    const formatted = dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2);
-    return `$${formatted}/month`;
   };
 
   const formatDuration = (seconds?: number | null): string => {
@@ -491,41 +511,11 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                       <h3 className="font-editorial text-2xl text-[#f5f2ec] font-normal">
                         {plan.name}
                       </h3>
-                      {(() => {
-                        const validPrice = Number.isFinite(plan.price_cents) && plan.price_cents > 0;
-                        const isOwnedPlan = Boolean(hasActivePlan) && currentTier === plan.tier;
-                        const discountedCents = validPrice ? promoDiscountedPriceCents(plan.price_cents) : 0;
-                        const showDiscount = promoActive && validPrice && !isOwnedPlan;
-                        if (!showDiscount) {
-                          return (
-                            <div className="flex items-baseline gap-1">
-                              <span className="text-3xl font-tabular font-bold text-[#f5f2ec]">
-                                {formatPrice(plan.price_cents)}
-                              </span>
-                            </div>
-                          );
-                        }
-                        return (
-                          <div className="flex flex-col gap-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-sm font-tabular text-[#858076] line-through">
-                                {formatPrice(plan.price_cents)}
-                              </span>
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-sans font-bold bg-[#c5a059] text-[#09090b]">
-                                {`${PROMO_PERCENT}% off`}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline gap-1">
-                              <span className="text-3xl font-tabular font-bold text-[#f5e3b3]">
-                                {formatPrice(discountedCents)}
-                              </span>
-                            </div>
-                            <span className="text-[11px] font-sans text-[#6ee7b7]">
-                              {`Save ${formatMoney(plan.price_cents - discountedCents)}`}
-                            </span>
-                          </div>
-                        );
-                      })()}
+                      <PlanPriceBlock
+                        plan={plan}
+                        promoActive={promoActive}
+                        isOwned={Boolean(hasActivePlan) && currentTier === plan.tier}
+                      />
                       <div className="flex flex-col gap-1.5 pt-2 border-t border-white/[0.06] text-xs font-sans text-[#c9c4b9]">
                         <span className="font-medium text-[#ede8df]">
                           {plan.monthly_credits.toLocaleString()} credits per month

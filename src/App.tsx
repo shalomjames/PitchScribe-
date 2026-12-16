@@ -97,6 +97,7 @@ import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
+import { CompactPlanCard, type BillingPlanRow } from './components/PlanCards';
 import {
   PROMO_PERCENT,
   PROMO_CODE,
@@ -105,6 +106,8 @@ import {
   PROMO_DISMISS_MS,
   isPromoRunning,
   promoEndLabel,
+  promoDiscountedPriceCents,
+  formatMoney,
 } from './lib/promo';
 import { HandsLabPanel } from './components/HandsLabPanel';
 import { LiveSheetMusicStrip } from './components/LiveSheetMusicStrip';
@@ -851,8 +854,12 @@ export default function App() {
   const userClipLimitsRef = useRef(userClipLimits);
   const [isCreditBalanceLoading, setIsCreditBalanceLoading] = useState(false);
   const [isPricingOpen, setIsPricingOpen] = useState(false);
-  const [showOutOfCredits, setShowOutOfCredits] = useState(false);
   const [paymentReturn, setPaymentReturn] = useState<'processing' | 'success' | 'timeout' | 'failed' | null>(null);
+  const [billingPlans, setBillingPlans] = useState<BillingPlanRow[] | null>(null);
+  const billingPlansPromiseRef = useRef<Promise<BillingPlanRow[]> | null>(null);
+  const [creditsPrompt, setCreditsPrompt] = useState<{ kind: 'out' | 'finished' | 'clip'; durationSec?: number } | null>(null);
+  const [showTabCreditsCard, setShowTabCreditsCard] = useState(false);
+  const [pendingCheckoutTier, setPendingCheckoutTier] = useState<string | null>(null);
   const [promoDismissedUntil, setPromoDismissedUntil] = useState<number>(() => {
     try {
       const v = Number(localStorage.getItem(PROMO_DISMISS_KEY) || 0);
@@ -1250,13 +1257,80 @@ export default function App() {
   const promoEligible = !userClipLimits.hasActivePlan;
   const showPromoBar = promoRunning && promoEligible && promoNowMs >= promoDismissedUntil && !isPlayerFullscreen;
   const openPromoCheckout = () => {
-    setShowOutOfCredits(false);
+    setCreditsPrompt(null);
     if (PROMO_CHECKOUT_URL) {
       window.open(PROMO_CHECKOUT_URL, '_blank', 'noopener,noreferrer');
     } else {
       setIsPricingOpen(true);
     }
   };
+  const ensureBillingPlans = useCallback(async (): Promise<BillingPlanRow[]> => {
+    if (billingPlans && billingPlans.length > 0) return billingPlans;
+    if (billingPlansPromiseRef.current) return billingPlansPromiseRef.current;
+    billingPlansPromiseRef.current = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('billing_plans')
+          .select('tier, name, price_cents, monthly_credits, max_clip_seconds, sort_order, active')
+          .eq('active', true)
+          .order('sort_order', { ascending: true });
+        if (error) throw error;
+        const rows = (data || []) as BillingPlanRow[];
+        setBillingPlans(rows);
+        return rows;
+      } catch {
+        return [];
+      }
+    })();
+    return billingPlansPromiseRef.current;
+  }, [billingPlans]);
+
+  const canAutoShowCreditsPrompt = (trigger: 'finished' | 'tab'): boolean => {
+    try {
+      if (sessionStorage.getItem(`credits_prompt_${trigger}_shown`) === '1') return false;
+      const until = Number(localStorage.getItem(`credits_prompt_${trigger}_until`) || 0);
+      return Date.now() >= until;
+    } catch { return true; }
+  };
+  const markCreditsPromptShown = (trigger: 'finished' | 'tab') => {
+    try {
+      sessionStorage.setItem(`credits_prompt_${trigger}_shown`, '1');
+      localStorage.setItem(`credits_prompt_${trigger}_until`, String(Date.now() + 24 * 60 * 60 * 1000));
+    } catch {}
+  };
+
+  const maybeShowFinishedCreditsPrompt = useCallback(async () => {
+    const bal = await fetchCreditBalanceRef.current();
+    if (bal === 0 && canAutoShowCreditsPrompt('finished')) {
+      setTimeout(() => {
+        if (canAutoShowCreditsPrompt('finished')) {
+          markCreditsPromptShown('finished');
+          setCreditsPrompt({ kind: 'finished' });
+        }
+      }, 2000);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (creditsPrompt) void ensureBillingPlans();
+  }, [creditsPrompt, ensureBillingPlans]);
+
+  useEffect(() => {
+    if (activeTab !== 'transcriber' || isCreditBalanceLoading) return;
+    if (creditBalance === 0 && canAutoShowCreditsPrompt('tab')) {
+      markCreditsPromptShown('tab');
+      setShowTabCreditsCard(true);
+      void ensureBillingPlans();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, creditBalance, isCreditBalanceLoading]);
+
+  const openCheckoutForTier = (tier: string) => {
+    setCreditsPrompt(null);
+    setPendingCheckoutTier(tier);
+    setIsPricingOpen(true);
+  };
+
   const dismissPromoBar = () => {
     const until = Date.now() + PROMO_DISMISS_MS;
     setPromoDismissedUntil(until);
@@ -3474,7 +3548,11 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    
+
+    if (creditBalance === 0) {
+      setCreditsPrompt({ kind: 'out' });
+      return;
+    }
     const file = e.dataTransfer.files?.[0];
     if (file) {
       validateAndPrepAudio(file);
@@ -4126,13 +4204,13 @@ export default function App() {
   };
 
   // Credit Balance Fetch Implementation
-  const fetchCreditBalanceRef = useRef<() => void>(() => {});
+  const fetchCreditBalanceRef = useRef<() => Promise<number | null> | void>(() => {});
 
-  const fetchCreditBalance = useCallback(async () => {
+  const fetchCreditBalance = useCallback(async (): Promise<number | null> => {
     if (!session?.user?.id) {
       setCreditBalance(null);
       setIsCreditBalanceLoading(false);
-      return;
+      return null;
     }
 
     setIsCreditBalanceLoading(true);
@@ -4145,12 +4223,15 @@ export default function App() {
       if (error) {
         console.warn('[Credits] Could not fetch balance:', error.message);
         setCreditBalance(0);
-      } else {
-        setCreditBalance(data?.balance ?? 0);
+        return 0;
       }
+      const bal = data?.balance ?? 0;
+      setCreditBalance(bal);
+      return bal;
     } catch (err: any) {
       console.warn('[Credits] Exception loading balance:', err?.message);
       setCreditBalance(0);
+      return 0;
     } finally {
       setIsCreditBalanceLoading(false);
     }
@@ -4304,6 +4385,7 @@ export default function App() {
           localStorage.removeItem('mirelo_active_job_name');
           setActiveJobId(null);
           await applyCompletedTranscription(result, true, savedJobId);
+          void maybeShowFinishedCreditsPrompt();
         })
         .catch((err) => {
           setTranscribeProgress(null);
@@ -4461,6 +4543,7 @@ export default function App() {
       const maxLimit = userClipLimits.maxClipSeconds;
 
       if (duration > maxLimit) {
+        setCreditsPrompt({ kind: 'clip', durationSec: duration });
         setIsTrimmingActive(true);
         setTrimStartStr('0:00');
         // Ends slightly under the plan limit (e.g. 59.5s for a 60s limit)
@@ -4540,7 +4623,7 @@ export default function App() {
     const estimatedCredits = Math.ceil(selectedDuration * 2.0);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
-      setShowOutOfCredits(true);
+      setCreditsPrompt({ kind: 'out' });
       return;
     }
 
@@ -4614,7 +4697,7 @@ export default function App() {
       localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
       await applyCompletedTranscription(result, true, createdJobId);
-      fetchCreditBalance();
+      void maybeShowFinishedCreditsPrompt();
     } catch (err: any) {
       setTranscribeProgress(null);
       fetchCreditBalance();
@@ -4738,6 +4821,7 @@ export default function App() {
       localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
       await applyCompletedTranscription(result, true, targetId);
+      void maybeShowFinishedCreditsPrompt();
     } catch (err: any) {
       setTranscribeProgress(null);
       const msg = err.message || 'Job recovery failed';
@@ -4980,6 +5064,15 @@ export default function App() {
 
         {/* Right side actions & Menu */}
         <div className="flex items-center gap-2">
+          {session && creditBalance !== null && (
+            <button
+              type="button"
+              onClick={() => setIsPricingOpen(true)}
+              className="min-h-[36px] px-2.5 rounded-full border border-white/[0.08] bg-[#16161a] text-[11px] font-sans text-[#d8ba7f] hover:text-[#f5e3b3] hover:border-[#c5a059]/40 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {creditBalance.toLocaleString()} credits
+            </button>
+          )}
           {/* Hamburger / Menu toggle on the right */}
           <div className="relative">
             <button
@@ -7242,7 +7335,8 @@ export default function App() {
 
               {/* Credits Status & Action Row */}
               <div className="flex items-center justify-between gap-3 bg-[#111114] border border-white/[0.06] px-4 py-2.5 rounded-lg shadow-sm">
-                <div className="flex items-center gap-2 text-xs font-sans text-[#a8a398]">
+                <div className="flex flex-col gap-0.5 text-xs font-sans text-[#a8a398]">
+                  <div className="flex items-center gap-2">
                   <span className="text-[#787369]">Credits:</span>
                   {isCreditBalanceLoading || creditBalance === null ? (
                     <span className="inline-block w-16 h-4 bg-white/[0.06] rounded animate-pulse" />
@@ -7250,6 +7344,16 @@ export default function App() {
                     <span className="text-[#f5f2ec] font-tabular font-medium text-sm">
                       {creditBalance.toLocaleString()}
                     </span>
+                  )}
+                  </div>
+                  {creditBalance === 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setIsPricingOpen(true)}
+                      className="self-start text-[11px] text-[#d8ba7f] underline hover:text-[#f5e3b3] cursor-pointer"
+                    >
+                      1 credit left. Get more
+                    </button>
                   )}
                 </div>
                 <button
@@ -7262,6 +7366,32 @@ export default function App() {
                 </button>
               </div>
               
+              {showTabCreditsCard && creditBalance === 0 && (
+                <div className="relative rounded-xl border border-[#c5a059]/40 bg-[#171510] p-4 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    aria-label="Dismiss credits notice"
+                    onClick={() => setShowTabCreditsCard(false)}
+                    className="absolute right-2 top-2 w-8 h-8 flex items-center justify-center rounded-full text-[#858076] hover:text-[#f5f2ec] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                  <p className="text-sm font-sans font-semibold text-[#f5f2ec]">You're out of credits</p>
+                  <p className="text-[11px] text-[#a8a398] font-sans leading-relaxed">
+                    {billingPlans && billingPlans.length > 0
+                      ? `Keep transcribing songs from ${formatMoney(Math.min(...billingPlans.map(pl => promoRunning && !userClipLimits.hasActivePlan ? promoDiscountedPriceCents(pl.price_cents) : pl.price_cents)))}/month.`
+                      : 'Upgrade your plan to keep transcribing songs.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCreditsPrompt({ kind: 'out' })}
+                    className="self-start min-h-[44px] px-4 py-2 rounded-md bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold cursor-pointer"
+                  >
+                    See plans
+                  </button>
+                </div>
+              )}
+
               {/* Drag and Drop Zone Container */}
               <div 
                 ref={dragDropRef}
@@ -7508,6 +7638,7 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 mt-3 w-full sm:w-auto">
                       <button
                         onClick={() => {
+                          if (creditBalance === 0) { setCreditsPrompt({ kind: 'out' }); return; }
                           const fileInput = document.createElement('input');
                           fileInput.type = 'file';
                           fileInput.accept = 'audio/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.webm,.mp4,.mov,.m4v';
@@ -7518,7 +7649,7 @@ export default function App() {
                         className="w-full sm:w-auto px-5 py-2.5 text-xs font-sans font-medium rounded-md border border-white/[0.12] bg-[#141417] text-[#f5f2ec] hover:border-[#c5a059]/50 hover:bg-[#1a1a20] transition-all cursor-pointer min-h-[44px] flex items-center justify-center gap-2"
                       >
                         <Upload className="w-4 h-4 text-[#c5a059]" />
-                        <span>Select File</span>
+                        <span>{creditBalance === 0 ? 'Get credits' : 'Select File'}</span>
                       </button>
 
                       {isDebugMode && (
@@ -8242,6 +8373,10 @@ export default function App() {
             creditBalance={creditBalance}
             hasActivePlan={Boolean(userClipLimits.hasActivePlan)}
             currentTier={userClipLimits.tier}
+            cachedPlans={billingPlans}
+            onPlansLoaded={(plans) => setBillingPlans(plans)}
+            autoCheckoutTier={pendingCheckoutTier}
+            onConsumeAutoCheckout={() => setPendingCheckoutTier(null)}
             onPollBilling={refreshBilling}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);
@@ -8255,44 +8390,83 @@ export default function App() {
         </Suspense>
       )}
 
-      {showOutOfCredits && (
+      {creditsPrompt && (
         <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center p-3" role="dialog" aria-modal="true" aria-labelledby="out-of-credits-title">
           <button
             type="button"
             aria-hidden="true"
             tabIndex={-1}
             className="absolute inset-0 bg-black/70 cursor-default"
-            onClick={() => setShowOutOfCredits(false)}
+            onClick={() => setCreditsPrompt(null)}
           />
-          <div className="relative w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-5 shadow-2xl">
-            <h3 id="out-of-credits-title" className="font-editorial text-xl text-[#f5f2ec] mb-1.5">You're out of credits</h3>
-            {promoRunning && promoEligible ? (
-              <p className="text-sm text-[#a8a398] leading-relaxed mb-4">
-                Get {PROMO_PERCENT}% off any plan until {promoEndLabel()}.
-              </p>
-            ) : (
-              <p className="text-sm text-[#a8a398] leading-relaxed mb-4">
-                Upgrade to keep transcribing songs.
-              </p>
-            )}
-            <button
-              type="button"
-              onClick={openPromoCheckout}
-              className="w-full min-h-[48px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer transition-colors"
-            >
-              {promoRunning && promoEligible ? `Get ${PROMO_PERCENT}% off` : 'View plans'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowOutOfCredits(false)}
-              className="w-full mt-2 min-h-[40px] rounded-lg text-[#a8a398] hover:text-[#f5f2ec] text-xs font-sans cursor-pointer transition-colors"
-            >
-              Maybe later
-            </button>
+          <div className="relative w-full max-w-sm max-h-[88dvh] overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#141419] p-5 shadow-2xl">
+            {(() => {
+              const plans = billingPlans ?? [];
+              const effective = (pl: BillingPlanRow) =>
+                promoRunning && !(userClipLimits.hasActivePlan && userClipLimits.tier === pl.tier)
+                  ? promoDiscountedPriceCents(pl.price_cents)
+                  : pl.price_cents;
+              const cheapest = plans.length ? Math.min(...plans.map(effective)) : null;
+              const neededPlan = creditsPrompt.kind === 'clip' && creditsPrompt.durationSec
+                ? ([...plans].filter(pl => !pl.max_clip_seconds || pl.max_clip_seconds >= creditsPrompt.durationSec!).sort((a, b) => a.price_cents - b.price_cents)[0]
+                  ?? [...plans].sort((a, b) => (b.max_clip_seconds ?? 0) - (a.max_clip_seconds ?? 0))[0])
+                : undefined;
+              const benefitLine = cheapest !== null
+                ? `Keep transcribing songs from ${formatMoney(cheapest)}/month.`
+                : 'Keep transcribing songs.';
+              const title =
+                creditsPrompt.kind === 'clip' ? 'That song is longer than your current limit'
+                : creditsPrompt.kind === 'finished' ? "You've used your last credit"
+                : userClipLimits.hasActivePlan ? "You're out of credits"
+                : "You've used your free credits";
+              const subline =
+                creditsPrompt.kind === 'clip'
+                  ? neededPlan
+                    ? `${neededPlan.name} allows up to ${formatSecondsToMSS(neededPlan.max_clip_seconds || 0)} per song.`
+                    : 'Upgrade for longer songs.'
+                  : benefitLine;
+              return (
+                <>
+                  <h3 id="out-of-credits-title" className="font-editorial text-xl text-[#f5f2ec] mb-1.5">{title}</h3>
+                  <p className="text-sm text-[#a8a398] leading-relaxed mb-4">{subline}</p>
+                  {plans.length > 0 ? (
+                    <div className="flex flex-col gap-2">
+                      {plans.map(pl => (
+                        <CompactPlanCard
+                          key={pl.tier}
+                          plan={pl}
+                          promoActive={promoRunning}
+                          isOwned={Boolean(userClipLimits.hasActivePlan) && userClipLimits.tier === pl.tier}
+                          popular={pl.tier === 'plus' || pl.tier === neededPlan?.tier}
+                          onChoose={openCheckoutForTier}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#858076] font-sans py-2">Loading plans…</p>
+                  )}
+                  <div className="flex items-center justify-between mt-4">
+                    <button
+                      type="button"
+                      onClick={() => { setCreditsPrompt(null); setIsPricingOpen(true); }}
+                      className="min-h-[44px] px-3 text-xs font-sans text-[#d8ba7f] hover:text-[#f5e3b3] cursor-pointer"
+                    >
+                      See all plans
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreditsPrompt(null)}
+                      className="min-h-[44px] px-3 text-xs font-sans text-[#a8a398] hover:text-[#f5f2ec] cursor-pointer"
+                    >
+                      Maybe later
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
-
 
       {paymentReturn && (
         <div className="fixed inset-0 z-[75] flex items-center justify-center p-4" role="dialog" aria-modal="true">

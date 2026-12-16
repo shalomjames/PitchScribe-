@@ -60,3 +60,17 @@ export function promoEndLabel(): string {
     timeZone: 'Africa/Kigali',
   }).format(new Date(promoEndMs()));
 }
+
+/** Money formatting matching the Pricing screen's historical style ($19 or $5.70). */
+export function formatMoney(cents: number): string {
+  const dollars = cents / 100;
+  return `$${dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2)}`;
+}
+
+export function formatPrice(cents: number): string {
+  return `${formatMoney(cents)}/month`;
+}
+
+export function promoSavingsCents(priceCents: number): number {
+  return priceCents - promoDiscountedPriceCents(priceCents);
+}

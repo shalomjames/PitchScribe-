@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Sparkles, RotateCcw, RefreshCw, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
-import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, isPromoRunning } from '../lib/promo';
+import { PROMO_PERCENT, promoTermsLine, promoEndLabel, isPromoRunning } from '../lib/promo';
 import { trackEvent } from '../lib/analytics';
 import { PlanPriceBlock } from './PlanCards';
 
@@ -81,13 +81,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   const [embed, setEmbed] = useState<{ configId: string; tierName: string; tier: string } | null>(null);
   const [embedPhase, setEmbedPhase] = useState<'loading' | 'ready' | 'processing' | 'success' | 'timeout' | 'error'>('loading');
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
-  const promoActive = Boolean(PROMO_CODE) && Date.now() < Date.parse(PROMO_END);
-  const [promoCopied, setPromoCopied] = useState(false);
-  const copyPromoCode = async () => {
-    try { await navigator.clipboard.writeText(PROMO_CODE); } catch { /* clipboard unavailable: code stays visible to copy manually */ }
-    setPromoCopied(true);
-    setTimeout(() => setPromoCopied(false), 2000);
-  };
+  const promoActive = isPromoRunning();
   const pollBaselineRef = React.useRef<WhopPendingCheckout | null>(null);
   const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
 
@@ -412,6 +406,14 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                     Manage plan
                   </button>
                 )}
+              </div>
+            )}
+
+            {promoActive && (
+              <div className="rounded-xl border border-[#c5a059]/40 bg-gradient-to-b from-[#1d180e] to-[#141418] p-4 text-center">
+                <p className="text-sm font-sans font-semibold text-[#f5e3b3]">
+                  {`Holiday sale: ${PROMO_PERCENT}% off all plans until ${promoEndLabel()}`}
+                </p>
               </div>
             )}
 

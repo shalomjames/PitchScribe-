@@ -29,7 +29,7 @@ export function promoTermsLine(): string {
     case 'once':
       return `Discount applies to your first payment. ${tail}`;
     default:
-      return `${PROMO_PERCENT}% off with code ${PROMO_CODE}. ${tail}`;
+      return `${PROMO_PERCENT}% off. ${tail}`;
   }
 }
 

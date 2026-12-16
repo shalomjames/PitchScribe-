@@ -222,6 +222,13 @@ interface Theme {
 // hidden (notes are typically too many for two hands) with a "Show hands anyway" toggle.
 const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 2;
 
+// While hands are visible in Hands & Score, the keyboard is locked to this view (hands are
+// sized/placed for the full 5-octave keyboard). The user's saved choice is never overwritten.
+const HANDS_KEYBOARD_VIEW = '5-octave';
+
+// Keyboard height multiplier while hands are visible in Hands & Score (0.88 = 12% shorter).
+const KEYBOARD_HEIGHT_SCALE_WITH_HANDS = 0.88;
+
 const VISUAL_THEMES: Theme[] = [
   // Default theme — rendered exactly as before (solid notes, smoky background).
   { name: 'Champagne Gold', id: 'champagne', primary: '#d8ba7f', secondary: '#f7f2e7', glow: 'rgba(216, 186, 127, 0.4)', labelColor: '#161005' },
@@ -319,6 +326,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   isFullscreen = false,
   isHorizontal = false,
   isHandsMode = false,
+  handsVisible = false,
   handsOverlay = null,
 }: {
   keysLayout: PianoKeyInfo[];
@@ -332,6 +340,7 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
   isFullscreen?: boolean;
   isHorizontal?: boolean;
   isHandsMode?: boolean;
+  handsVisible?: boolean;
   handsOverlay?: React.ReactNode;
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
@@ -346,13 +355,14 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
 
   return (
     <div
+      style={{ '--kb-scale': isHandsMode && handsVisible ? KEYBOARD_HEIGHT_SCALE_WITH_HANDS : 1 } as React.CSSProperties}
       className={`player-keyboard relative w-full ${isHandsMode ? 'bg-[#101116] overflow-visible z-20' : 'bg-[#0a0a0c] overflow-hidden'} select-none touch-manipulation border-b border-white/[0.05] shrink-0 ${
         isHandsMode
           ? isFullscreen
             ? isHorizontal
-              ? 'h-[clamp(104px,24%,158px)]'
-              : 'h-[clamp(116px,23%,172px)]'
-            : 'h-[138px] sm:h-[156px] md:h-[172px]'
+              ? 'h-[calc(var(--kb-scale,1)*clamp(104px,24%,158px))]'
+              : 'h-[calc(var(--kb-scale,1)*clamp(116px,23%,172px))]'
+            : 'h-[calc(var(--kb-scale,1)*138px)] sm:h-[calc(var(--kb-scale,1)*156px)] md:h-[calc(var(--kb-scale,1)*172px)]'
           : isFullscreen
             ? isHorizontal
               ? 'h-[clamp(86px,27%,156px)]'
@@ -765,7 +775,7 @@ export default function App() {
   const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default: Champagne Gold
   
   // Piano view configurations ('smart' = auto-zoom around active chords, 'auto' fits song range, 'standard' = 5-octave)
-  const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
+  const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard' | '5-octave'>('smart');
   const [showNoteLabels, setShowNoteLabels] = useState(true);
   const [showHandTargetMarkers, setShowHandTargetMarkers] = useState(false);
   const [handsFingeringEngine, setHandsFingeringEngine] = useState<FingeringEngineMode>('handthesia');
@@ -1258,6 +1268,8 @@ export default function App() {
   }, [activeSong]);
   const handsDefaultOn = instrumentCount <= HANDS_MAX_INSTRUMENTS_DEFAULT_ON;
   const handsVisible = handsUserOverride ?? handsDefaultOn;
+  const handsKeyboardForced = playerViewMode === 'hands-score' && handsVisible;
+  const effectiveKeyboardRange = handsKeyboardForced ? HANDS_KEYBOARD_VIEW : keyboardRange;
   const promoNowMs = Date.now();
   const promoRunning = isPromoRunning(promoNowMs);
   const promoEligible = !userClipLimits.hasActivePlan;
@@ -2380,6 +2392,7 @@ export default function App() {
 
   // Keyboard range calculation based on active transposed notes
   const getPitchBounds = () => {
+    const keyboardRange = effectiveKeyboardRange;
     if (activeNotes.length === 0) {
       return { min: 36, max: 96 }; // Standard 5 Octaves (C2 to C7)
     }
@@ -2391,7 +2404,7 @@ export default function App() {
       if (n.note > max) max = n.note;
     });
 
-    if (keyboardRange === 'standard') {
+    if (keyboardRange === 'standard' || keyboardRange === '5-octave') {
       const startNote = Math.max(21, Math.min(36, Math.floor(min / 12) * 12));
       const endNote = Math.min(108, Math.max(96, Math.ceil(max / 12) * 12));
       return { min: startNote, max: endNote };
@@ -2404,7 +2417,7 @@ export default function App() {
 
   const { min: minPitch, max: maxPitch } = useMemo(() => {
     return getPitchBounds();
-  }, [keyboardRange, activeNotes]);
+  }, [effectiveKeyboardRange, activeNotes]);
 
   // White and black key geometry map
   const getNoteLayout = (startNote: number, endNote: number) => {
@@ -2735,7 +2748,7 @@ export default function App() {
         let targetStartCol = 0;
         let targetSpanCols = numWhiteKeys;
 
-        if (keyboardRange === 'smart' && activeNotes.length > 0 && numWhiteKeys > 0) {
+        if (effectiveKeyboardRange === 'smart' && activeNotes.length > 0 && numWhiteKeys > 0) {
           const canvasCssWidth = clientW > 0 ? clientW : canvas.width / dpr;
           const isNarrowViewport = canvasCssWidth < 640;
           const minReadableCols = Math.min(numWhiteKeys, isNarrowViewport ? 11 : 16);
@@ -3319,7 +3332,7 @@ export default function App() {
       }
       renderTriggerRef.current = null;
     };
-  }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, keyboardRange, tempoScale, transpose, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
+  }, [activeTab, isPlaying, activeSong, activeNotes, allChords, regularWhiteLaneIndices, octaveWhiteLaneIndices, numWhiteKeys, keysLayoutMap, waterfallSpeed, activeTheme, effectiveKeyboardRange, tempoScale, transpose, loopEnabled, loopA, loopB, showNoteLabels, effectiveDurationMs, maxNoteDuration]);
 
   const handleSongChange = (songId: string) => {
     if (!songId.startsWith('bench-')) {
@@ -5635,6 +5648,7 @@ export default function App() {
                       isFullscreen={isPlayerFullscreen}
                       isHorizontal={isPlayerHorizontal || !isViewportPortrait}
                       isHandsMode={playerViewMode === 'hands-score'}
+                      handsVisible={handsVisible}
                       handsOverlay={
                         playerViewMode === 'hands-score' && handsVisible ? (
                           <PianoHandsOverlay
@@ -6977,46 +6991,54 @@ export default function App() {
                 </div>
 
                 {/* Keyboard View */}
-                <div className="flex items-center justify-between gap-2 pt-0.5 text-xs font-sans">
+                <div className="flex flex-col gap-1 pt-0.5 text-xs font-sans">
+                <div className="flex items-center justify-between gap-2 text-xs font-sans">
                   <span className="text-[#a8a398]">Keyboard View</span>
                   <div className="flex items-center gap-1 border border-white/[0.06] bg-[#16161a] rounded-full p-1">
                     <button
                       type="button"
+                      disabled={handsKeyboardForced}
                       onClick={() => {
                         shouldSnapCameraRef.current = true;
                         setKeyboardRange('smart');
                       }}
-                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
-                        keyboardRange === 'smart' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans transition-all whitespace-nowrap ${
+                        effectiveKeyboardRange === 'smart' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : handsKeyboardForced ? 'text-[#55524c] opacity-40 cursor-not-allowed' : 'text-[#787369] hover:text-[#c9c4b9] cursor-pointer'
                       }`}
                     >
                       Smart Zoom
                     </button>
                     <button
                       type="button"
+                      disabled={handsKeyboardForced}
                       onClick={() => {
                         shouldSnapCameraRef.current = true;
                         setKeyboardRange('auto');
                       }}
-                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
-                        keyboardRange === 'auto' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans transition-all whitespace-nowrap ${
+                        effectiveKeyboardRange === 'auto' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : handsKeyboardForced ? 'text-[#55524c] opacity-40 cursor-not-allowed' : 'text-[#787369] hover:text-[#c9c4b9] cursor-pointer'
                       }`}
                     >
                       Focus Range
                     </button>
                     <button
                       type="button"
+                      disabled={handsKeyboardForced}
                       onClick={() => {
                         shouldSnapCameraRef.current = true;
-                        setKeyboardRange('standard');
+                        setKeyboardRange('5-octave');
                       }}
-                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans cursor-pointer transition-all whitespace-nowrap ${
-                        keyboardRange === 'standard' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : 'text-[#787369] hover:text-[#c9c4b9]'
+                      className={`min-h-[36px] px-2.5 py-1 rounded-full text-[11px] font-sans transition-all whitespace-nowrap ${
+                        effectiveKeyboardRange === 'standard' || effectiveKeyboardRange === '5-octave' ? 'bg-[#22222a] text-[#f5f2ec] font-medium' : handsKeyboardForced ? 'text-[#55524c] opacity-40 cursor-not-allowed' : 'text-[#787369] hover:text-[#c9c4b9] cursor-pointer'
                       }`}
                     >
                       5-Octave
                     </button>
                   </div>
+                </div>
+                {handsKeyboardForced && (
+                  <p className="text-[10px] text-[#858076]">Hands use the 5-Octave view</p>
+                )}
                 </div>
 
               </div>

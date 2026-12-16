@@ -5,15 +5,14 @@ import { PROMO_CODE, PROMO_END } from '../lib/promo';
 interface WhopCheckoutSheetProps {
   /** Existing Whop checkout configuration (ch_…), created server-side by create-checkout. */
   checkoutConfigurationId: string;
-  /** Hosted-checkout URL used only if the embed fails to load (old redirect flow). */
-  fallbackUrl: string;
+  /** Called when the embed fails to load (script/network/element error). The parent shows
+   *  an in-sheet error with a Try again button; this component never navigates away. */
+  onLoadFailed?: () => void;
   planLabel?: string;
   onClose: () => void;
   /** Fires when Whop reports completion. Fulfillment must come from webhooks, never this callback. */
   onComplete: () => void;
   onLoadingChange?: (loading: boolean) => void;
-  /** Fires when the embed fails and the hosted redirect fallback is used. */
-  onFallbackRedirect?: () => void;
 }
 
 const WHOP_ELEMENTS_SCRIPT = 'https://cdn.whop.com/elements/amber/elements.js';
@@ -49,25 +48,23 @@ function loadWhopScript(): Promise<void> {
  */
 export const WhopCheckoutSheet: React.FC<WhopCheckoutSheetProps> = ({
   checkoutConfigurationId,
-  fallbackUrl,
   planLabel,
   onClose,
   onComplete,
   onLoadingChange,
-  onFallbackRedirect,
+  onLoadFailed,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<any>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const fellBackRef = useRef(false);
+  const failedRef = useRef(false);
   const readyRef = useRef(false);
 
-  const fallback = () => {
-    if (fellBackRef.current) return;
-    fellBackRef.current = true;
-    onFallbackRedirect?.();
-    try { window.open(fallbackUrl, '_blank', 'noopener,noreferrer'); } catch {}
-    onClose();
+  const fail = () => {
+    if (failedRef.current) return;
+    failedRef.current = true;
+    setLoadFailed(true);
+    onLoadFailed?.();
   };
 
   useEffect(() => {
@@ -101,15 +98,15 @@ export const WhopCheckoutSheet: React.FC<WhopCheckoutSheetProps> = ({
         created = checkout;
         handleRef.current = checkout;
         const element = checkout.create('checkout', {
-          onError: () => fallback(),
+          onError: () => fail(),
         });
         element.mount(mountRef.current);
       } catch (err) {
-        console.warn('[WhopCheckoutSheet] embed failed, falling back to redirect:', err);
-        if (alive) { setLoadFailed(true); fallback(); }
+        console.warn('[WhopCheckoutSheet] embed failed:', err);
+        if (alive) { setLoadFailed(true); fail(); }
       }
     })();
-    const readyTimer = setTimeout(() => { if (alive && !readyRef.current) fallback(); }, 15000);
+    const readyTimer = setTimeout(() => { if (alive && !readyRef.current) fail(); }, 15000);
     return () => {
       alive = false;
       clearTimeout(readyTimer);
@@ -146,7 +143,7 @@ export const WhopCheckoutSheet: React.FC<WhopCheckoutSheetProps> = ({
         )}
         {loadFailed && (
           <div className="flex flex-col items-center justify-center gap-3 py-16 px-6 text-center">
-            <p className="text-sm text-[#a8a398]">The embedded checkout couldn't load. Opening the secure checkout page instead…</p>
+            <p className="text-sm text-[#a8a398]">The checkout couldn't load. Please try again.</p>
           </div>
         )}
       </div>

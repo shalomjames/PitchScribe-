@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink, Loader2, CheckCircle2 } from 'lucide-react';
+import { X, Sparkles, RotateCcw, RefreshCw, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
 import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, isPromoRunning } from '../lib/promo';
@@ -77,10 +77,9 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   const [checkoutTier, setCheckoutTier] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [isAlreadySubscribed, setIsAlreadySubscribed] = useState(false);
-  const [fallbackCheckoutUrl, setFallbackCheckoutUrl] = useState<string | null>(null);
   const [isRefreshingCredits, setIsRefreshingCredits] = useState(false);
-  const [embed, setEmbed] = useState<{ configId: string; fallbackUrl: string; tierName: string } | null>(null);
-  const [embedPhase, setEmbedPhase] = useState<'loading' | 'ready' | 'processing' | 'success' | 'timeout'>('loading');
+  const [embed, setEmbed] = useState<{ configId: string; tierName: string; tier: string } | null>(null);
+  const [embedPhase, setEmbedPhase] = useState<'loading' | 'ready' | 'processing' | 'success' | 'timeout' | 'error'>('loading');
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const promoActive = Boolean(PROMO_CODE) && Date.now() < Date.parse(PROMO_END);
   const [promoCopied, setPromoCopied] = useState(false);
@@ -131,7 +130,6 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
       fetchPlans();
       setCheckoutError(null);
       setIsAlreadySubscribed(false);
-      setFallbackCheckoutUrl(null);
     }
   }, [isOpen, fetchPlans]);
 
@@ -218,21 +216,12 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
     setEmbed(null);
   };
 
-  const handleChoosePlan = async (tier: string) => {
+  const startCheckout = async (tier: string) => {
     if (checkoutTier) return;
 
     setCheckoutError(null);
     setIsAlreadySubscribed(false);
-    setFallbackCheckoutUrl(null);
     setCheckoutTier(tier);
-
-    // 1. FIRST call window.open('', '_blank') synchronously to avoid popup blockers
-    let newTab: Window | null = null;
-    try {
-      newTab = window.open('', '_blank');
-    } catch (err) {
-      console.warn('[PricingScreen] Synchronous window.open failed:', err);
-    }
 
     try {
       // Retrieve session token to attach Authorization header if available
@@ -247,9 +236,8 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         customHeaders.Authorization = `Bearer ${sessionToken}`;
       }
 
-      let checkoutUrl: string | null = null;
-
-      // 2. Call Edge Function with supabase.functions.invoke
+      // Call Edge Function with supabase.functions.invoke (creates the checkout configuration
+      // server-side with user metadata for webhooks; no secret ever reaches the browser).
       const { data, error: fnErr } = await supabase.functions.invoke('create-checkout', {
         body: { tier },
         headers: customHeaders,
@@ -266,39 +254,15 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         if (errBody?.error === 'already_subscribed') {
           setIsAlreadySubscribed(true);
           setCheckoutError("You already have a plan. You can manage it from the menu.");
-          if (newTab && !newTab.closed) {
-            try {
-              newTab.close();
-            } catch (_) {}
-          }
           return;
         }
       }
 
-      if (!fnErr && data) {
-        if (typeof data.url === 'string' && data.url.startsWith('https://')) {
-          checkoutUrl = data.url;
-        }
-      }
-
-      // Apply the running promo automatically (Whop hosted checkout accepts ?promoCode=…;
-      // an expired/invalid code simply opens checkout at full price with a notice there).
-      if (checkoutUrl && PROMO_CODE && Date.now() < Date.parse(PROMO_END)) {
-        try {
-          const u = new URL(checkoutUrl);
-          u.searchParams.set('promoCode', PROMO_CODE);
-          checkoutUrl = u.toString();
-        } catch {}
-      }
-
-      // 3. Embedded checkout when the server returned a configuration id; otherwise redirect.
       const configId = (!fnErr && data && typeof data.checkoutConfigurationId === 'string' && data.checkoutConfigurationId)
         ? data.checkoutConfigurationId as string
         : null;
-      if (configId && checkoutUrl && checkoutUrl.startsWith('https://')) {
-        if (newTab && !newTab.closed) {
-          try { newTab.close(); } catch {}
-        }
+
+      if (configId) {
         const plan = plans.find(pl => pl.tier === tier);
         const pending: WhopPendingCheckout = {
           tier,
@@ -309,31 +273,16 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         pollBaselineRef.current = pending;
         try { sessionStorage.setItem(WHOP_PENDING_KEY, JSON.stringify(pending)); } catch {}
         setEmbedPhase('loading');
-        setEmbed({ configId, fallbackUrl: checkoutUrl, tierName: plan?.name || tier });
+        setEmbed({ configId, tierName: plan?.name || tier, tier });
         trackEvent('checkout_opened', { tier, mode: 'embedded', sale_active: isPromoRunning() });
-      } else if (checkoutUrl && checkoutUrl.startsWith('https://')) {
-        trackEvent('checkout_opened', { tier, mode: 'redirect_fallback', sale_active: isPromoRunning() });
-        if (newTab && !newTab.closed) {
-          newTab.location.href = checkoutUrl;
-        } else {
-          setFallbackCheckoutUrl(checkoutUrl);
-        }
       } else {
-        // Any error, or a response with no url: close the new tab and show friendly message
-        if (newTab && !newTab.closed) {
-          try {
-            newTab.close();
-          } catch (_) {}
-        }
-        setCheckoutError("Checkout isn't available right now. Please try again later.");
+        // No usable configuration from the server: show the in-sheet error (Try again only).
+        // The app never navigates away or opens another tab on its own.
+        const plan = plans.find(pl => pl.tier === tier);
+        setEmbed({ configId: '', tierName: plan?.name || tier, tier });
+        setEmbedPhase('error');
       }
     } catch (err: any) {
-      // Close new tab if opened and show friendly error
-      if (newTab && !newTab.closed) {
-        try {
-          newTab.close();
-        } catch (_) {}
-      }
       let errBody: any = null;
       try {
         if (err?.context && typeof err.context.json === 'function') {
@@ -344,6 +293,8 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
       if (errBody?.error === 'already_subscribed') {
         setIsAlreadySubscribed(true);
         setCheckoutError("You already have a plan. You can manage it from the menu.");
+      } else if (embed) {
+        setEmbedPhase('error');
       } else {
         setCheckoutError("Checkout isn't available right now. Please try again later.");
       }
@@ -351,6 +302,17 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
       setCheckoutTier(null);
     }
   };
+
+  const handleChoosePlan = (tier: string) => { void startCheckout(tier); };
+
+  const retryCheckout = () => {
+    const tier = embed?.tier;
+    stopPoll();
+    setEmbed(null);
+    setEmbedPhase('loading');
+    if (tier) void startCheckout(tier);
+  };
+
 
   const autoConsumedRef = React.useRef<string | null>(null);
   useEffect(() => {
@@ -450,43 +412,6 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                     Manage plan
                   </button>
                 )}
-              </div>
-            )}
-
-            {/* Fallback Checkout Link if Popup Blocked */}
-            {fallbackCheckoutUrl && (
-              <div className="p-4 bg-[#141418] border border-[#c5a059]/40 rounded-lg flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left animate-fadeIn">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-xs font-medium text-[#f5f2ec]">New tab was blocked</span>
-                  <span className="text-xs text-[#858076]">Tap below to proceed directly to the secure checkout page.</span>
-                </div>
-                <a
-                  href={fallbackCheckoutUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[44px] px-5 py-2.5 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded-md flex items-center justify-center gap-2 shadow shrink-0"
-                >
-                  <span>Open checkout</span>
-                  <ExternalLink className="w-4 h-4" />
-                </a>
-              </div>
-            )}
-
-            {promoActive && (
-              <div className="rounded-xl border border-[#c5a059]/40 bg-gradient-to-b from-[#1d180e] to-[#141418] p-4 text-center flex flex-col items-center gap-1.5">
-                <p className="text-sm font-sans font-semibold text-[#f5e3b3]">
-                  {`Holiday sale: ${PROMO_PERCENT}% off all plans until ${new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'Africa/Kigali' }).format(new Date(Date.parse(PROMO_END)))}`}
-                </p>
-                <div className="flex items-center gap-2 text-[11px] text-[#a8a398]">
-                  <span>{`Code ${PROMO_CODE} applied at checkout`}</span>
-                  <button
-                    type="button"
-                    onClick={copyPromoCode}
-                    className="min-h-[32px] px-2.5 rounded-md border border-[#c5a059]/40 bg-[#1a1a22] text-[#d8ba7f] text-[11px] font-sans font-medium cursor-pointer"
-                  >
-                    {promoCopied ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
               </div>
             )}
 
@@ -623,26 +548,27 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         onClose={() => setIsRefundModalOpen(false)}
       />
       {embed && (
-        <WhopEmbedErrorBoundary onError={() => { window.open(embed.fallbackUrl, '_blank', 'noopener,noreferrer'); closeEmbed(); }}>
+        <WhopEmbedErrorBoundary onError={() => setEmbedPhase('error')}>
           <React.Suspense fallback={
             <div className="fixed inset-0 z-[80] bg-[#0c0c0e] flex flex-col items-center justify-center gap-3 text-[#a8a398]">
               <Loader2 className="w-6 h-6 animate-spin text-[#c5a059]" />
               <p className="text-xs font-sans">Loading secure checkout…</p>
             </div>
           }>
+            {embed.configId && (
             <WhopCheckoutSheet
               checkoutConfigurationId={embed.configId}
-              fallbackUrl={embed.fallbackUrl}
               planLabel={embed.tierName}
               onClose={closeEmbed}
               onComplete={() => { setEmbedPhase('processing'); startPoll(); }}
               onLoadingChange={(loading) => { if (!loading) setEmbedPhase(prev => prev === 'loading' ? 'ready' : prev); }}
-              onFallbackRedirect={() => trackEvent('checkout_opened', { tier: pollBaselineRef.current?.tier ?? 'unknown', mode: 'redirect_fallback', sale_active: isPromoRunning() })}
+              onLoadFailed={() => setEmbedPhase('error')}
             />
+            )}
           </React.Suspense>
         </WhopEmbedErrorBoundary>
       )}
-      {embed && (embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout') && (
+      {embed && (embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout' || embedPhase === 'error') && (
         <div className="fixed inset-0 z-[85] bg-[#0c0c0e]/95 flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center">
             {embedPhase === 'processing' && (
@@ -658,6 +584,13 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                 <p className="text-sm font-sans text-[#ede8df] mb-1">Payment complete — your credits are updated.</p>
                 <p className="text-[11px] text-[#858076] mb-4">Thank you for subscribing.</p>
                 <button type="button" onClick={closeEmbed} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {embedPhase === 'error' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">The checkout couldn't load.</p>
+                <p className="text-[11px] text-[#858076] mb-4">Please try again.</p>
+                <button type="button" onClick={retryCheckout} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Try again</button>
               </>
             )}
             {embedPhase === 'timeout' && (

@@ -8421,6 +8421,7 @@ export default function App() {
             onConsumeAutoCheckout={() => setPendingCheckoutTier(null)}
             onPollBilling={refreshBilling}
             analyticsSource={pricingSource}
+            buyerEmail={session?.user?.email}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);
               setIsManagePlanOpen(true);

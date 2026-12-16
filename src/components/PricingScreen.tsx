@@ -1,7 +1,30 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink } from 'lucide-react';
+import { X, Sparkles, RotateCcw, RefreshCw, ExternalLink, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { LegalScreen, LegalDocSlug } from './LegalScreen';
+import { PROMO_CODE, PROMO_END, PROMO_PERCENT, promoTermsLine, isPromoRunning } from '../lib/promo';
+import { trackEvent } from '../lib/analytics';
+import { PlanPriceBlock } from './PlanCards';
+
+// Whop embedded checkout, lazy-loaded only when a plan is tapped (keeps Whop out of the player bundle).
+const WhopCheckoutSheet = React.lazy(() =>
+  import('./WhopCheckoutSheet').then(m => ({ default: m.WhopCheckoutSheet }))
+);
+
+class WhopEmbedErrorBoundary extends React.Component<{ onError: () => void; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onError(); }
+  render() { return this.state.failed ? null : this.props.children; }
+}
+
+export interface WhopPendingCheckout {
+  tier: string;
+  baselineBalance: number | null;
+  baselineHasPlan: boolean;
+  startedAt: number;
+}
+export const WHOP_PENDING_KEY = 'pitchscribe_whop_pending';
 
 export interface BillingPlan {
   tier: string;
@@ -16,8 +39,16 @@ export interface BillingPlan {
 interface PricingScreenProps {
   isOpen: boolean;
   onClose: () => void;
-  onRefreshCredits?: () => Promise<void> | void;
+  onRefreshCredits?: () => Promise<unknown> | void;
   creditBalance?: number | null;
+  hasActivePlan?: boolean;
+  onPollBilling?: () => Promise<{ balance: number | null; hasActivePlan: boolean }>;
+  analyticsSource?: string;
+  currentTier?: string;
+  cachedPlans?: BillingPlan[] | null;
+  onPlansLoaded?: (plans: BillingPlan[]) => void;
+  autoCheckoutTier?: string | null;
+  onConsumeAutoCheckout?: () => void;
   onOpenManagePlan?: () => void;
   onOpenLegal?: (slug: LegalDocSlug) => void;
 }
@@ -27,6 +58,14 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   onClose,
   onRefreshCredits,
   creditBalance,
+  hasActivePlan,
+  onPollBilling,
+  analyticsSource,
+  currentTier,
+  cachedPlans,
+  onPlansLoaded,
+  autoCheckoutTier,
+  onConsumeAutoCheckout,
   onOpenManagePlan,
   onOpenLegal,
 }) => {
@@ -40,9 +79,26 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
   const [isAlreadySubscribed, setIsAlreadySubscribed] = useState(false);
   const [fallbackCheckoutUrl, setFallbackCheckoutUrl] = useState<string | null>(null);
   const [isRefreshingCredits, setIsRefreshingCredits] = useState(false);
+  const [embed, setEmbed] = useState<{ configId: string; fallbackUrl: string; tierName: string } | null>(null);
+  const [embedPhase, setEmbedPhase] = useState<'loading' | 'ready' | 'processing' | 'success' | 'timeout'>('loading');
+  const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const promoActive = Boolean(PROMO_CODE) && Date.now() < Date.parse(PROMO_END);
+  const [promoCopied, setPromoCopied] = useState(false);
+  const copyPromoCode = async () => {
+    try { await navigator.clipboard.writeText(PROMO_CODE); } catch { /* clipboard unavailable: code stays visible to copy manually */ }
+    setPromoCopied(true);
+    setTimeout(() => setPromoCopied(false), 2000);
+  };
+  const pollBaselineRef = React.useRef<WhopPendingCheckout | null>(null);
   const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
 
   const fetchPlans = useCallback(async () => {
+    if (cachedPlans && cachedPlans.length > 0) {
+      setPlans(cachedPlans);
+      setIsLoading(false);
+      setError(null);
+      return;
+    }
     setIsLoading(true);
     setError(null);
 
@@ -58,6 +114,7 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
       }
 
       setPlans(data || []);
+      onPlansLoaded?.(data || []);
     } catch (err: any) {
       console.error('[PricingScreen] Failed to load billing plans:', err?.message);
       setError("We couldn't load the plans.");
@@ -66,8 +123,11 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
     }
   }, []);
 
+  useEffect(() => () => stopPoll(), []);
+
   useEffect(() => {
     if (isOpen) {
+      trackEvent('pricing_screen_opened', { source: analyticsSource ?? 'unknown' });
       fetchPlans();
       setCheckoutError(null);
       setIsAlreadySubscribed(false);
@@ -113,6 +173,49 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         setIsRefreshingCredits(false);
       }, 500);
     }
+  };
+
+  const stopPoll = () => {
+    if (pollTimerRef.current) { clearInterval(pollTimerRef.current); pollTimerRef.current = null; }
+  };
+
+  const startPoll = () => {
+    stopPoll();
+    const baseline = pollBaselineRef.current;
+    if (!baseline || !onPollBilling) return;
+    const deadline = Date.now() + 30000;
+    pollTimerRef.current = setInterval(async () => {
+      try {
+        const res = await onPollBilling();
+        const credited =
+          (res.balance !== null && baseline.baselineBalance !== null && res.balance > baseline.baselineBalance) ||
+          (res.hasActivePlan && !baseline.baselineHasPlan) ||
+          (baseline.baselineBalance === null && res.hasActivePlan);
+        if (credited) {
+          stopPoll();
+          trackEvent('checkout_completed', { tier: baseline.tier });
+          setEmbedPhase('success');
+          try { sessionStorage.removeItem(WHOP_PENDING_KEY); } catch {}
+          void onRefreshCredits?.();
+          return;
+        }
+      } catch {}
+      if (Date.now() > deadline) {
+        stopPoll();
+        setEmbedPhase('timeout');
+        try { sessionStorage.removeItem(WHOP_PENDING_KEY); } catch {}
+      }
+    }, 3000);
+  };
+
+  const closeEmbed = () => {
+    stopPoll();
+    setEmbed(null);
+  };
+
+  const handleEmbedFallback = () => {
+    stopPoll();
+    setEmbed(null);
   };
 
   const handleChoosePlan = async (tier: string) => {
@@ -178,8 +281,38 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         }
       }
 
-      // 3. If checkoutUrl is valid https link
-      if (checkoutUrl && checkoutUrl.startsWith('https://')) {
+      // Apply the running promo automatically (Whop hosted checkout accepts ?promoCode=…;
+      // an expired/invalid code simply opens checkout at full price with a notice there).
+      if (checkoutUrl && PROMO_CODE && Date.now() < Date.parse(PROMO_END)) {
+        try {
+          const u = new URL(checkoutUrl);
+          u.searchParams.set('promoCode', PROMO_CODE);
+          checkoutUrl = u.toString();
+        } catch {}
+      }
+
+      // 3. Embedded checkout when the server returned a configuration id; otherwise redirect.
+      const configId = (!fnErr && data && typeof data.checkoutConfigurationId === 'string' && data.checkoutConfigurationId)
+        ? data.checkoutConfigurationId as string
+        : null;
+      if (configId && checkoutUrl && checkoutUrl.startsWith('https://')) {
+        if (newTab && !newTab.closed) {
+          try { newTab.close(); } catch {}
+        }
+        const plan = plans.find(pl => pl.tier === tier);
+        const pending: WhopPendingCheckout = {
+          tier,
+          baselineBalance: creditBalance ?? null,
+          baselineHasPlan: Boolean(hasActivePlan),
+          startedAt: Date.now(),
+        };
+        pollBaselineRef.current = pending;
+        try { sessionStorage.setItem(WHOP_PENDING_KEY, JSON.stringify(pending)); } catch {}
+        setEmbedPhase('loading');
+        setEmbed({ configId, fallbackUrl: checkoutUrl, tierName: plan?.name || tier });
+        trackEvent('checkout_opened', { tier, mode: 'embedded', sale_active: isPromoRunning() });
+      } else if (checkoutUrl && checkoutUrl.startsWith('https://')) {
+        trackEvent('checkout_opened', { tier, mode: 'redirect_fallback', sale_active: isPromoRunning() });
         if (newTab && !newTab.closed) {
           newTab.location.href = checkoutUrl;
         } else {
@@ -219,12 +352,21 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
     }
   };
 
+  const autoConsumedRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!isOpen || !autoCheckoutTier || checkoutTier || isLoading || plans.length === 0) return;
+    if (autoConsumedRef.current === autoCheckoutTier) return;
+    autoConsumedRef.current = autoCheckoutTier;
+    onConsumeAutoCheckout?.();
+    void handleChoosePlan(autoCheckoutTier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, autoCheckoutTier, isLoading, plans]);
+
   if (!isOpen) return null;
 
-  const formatPrice = (priceCents: number): string => {
+  const formatMoney = (priceCents: number): string => {
     const dollars = priceCents / 100;
-    const formatted = dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2);
-    return `$${formatted}/month`;
+    return `$${dollars % 1 === 0 ? dollars.toString() : dollars.toFixed(2)}`;
   };
 
   const formatDuration = (seconds?: number | null): string => {
@@ -330,6 +472,24 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
               </div>
             )}
 
+            {promoActive && (
+              <div className="rounded-xl border border-[#c5a059]/40 bg-gradient-to-b from-[#1d180e] to-[#141418] p-4 text-center flex flex-col items-center gap-1.5">
+                <p className="text-sm font-sans font-semibold text-[#f5e3b3]">
+                  {`Holiday sale: ${PROMO_PERCENT}% off all plans until ${new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'Africa/Kigali' }).format(new Date(Date.parse(PROMO_END)))}`}
+                </p>
+                <div className="flex items-center gap-2 text-[11px] text-[#a8a398]">
+                  <span>{`Code ${PROMO_CODE} applied at checkout`}</span>
+                  <button
+                    type="button"
+                    onClick={copyPromoCode}
+                    className="min-h-[32px] px-2.5 rounded-md border border-[#c5a059]/40 bg-[#1a1a22] text-[#d8ba7f] text-[11px] font-sans font-medium cursor-pointer"
+                  >
+                    {promoCopied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {plans.map((plan) => {
                 const isPopular = plan.tier === 'plus';
@@ -357,11 +517,11 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                       <h3 className="font-editorial text-2xl text-[#f5f2ec] font-normal">
                         {plan.name}
                       </h3>
-                      <div className="flex items-baseline gap-1">
-                        <span className="text-3xl font-tabular font-bold text-[#f5f2ec]">
-                          {formatPrice(plan.price_cents)}
-                        </span>
-                      </div>
+                      <PlanPriceBlock
+                        plan={plan}
+                        promoActive={promoActive}
+                        isOwned={Boolean(hasActivePlan) && currentTier === plan.tier}
+                      />
                       <div className="flex flex-col gap-1.5 pt-2 border-t border-white/[0.06] text-xs font-sans text-[#c9c4b9]">
                         <span className="font-medium text-[#ede8df]">
                           {plan.monthly_credits.toLocaleString()} credits per month
@@ -401,6 +561,12 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
                 );
               })}
             </div>
+
+            {promoActive && (
+              <p className="text-center text-[11px] text-[#858076] font-sans leading-relaxed -mt-2">
+                {promoTermsLine()}
+              </p>
+            )}
 
             {/* Note & Refresh Credits Controls Under the Cards */}
             <div className="flex flex-col items-center gap-2.5 pt-4 text-center">
@@ -456,6 +622,56 @@ export const PricingScreen: React.FC<PricingScreenProps> = ({
         initialSlug="refunds"
         onClose={() => setIsRefundModalOpen(false)}
       />
+      {embed && (
+        <WhopEmbedErrorBoundary onError={() => { window.open(embed.fallbackUrl, '_blank', 'noopener,noreferrer'); closeEmbed(); }}>
+          <React.Suspense fallback={
+            <div className="fixed inset-0 z-[80] bg-[#0c0c0e] flex flex-col items-center justify-center gap-3 text-[#a8a398]">
+              <Loader2 className="w-6 h-6 animate-spin text-[#c5a059]" />
+              <p className="text-xs font-sans">Loading secure checkout…</p>
+            </div>
+          }>
+            <WhopCheckoutSheet
+              checkoutConfigurationId={embed.configId}
+              fallbackUrl={embed.fallbackUrl}
+              planLabel={embed.tierName}
+              onClose={closeEmbed}
+              onComplete={() => { setEmbedPhase('processing'); startPoll(); }}
+              onLoadingChange={(loading) => { if (!loading) setEmbedPhase(prev => prev === 'loading' ? 'ready' : prev); }}
+              onFallbackRedirect={() => trackEvent('checkout_opened', { tier: pollBaselineRef.current?.tier ?? 'unknown', mode: 'redirect_fallback', sale_active: isPromoRunning() })}
+            />
+          </React.Suspense>
+        </WhopEmbedErrorBoundary>
+      )}
+      {embed && (embedPhase === 'processing' || embedPhase === 'success' || embedPhase === 'timeout') && (
+        <div className="fixed inset-0 z-[85] bg-[#0c0c0e]/95 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center">
+            {embedPhase === 'processing' && (
+              <>
+                <Loader2 className="w-8 h-8 mx-auto mb-3 animate-spin text-[#c5a059]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Processing your payment…</p>
+                <p className="text-[11px] text-[#858076]">Confirming with our payment provider.</p>
+              </>
+            )}
+            {embedPhase === 'success' && (
+              <>
+                <CheckCircle2 className="w-8 h-8 mx-auto mb-3 text-[#6ee7b7]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment complete — your credits are updated.</p>
+                <p className="text-[11px] text-[#858076] mb-4">Thank you for subscribing.</p>
+                <button type="button" onClick={closeEmbed} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {embedPhase === 'timeout' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment received, your credits will appear shortly.</p>
+                <p className="text-[11px] text-[#858076] mb-4">This can take a few seconds while our payment provider confirms.</p>
+                <button type="button" onClick={closeEmbed} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
+
+
   );
 };

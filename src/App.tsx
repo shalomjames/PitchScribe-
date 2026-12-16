@@ -17,7 +17,9 @@ import {
   FileMusic, 
   ArrowRight, 
   Eye, 
-  SlidersHorizontal, 
+  SlidersHorizontal,
+  Hand,
+  Loader2,
   Sparkles,
   Menu,
   X,
@@ -95,6 +97,19 @@ import { apiUrl } from './config';
 import { BRAND } from './config/brand';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoHandsOverlay, type HandsEngineMode, type HandsLabMetrics } from './components/PianoHandsOverlay';
+import { CompactPlanCard, type BillingPlanRow } from './components/PlanCards';
+import { trackEvent } from './lib/analytics';
+import {
+  PROMO_PERCENT,
+  PROMO_CODE,
+  PROMO_CHECKOUT_URL,
+  PROMO_DISMISS_KEY,
+  PROMO_DISMISS_MS,
+  isPromoRunning,
+  promoEndLabel,
+  promoDiscountedPriceCents,
+  formatMoney,
+} from './lib/promo';
 import { HandsLabPanel } from './components/HandsLabPanel';
 import { LiveSheetMusicStrip } from './components/LiveSheetMusicStrip';
 import type { FingeringEngineMode } from './hands/handthesiaAdapter';
@@ -187,24 +202,49 @@ interface Theme {
   trebleSecondary?: string; // Optional treble/right-hand active strike color
   trebleGlow?: string;      // Optional treble/right-hand active glow
   labelColor?: string;      // Note name label color inside falling bars
+  // Optional presentation extensions (absent = Champagne Gold behavior, unchanged):
+  noteStyle?: 'solid' | 'neon'; // 'neon' = transparent fill + bright outline (no shadowBlur)
+  noteFillTint?: string;        // rgba fill for neon notes (bass)
+  trebleNoteFillTint?: string;  // rgba fill for neon treble notes
+  bgTop?: string;               // waterfall background gradient stops (pre-rendered via cached gradient)
+  bgMid?: string;
+  bgBottom?: string;
+  dustColor?: string;           // ambient dust tint prefix, e.g. 'rgba(190,214,255,'
+  stars?: boolean;              // pre-rendered static starfield blit
+  rain?: boolean;               // cheap pooled falling streaks
+  particleRate?: number;        // spawn-rate multiplier (default 1)
+  particleSpeed?: number;       // particle vy multiplier (default 1)
+  horizonColor?: string;        // playhead horizon line color
 }
 
+// Hands default-on threshold: songs with at most this many instruments (the count shown in the
+// song header, parsed from activeSong.composer) show 3D hands by default; above it, hands start
+// hidden (notes are typically too many for two hands) with a "Show hands anyway" toggle.
+const HANDS_MAX_INSTRUMENTS_DEFAULT_ON = 2;
+
 const VISUAL_THEMES: Theme[] = [
-  {
-    name: 'Emerald & Cobalt',
-    id: 'emerald-cobalt',
-    primary: '#2ab873',
-    secondary: '#45e095',
-    glow: 'rgba(42, 184, 115, 0.45)',
-    treblePrimary: '#357cf6',
-    trebleSecondary: '#64a1ff',
-    trebleGlow: 'rgba(53, 124, 246, 0.45)',
-    labelColor: '#ffffff',
-  },
+  // Default theme — rendered exactly as before (solid notes, smoky background).
   { name: 'Champagne Gold', id: 'champagne', primary: '#d8ba7f', secondary: '#f7f2e7', glow: 'rgba(216, 186, 127, 0.4)', labelColor: '#161005' },
-  { name: 'Concert Ivory', id: 'ivory', primary: '#ded7c8', secondary: '#ffffff', glow: 'rgba(222, 215, 200, 0.35)', labelColor: '#161005' },
-  { name: 'Aged Ochre', id: 'ochre', primary: '#c49552', secondary: '#f0d9b5', glow: 'rgba(196, 149, 82, 0.4)', labelColor: '#161005' },
-  { name: 'Smoky Platinum', id: 'platinum', primary: '#b8b5af', secondary: '#e8e6e3', glow: 'rgba(184, 181, 175, 0.35)', labelColor: '#161005' }
+  {
+    name: 'Midnight Neon', id: 'midnight-neon',
+    primary: '#ff9e45', secondary: '#ffd9a8', glow: 'rgba(255, 158, 69, 0.5)',
+    treblePrimary: '#c4b5fd', trebleSecondary: '#e9d5ff', trebleGlow: 'rgba(196, 181, 253, 0.55)',
+    labelColor: '#ffffff',
+    noteStyle: 'neon',
+    noteFillTint: 'rgba(255, 158, 69, 0.10)', trebleNoteFillTint: 'rgba(196, 181, 253, 0.10)',
+    bgTop: '#020617', bgMid: '#0a1836', bgBottom: '#132c52',
+    dustColor: 'rgba(190, 214, 255,', stars: true, particleRate: 0.7, particleSpeed: 0.55,
+    horizonColor: 'rgba(216, 180, 254, 0.95)',
+  },
+  {
+    name: 'Ember Rain', id: 'ember-rain',
+    primary: '#f5c542', secondary: '#ffedb0', glow: 'rgba(245, 197, 66, 0.5)',
+    labelColor: '#201300',
+    noteStyle: 'solid',
+    bgTop: '#050505', bgMid: '#0d0b09', bgBottom: '#1a130a',
+    dustColor: 'rgba(255, 220, 150,', rain: true, particleRate: 1.15, particleSpeed: 1.0,
+    horizonColor: 'rgba(255, 224, 138, 0.95)',
+  },
 ];
 
 const SHARP_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -296,6 +336,8 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
 }) {
   const [activeVisualKeys, setActiveVisualKeys] = useState<Set<number>>(new Set());
   const isDualColorTheme = themeId === 'emerald-cobalt';
+  const isMidnightTheme = themeId === 'midnight-neon';
+  const isEmberTheme = themeId === 'ember-rain';
 
   useEffect(() => {
     if (!subscribeToActiveKeys) return;
@@ -328,7 +370,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             const isTreble = key.note >= 60;
             const isC = key.label.startsWith('C');
 
-            const activeWhiteClass = isHandsMode
+            const activeWhiteClass = isMidnightTheme
+              ? 'bg-gradient-to-b from-[#f5efff] via-[#e9d5ff] to-[#c4b5fd] border-b-[2px] border-[#a78bfa] shadow-[0_0_24px_rgba(196,141,255,0.9),inset_0_-4px_12px_rgba(255,255,255,0.9)] translate-y-[1px] z-10'
+              : isEmberTheme
+              ? 'bg-gradient-to-b from-[#fffbe8] via-[#ffe9a8] to-[#f5c542] border-b-[2px] border-[#d9a521] shadow-[0_0_24px_rgba(245,197,66,0.9),inset_0_-4px_12px_rgba(255,240,200,0.9)] translate-y-[1px] z-10'
+              : isHandsMode
               ? 'bg-gradient-to-b from-[#ffffff] via-[#ffffff] to-[#e6ecf5] border-b-[2px] border-[#cbd5e1] shadow-[0_0_24px_rgba(255,255,255,0.9),inset_0_-4px_12px_rgba(255,255,255,0.9)] translate-y-[1px] z-10'
               : isDualColorTheme
                 ? isTreble
@@ -383,7 +429,11 @@ const PianoKeyboard = React.memo(function PianoKeyboard({
             const leftOffset = (key.whiteIndex + 0.64) * colWidthPercent;
             const keyWidth = colWidthPercent * 0.72;
 
-            const activeBlackClass = isHandsMode
+            const activeBlackClass = isMidnightTheme
+              ? 'bg-gradient-to-b from-[#e9d5ff] via-[#d8b4fe] to-[#a855f7] text-[#2e1065] border-b-[2px] border-[#c084fc] shadow-[0_0_20px_rgba(217,70,239,0.85)] translate-y-[1px]'
+              : isEmberTheme
+              ? 'bg-gradient-to-b from-[#ffe3ec] via-[#ffb3c8] to-[#f472b6] text-[#500724] border-b-[2px] border-[#fb7185] shadow-[0_0_20px_rgba(244,114,182,0.85)] translate-y-[1px]'
+              : isHandsMode
               ? 'bg-gradient-to-b from-[#ffffff] via-[#e2e6f0] to-[#b5bccb] text-[#111318] border-b-[2px] border-[#ffffff] shadow-[0_0_20px_rgba(255,255,255,0.85)] translate-y-[1px]'
               : isDualColorTheme
                 ? isTreble
@@ -712,14 +762,17 @@ export default function App() {
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
   const [isPreparingPlayback, setIsPreparingPlayback] = useState<boolean>(false);
   const [loadingInstrument, setLoadingInstrument] = useState<string>('grand');
-  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default Emerald & Cobalt
+  const [activeTheme, setActiveTheme] = useState<Theme>(VISUAL_THEMES[0]); // Default: Champagne Gold
   
   // Piano view configurations ('smart' = auto-zoom around active chords, 'auto' fits song range, 'standard' = 5-octave)
   const [keyboardRange, setKeyboardRange] = useState<'smart' | 'auto' | 'standard'>('smart');
   const [showNoteLabels, setShowNoteLabels] = useState(true);
   const [showHandTargetMarkers, setShowHandTargetMarkers] = useState(false);
-  const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
   const [handsFingeringEngine, setHandsFingeringEngine] = useState<FingeringEngineMode>('handthesia');
+  const [handsEngineMode, setHandsEngineMode] = useState<HandsEngineMode>('mhr-etude');
+  // null = follow the per-song default (HANDS_MAX_INSTRUMENTS_DEFAULT_ON); boolean = user's choice.
+  const [handsUserOverride, setHandsUserOverride] = useState<boolean | null>(null);
+  const [handsPanelOpen, setHandsPanelOpen] = useState(false);
   const [handSize, setHandSize] = useState<HandSize>('medium');
   const [isHandsLabOpen, setIsHandsLabOpen] = useState(false);
   const [activeBenchmarkId, setActiveBenchmarkId] = useState<string | null>(null);
@@ -797,8 +850,28 @@ export default function App() {
 
   // Credit Balance & Pricing State
   const [creditBalance, setCreditBalance] = useState<number | null>(null);
+  const creditBalanceRef = useRef<number | null>(null);
+  const fetchUserLimitsRef = useRef<() => Promise<void>>(async () => {});
+  const userClipLimitsRef = useRef(userClipLimits);
   const [isCreditBalanceLoading, setIsCreditBalanceLoading] = useState(false);
   const [isPricingOpen, setIsPricingOpen] = useState(false);
+  const [pricingSource, setPricingSource] = useState<string>('unknown');
+  const openPricing = (source: string) => {
+    setPricingSource(source);
+    setIsPricingOpen(true);
+  };
+  const [paymentReturn, setPaymentReturn] = useState<'processing' | 'success' | 'timeout' | 'failed' | null>(null);
+  const [billingPlans, setBillingPlans] = useState<BillingPlanRow[] | null>(null);
+  const billingPlansPromiseRef = useRef<Promise<BillingPlanRow[]> | null>(null);
+  const [creditsPrompt, setCreditsPrompt] = useState<{ kind: 'out' | 'finished' | 'clip'; durationSec?: number } | null>(null);
+  const [showTabCreditsCard, setShowTabCreditsCard] = useState(false);
+  const [pendingCheckoutTier, setPendingCheckoutTier] = useState<string | null>(null);
+  const [promoDismissedUntil, setPromoDismissedUntil] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(PROMO_DISMISS_KEY) || 0);
+      return Number.isFinite(v) ? v : 0;
+    } catch { return 0; }
+  });
   const [isManagePlanOpen, setIsManagePlanOpen] = useState(false);
   const [isLegalOpen, setIsLegalOpen] = useState(false);
   const [legalSlug, setLegalSlug] = useState<LegalDocSlug>('terms');
@@ -1146,6 +1219,12 @@ export default function App() {
   activeSongRef.current = activeSong;
   isTranscribingRef.current = isTranscribing;
 
+  // Reset the hands on/off choice when a different song loads (choice persists across view switches)
+  useEffect(() => {
+    setHandsUserOverride(null);
+    setHandsPanelOpen(false);
+  }, [selectedSongId]);
+
   // Reset selectedTrackIds every time a new song loads, so toggles never carry over
   const prevSelectedSongIdRef = useRef<string>(selectedSongId);
   useEffect(() => {
@@ -1167,6 +1246,205 @@ export default function App() {
     }
     return Math.max(1000, activeSong.notes && activeSong.notes.length > 0 ? activeSong.notes[activeSong.notes.length - 1].time + 2000 : 30000);
   }, [activeSong]);
+
+  // Instrument count exactly as shown in the song header (activeSong.composer starts with
+  // "<n> Instrument(s)" for imported/transcribed songs; absent count = single instrument).
+  const instrumentCount = useMemo(() => {
+    const m = /^\s*(\d+)\s+Instruments?\b/.exec(activeSong?.composer ?? '');
+    if (m) return Math.max(1, parseInt(m[1], 10));
+    // No count in the header string: fall back to tracks that actually carry notes.
+    const noteTracks = activeSong?.tracks?.filter((t) => t.notes && t.notes.length > 0).length ?? 0;
+    return Math.max(1, noteTracks);
+  }, [activeSong]);
+  const handsDefaultOn = instrumentCount <= HANDS_MAX_INSTRUMENTS_DEFAULT_ON;
+  const handsVisible = handsUserOverride ?? handsDefaultOn;
+  const promoNowMs = Date.now();
+  const promoRunning = isPromoRunning(promoNowMs);
+  const promoEligible = !userClipLimits.hasActivePlan;
+  const showPromoBar = promoRunning && promoEligible && promoNowMs >= promoDismissedUntil && !isPlayerFullscreen;
+  const openPromoCheckout = () => {
+    setCreditsPrompt(null);
+    if (PROMO_CHECKOUT_URL) {
+      window.open(PROMO_CHECKOUT_URL, '_blank', 'noopener,noreferrer');
+    } else {
+      openPricing('sale_banner');
+    }
+  };
+  const ensureBillingPlans = useCallback(async (): Promise<BillingPlanRow[]> => {
+    if (billingPlans && billingPlans.length > 0) return billingPlans;
+    if (billingPlansPromiseRef.current) return billingPlansPromiseRef.current;
+    billingPlansPromiseRef.current = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('billing_plans')
+          .select('tier, name, price_cents, monthly_credits, max_clip_seconds, sort_order, active')
+          .eq('active', true)
+          .order('sort_order', { ascending: true });
+        if (error) throw error;
+        const rows = (data || []) as BillingPlanRow[];
+        setBillingPlans(rows);
+        return rows;
+      } catch {
+        return [];
+      }
+    })();
+    return billingPlansPromiseRef.current;
+  }, [billingPlans]);
+
+  const canAutoShowCreditsPrompt = (trigger: 'finished' | 'tab'): boolean => {
+    try {
+      if (sessionStorage.getItem(`credits_prompt_${trigger}_shown`) === '1') return false;
+      const until = Number(localStorage.getItem(`credits_prompt_${trigger}_until`) || 0);
+      return Date.now() >= until;
+    } catch { return true; }
+  };
+  const markCreditsPromptShown = (trigger: 'finished' | 'tab') => {
+    try {
+      sessionStorage.setItem(`credits_prompt_${trigger}_shown`, '1');
+      localStorage.setItem(`credits_prompt_${trigger}_until`, String(Date.now() + 24 * 60 * 60 * 1000));
+    } catch {}
+  };
+
+  const maybeShowFinishedCreditsPrompt = useCallback(async () => {
+    const bal = await fetchCreditBalanceRef.current();
+    if (bal === 0 && canAutoShowCreditsPrompt('finished')) {
+      setTimeout(() => {
+        if (canAutoShowCreditsPrompt('finished')) {
+          markCreditsPromptShown('finished');
+          showCreditsPrompt({ kind: 'finished' });
+        }
+      }, 2000);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (creditsPrompt) void ensureBillingPlans();
+  }, [creditsPrompt, ensureBillingPlans]);
+
+  useEffect(() => {
+    if (activeTab !== 'transcriber' || isCreditBalanceLoading) return;
+    if (creditBalance === 0 && canAutoShowCreditsPrompt('tab')) {
+      markCreditsPromptShown('tab');
+      setShowTabCreditsCard(true);
+      trackEvent('credits_prompt_shown', { trigger: 'transcribe_tab', sale_active: isPromoRunning() });
+      void ensureBillingPlans();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, creditBalance, isCreditBalanceLoading]);
+
+  const promptTriggerOf = (kind: 'out' | 'finished' | 'clip'): string =>
+    kind === 'finished' ? 'last_credit' : kind === 'clip' ? 'clip_limit' : 'upload_gate';
+
+  const showCreditsPrompt = (prompt: { kind: 'out' | 'finished' | 'clip'; durationSec?: number }) => {
+    setCreditsPrompt(prompt);
+    trackEvent('credits_prompt_shown', { trigger: promptTriggerOf(prompt.kind), sale_active: isPromoRunning() });
+  };
+
+  const dismissCreditsPrompt = () => {
+    if (creditsPrompt) {
+      trackEvent('credits_prompt_dismissed', { trigger: promptTriggerOf(creditsPrompt.kind) });
+    }
+    setCreditsPrompt(null);
+  };
+
+  const oneCreditNotedRef = useRef(false);
+  useEffect(() => {
+    if (creditBalance === 1 && !oneCreditNotedRef.current) {
+      oneCreditNotedRef.current = true;
+      trackEvent('credits_prompt_shown', { trigger: 'one_credit_left', sale_active: isPromoRunning() });
+    }
+  }, [creditBalance]);
+
+  const headerPillNotedRef = useRef(false);
+  useEffect(() => {
+    if (session && creditBalance === 0 && !headerPillNotedRef.current) {
+      headerPillNotedRef.current = true;
+      trackEvent('credits_prompt_shown', { trigger: 'header_pill', sale_active: isPromoRunning() });
+    }
+  }, [session, creditBalance]);
+
+  const openCheckoutForTier = (tier: string) => {
+    if (creditsPrompt) {
+      trackEvent('credits_plan_tapped', { tier, trigger: promptTriggerOf(creditsPrompt.kind), sale_active: isPromoRunning() });
+    }
+    setCreditsPrompt(null);
+    setPendingCheckoutTier(tier);
+    openPricing('credits_modal');
+  };
+
+  const dismissPromoBar = () => {
+    const until = Date.now() + PROMO_DISMISS_MS;
+    setPromoDismissedUntil(until);
+    try { localStorage.setItem(PROMO_DISMISS_KEY, String(until)); } catch {}
+  };
+  // Small hand-icon button (same pattern/style as the Mixer settings button): badge dot when hands
+  // are off; tap opens a small panel (explanation only when the song defaults hands off) and tap
+  // again / tap outside closes it. Closed = nothing rendered over keyboard or notes.
+  const handsSettingsControl = (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setHandsPanelOpen(prev => !prev)}
+        aria-label="Hands settings"
+        aria-expanded={handsPanelOpen}
+        title="Hands settings"
+        className={`relative min-h-[36px] min-w-[36px] px-2 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+          handsPanelOpen
+            ? 'bg-[#c5a059]/15 border-[#c5a059]/40 text-[#d8ba7f]'
+            : 'bg-[#16161a] border-white/[0.08] text-[#a8a398] hover:text-[#f5f2ec] hover:border-white/[0.16]'
+        }`}
+      >
+        <Hand className="w-4 h-4" />
+        {!handsVisible && (
+          <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 border border-[#0c0c0e]" />
+        )}
+      </button>
+      {handsPanelOpen && (
+        <>
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="fixed inset-0 z-40 cursor-default"
+            onClick={() => setHandsPanelOpen(false)}
+          />
+          <div className="absolute right-0 bottom-full mb-2 z-50 w-64 rounded-xl border border-white/[0.08] bg-[#141419] p-3 shadow-2xl">
+            {!handsDefaultOn && (
+              <p className="text-[11px] leading-snug text-[#a8a398] mb-2.5">
+                Hands are off for songs with more than {HANDS_MAX_INSTRUMENTS_DEFAULT_ON} instruments, because there are more notes than two hands can play.
+              </p>
+            )}
+            <label className="flex items-center justify-between gap-2 text-xs text-[#ede8df] cursor-pointer">
+              <span>{handsDefaultOn ? 'Show hands' : 'Show hands anyway (may look unrealistic)'}</span>
+              <input
+                type="checkbox"
+                checked={handsVisible}
+                onChange={(e) => setHandsUserOverride(e.target.checked)}
+                className="accent-[#c5a059] h-4 w-4 cursor-pointer shrink-0"
+              />
+            </label>
+          </div>
+        </>
+      )}
+    </div>
+  );
+  // Rule diagnostics (also exposed for automated checks): received count must match the header.
+  useEffect(() => {
+    const info = {
+      songId: selectedSongId,
+      composer: activeSong?.composer ?? null,
+      headerCount: /^\s*(\d+)\s+Instruments?\b/.exec(activeSong?.composer ?? '')?.[1] ?? null,
+      instrumentCount,
+      noteBearingTracks: activeSong?.tracks?.filter((t) => t.notes && t.notes.length > 0).length ?? 0,
+      totalTracks: activeSong?.tracks?.length ?? 0,
+      handsDefaultOn,
+      handsUserOverride,
+      handsVisible,
+      threshold: HANDS_MAX_INSTRUMENTS_DEFAULT_ON,
+    };
+    console.info('[HandsRule]', JSON.stringify(info));
+    (window as unknown as { __handsRule?: typeof info }).__handsRule = info;
+  }, [selectedSongId, activeSong, instrumentCount, handsDefaultOn, handsUserOverride, handsVisible]);
 
   // Derive track-filtered MIDI note events (untransposed) so SynchronizedAudioPlayer handles transposition losslessly once
   const rawActiveNotes = useMemo<MIDINote[]>(() => {
@@ -1754,6 +2032,9 @@ export default function App() {
 
   // Particles for canvas
   const particlesRef = useRef<Particle[]>([]);
+  const gradientCacheRef = useRef<{ h: number; dpr: number; themeId: string; smoky: CanvasGradient; mono: CanvasGradient; glow: CanvasGradient } | null>(null);
+  const starCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const rainSeedsRef = useRef<Array<{ x: number; yOff: number; len: number; spd: number; a: number }> | null>(null);
   const ambientDustRef = useRef<Array<{ x: number; y: number; vy: number; vx: number; size: number; alpha: number }>>(
     Array.from({ length: 34 }, () => ({
       x: Math.random(),
@@ -2232,7 +2513,7 @@ export default function App() {
           x: centerX + (Math.random() - 0.5) * Math.max(8, width * 0.9),
           y: playheadY - Math.random() * 4 * dpr,
           vx: (Math.random() - 0.5) * 2.4 * dpr,
-          vy: (-1.4 - Math.random() * 2.5) * dpr,
+          vy: (-1.4 - Math.random() * 2.5) * dpr * (activeTheme.particleSpeed ?? 1),
           size: 1.0 + Math.random() * 2.1,
           color: '#ffffff',
           alpha: 0.85,
@@ -2247,7 +2528,7 @@ export default function App() {
         x: centerX + (Math.random() - 0.5) * 6,
         y: playheadY + (Math.random() - 0.5) * 2,
         vx: (Math.random() - 0.5) * 1.5,
-        vy: -1.0 - Math.random() * 1.8,
+        vy: (-1.0 - Math.random() * 1.8) * (activeTheme.particleSpeed ?? 1),
         size: 1.2 + Math.random() * 1.8,
         color: particleColor,
         alpha: 0.75
@@ -2549,12 +2830,24 @@ export default function App() {
         const isHandsScoreMode = playerViewModeRef.current === 'hands-score';
 
         // --- CANVAS WATERFALL RENDERING ---
+        // Gradients depend only on canvas height/dpr: build once per size, reuse every frame.
+        let gc = gradientCacheRef.current;
+        if (!gc || gc.h !== canvas.height || gc.dpr !== dpr || gc.themeId !== activeTheme.id) {
+          const smoky = ctx.createLinearGradient(0, 0, 0, canvas.height);
+          if (activeTheme.bgTop) {
+            smoky.addColorStop(0, activeTheme.bgTop); smoky.addColorStop(0.55, activeTheme.bgMid || activeTheme.bgTop); smoky.addColorStop(1, activeTheme.bgBottom || activeTheme.bgMid || activeTheme.bgTop);
+          } else {
+            smoky.addColorStop(0, '#101216'); smoky.addColorStop(0.55, '#191b22'); smoky.addColorStop(1, '#232630');
+          }
+          const mono = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
+          mono.addColorStop(0, 'rgba(255, 255, 255, 0)'); mono.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)'); mono.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
+          const glow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
+          glow.addColorStop(0, 'rgba(210, 230, 255, 0)'); glow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
+          gc = { h: canvas.height, dpr, themeId: activeTheme.id, smoky, mono, glow };
+          gradientCacheRef.current = gc;
+        }
         if (isHandsScoreMode) {
-          const smokyGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
-          smokyGrad.addColorStop(0, '#101216');
-          smokyGrad.addColorStop(0.55, '#191b22');
-          smokyGrad.addColorStop(1, '#232630');
-          ctx.fillStyle = smokyGrad;
+          ctx.fillStyle = gc.smoky;
           ctx.fillRect(0, 0, canvas.width, canvas.height);
 
           // Soft ambient drifting embers/dust specks in background
@@ -2569,13 +2862,60 @@ export default function App() {
             }
             if (m.x < 0) m.x = 1;
             if (m.x > 1) m.x = 0;
-            ctx.fillStyle = `rgba(255, 255, 255, ${m.alpha})`;
+            ctx.fillStyle = activeTheme.dustColor ? `${activeTheme.dustColor}${m.alpha})` : `rgba(255, 255, 255, ${m.alpha})`;
             const sz = Math.max(1, m.size * dpr);
             ctx.fillRect(m.x * canvas.width, m.y * canvas.height, sz, sz);
           }
+        } else if (activeTheme.bgTop) {
+          ctx.fillStyle = gc.smoky;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
         } else {
           ctx.fillStyle = '#08080a';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        // Theme sky dressing (cheap): pre-rendered starfield blit / pooled rain streaks.
+        if (activeTheme.stars) {
+          const starKey = `${canvas.width}x${canvas.height}`;
+          let sc = starCacheRef.current;
+          if (!sc || sc.key !== starKey) {
+            const c = document.createElement('canvas');
+            c.width = canvas.width; c.height = canvas.height;
+            const g = c.getContext('2d');
+            if (g) {
+              let seed = 987654321;
+              const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+              for (let i = 0; i < 90; i++) {
+                g.fillStyle = `rgba(200, 220, 255, ${0.25 + rnd() * 0.55})`;
+                g.beginPath(); g.arc(rnd() * canvas.width, rnd() * canvas.height, (0.6 + rnd() * 1.3) * dpr, 0, Math.PI * 2); g.fill();
+              }
+              for (let i = 0; i < 12; i++) {
+                g.fillStyle = `rgba(170, 200, 255, ${0.10 + rnd() * 0.10})`;
+                g.beginPath(); g.arc(rnd() * canvas.width, rnd() * canvas.height, (2 + rnd() * 3) * dpr, 0, Math.PI * 2); g.fill();
+              }
+            }
+            sc = { key: starKey, canvas: c };
+            starCacheRef.current = sc;
+          }
+          ctx.drawImage(sc.canvas, 0, 0);
+        }
+        if (activeTheme.rain) {
+          if (!rainSeedsRef.current) {
+            let seed = 246813579;
+            const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+            rainSeedsRef.current = Array.from({ length: 26 }, () => ({ x: rnd(), yOff: rnd(), len: 22 + rnd() * 46, spd: 0.7 + rnd() * 0.7, a: 0.05 + rnd() * 0.13 }));
+          }
+          const nowMs = performance.now();
+          ctx.lineWidth = Math.max(1, dpr);
+          for (const s of rainSeedsRef.current) {
+            const y = (((s.yOff + nowMs * 0.00022 * s.spd) % 1.15) - 0.07) * canvas.height;
+            const x = s.x * canvas.width;
+            ctx.strokeStyle = `rgba(255, 230, 180, ${s.a})`;
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x - s.len * 0.06 * dpr, y + s.len * dpr);
+            ctx.stroke();
+          }
         }
 
         // 1. Subtle rhythmic beat grid lines (batched single stroke)
@@ -2622,23 +2962,17 @@ export default function App() {
         // 3. Sleek playhead horizon line above the keys
         const isDualTheme = activeTheme.id === 'emerald-cobalt';
         if (isHandsScoreMode) {
-          const monoHorizon = ctx.createLinearGradient(0, playheadY - 22 * dpr, 0, canvas.height);
-          monoHorizon.addColorStop(0, 'rgba(255, 255, 255, 0)');
-          monoHorizon.addColorStop(0.65, 'rgba(255, 255, 255, 0.12)');
-          monoHorizon.addColorStop(1, 'rgba(255, 255, 255, 0.55)');
-          ctx.fillStyle = monoHorizon;
+          ctx.fillStyle = gc.mono;
           ctx.fillRect(0, playheadY - 22 * dpr, canvas.width, canvas.height - (playheadY - 22 * dpr));
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
         } else if (isDualTheme) {
-          const horizonGlow = ctx.createLinearGradient(0, playheadY - 10 * dpr, 0, canvas.height);
-          horizonGlow.addColorStop(0, 'rgba(210, 230, 255, 0)');
-          horizonGlow.addColorStop(1, 'rgba(220, 236, 255, 0.22)');
-          ctx.fillStyle = horizonGlow;
+          ctx.fillStyle = gc.glow;
           ctx.fillRect(0, playheadY - 10 * dpr, canvas.width, canvas.height - (playheadY - 10 * dpr));
           ctx.strokeStyle = 'rgba(232, 242, 255, 0.65)';
         } else {
           ctx.strokeStyle = 'rgba(216, 186, 127, 0.65)';
         }
+        if (activeTheme.horizonColor) ctx.strokeStyle = activeTheme.horizonColor;
         ctx.lineWidth = (isHandsScoreMode ? 1.8 : 1.2) * dpr;
         ctx.beginPath();
         ctx.moveTo(0, playheadY);
@@ -2662,7 +2996,7 @@ export default function App() {
 
           if (isActive) {
             notesHittingThisFrame.add(note.note);
-            if (isPlaying && Math.random() > (isHandsScoreMode ? 0.72 : 0.88)) {
+            if (isPlaying && Math.random() < (isHandsScoreMode ? 0.28 : 0.12) * (activeTheme.particleRate ?? 1)) {
               spawnImpactParticles(note.note);
             }
           }
@@ -2706,6 +3040,41 @@ export default function App() {
               ctx.fill();
             }
 
+            const traceNotePath = () => {
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+            };
+            const isChampagneTheme = activeTheme.id === 'champagne';
+            const neonHands = !isChampagneTheme && activeTheme.noteStyle === 'neon';
+            if (neonHands) {
+              const neonColor = isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary;
+              ctx.fillStyle = isTreble && activeTheme.trebleNoteFillTint ? activeTheme.trebleNoteFillTint : (activeTheme.noteFillTint || 'rgba(255, 255, 255, 0.08)');
+              traceNotePath();
+              ctx.fill();
+              ctx.strokeStyle = neonColor;
+              ctx.globalAlpha = 0.35;
+              ctx.lineWidth = 3.4 * dpr;
+              traceNotePath();
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+              ctx.lineWidth = 1.5 * dpr;
+              traceNotePath();
+              ctx.stroke();
+            } else if (!isChampagneTheme) {
+              ctx.fillStyle = isActive
+                ? (isTreble && activeTheme.trebleSecondary ? activeTheme.trebleSecondary : activeTheme.secondary)
+                : (isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary);
+              traceNotePath();
+              ctx.fill();
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+              ctx.lineWidth = Math.max(1.15, 1.2 * dpr);
+              traceNotePath();
+              ctx.stroke();
+            } else {
             ctx.save();
             if (isTreble) {
               ctx.shadowColor = isActive ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.55)';
@@ -2717,12 +3086,7 @@ export default function App() {
               ctx.fillStyle = isActive ? '#1c2029' : '#101217';
             }
 
-            ctx.beginPath();
-            if (typeof ctx.roundRect === 'function') {
-              ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
-            } else {
-              ctx.rect(drawX, topY, drawWidth, noteHeight);
-            }
+            traceNotePath();
             ctx.fill();
             ctx.restore();
 
@@ -2731,6 +3095,7 @@ export default function App() {
               : (isActive ? 'rgba(255, 255, 255, 0.98)' : 'rgba(255, 255, 255, 0.86)');
             ctx.lineWidth = Math.max(1.15, (isTreble ? 1.0 : 1.35) * dpr);
             ctx.stroke();
+            }
 
             // Note name anchored cleanly at bottom of bar (black ink on white RH bars, white ink on dark LH bars)
             const visibleTop = Math.max(0, topY);
@@ -2748,7 +3113,16 @@ export default function App() {
               ctx.font = `800 ${fontSize}px 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif`;
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
-              ctx.fillStyle = isTreble ? '#14161d' : '#ffffff';
+              if (neonHands) {
+                ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+                ctx.strokeText(noteLabel, labelX, labelY);
+                ctx.fillStyle = '#ffffff';
+              } else if (!isChampagneTheme) {
+                ctx.fillStyle = activeTheme.labelColor || '#ffffff';
+              } else {
+                ctx.fillStyle = isTreble ? '#14161d' : '#ffffff';
+              }
               ctx.fillText(noteLabel, labelX, labelY);
             }
           } else {
@@ -2770,6 +3144,36 @@ export default function App() {
               ctx.globalAlpha = 1.0;
             }
 
+            if (activeTheme.noteStyle === 'neon') {
+              const neonColor = isTreble && activeTheme.treblePrimary ? activeTheme.treblePrimary : activeTheme.primary;
+              ctx.fillStyle = isTreble && activeTheme.trebleNoteFillTint ? activeTheme.trebleNoteFillTint : (activeTheme.noteFillTint || 'rgba(255, 255, 255, 0.08)');
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.fill();
+              ctx.strokeStyle = neonColor;
+              ctx.globalAlpha = 0.35;
+              ctx.lineWidth = 3.4 * dpr;
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+              ctx.lineWidth = 1.5 * dpr;
+              ctx.beginPath();
+              if (typeof ctx.roundRect === 'function') {
+                ctx.roundRect(drawX, topY, drawWidth, noteHeight, radius);
+              } else {
+                ctx.rect(drawX, topY, drawWidth, noteHeight);
+              }
+              ctx.stroke();
+            } else {
             ctx.fillStyle = noteFill;
             ctx.beginPath();
             if (typeof ctx.roundRect === 'function') {
@@ -2783,6 +3187,7 @@ export default function App() {
             ctx.strokeStyle = isActive ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.20)';
             ctx.lineWidth = Math.max(1, 0.85 * dpr);
             ctx.stroke();
+            }
 
             // Bold note name (e.g. C, Bb, G) anchored cleanly at the bottom of EVERY falling note
             const visibleTop = Math.max(0, topY);
@@ -3091,12 +3496,18 @@ export default function App() {
         const newSong: Song = {
           id: `custom-${Date.now()}`,
           title: parsed.title,
-          composer: 'Imported Score',
+          composer: `${parsed.numTracks || 1} ${parsed.numTracks === 1 ? 'Instrument' : 'Instruments'} · MIDI Score`,
           difficulty: 'Intermediate',
           genre: 'User File',
           durationMs: parsed.durationMs,
           notes: parsed.notes,
           bpm: parsed.bpm,
+          tracks: parsed.tracks.map(t => ({
+            id: t.id,
+            name: t.name,
+            instrument: t.instrument,
+            notes: t.notes,
+          })),
         };
 
         setSongs(prev => [newSong, ...prev]);
@@ -3178,7 +3589,11 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    
+
+    if (creditBalance === 0) {
+      showCreditsPrompt({ kind: 'out' });
+      return;
+    }
     const file = e.dataTransfer.files?.[0];
     if (file) {
       validateAndPrepAudio(file);
@@ -3830,13 +4245,13 @@ export default function App() {
   };
 
   // Credit Balance Fetch Implementation
-  const fetchCreditBalanceRef = useRef<() => void>(() => {});
+  const fetchCreditBalanceRef = useRef<() => Promise<number | null> | void>(() => {});
 
-  const fetchCreditBalance = useCallback(async () => {
+  const fetchCreditBalance = useCallback(async (): Promise<number | null> => {
     if (!session?.user?.id) {
       setCreditBalance(null);
       setIsCreditBalanceLoading(false);
-      return;
+      return null;
     }
 
     setIsCreditBalanceLoading(true);
@@ -3849,12 +4264,15 @@ export default function App() {
       if (error) {
         console.warn('[Credits] Could not fetch balance:', error.message);
         setCreditBalance(0);
-      } else {
-        setCreditBalance(data?.balance ?? 0);
+        return 0;
       }
+      const bal = data?.balance ?? 0;
+      setCreditBalance(bal);
+      return bal;
     } catch (err: any) {
       console.warn('[Credits] Exception loading balance:', err?.message);
       setCreditBalance(0);
+      return 0;
     } finally {
       setIsCreditBalanceLoading(false);
     }
@@ -3863,6 +4281,61 @@ export default function App() {
   useEffect(() => {
     fetchCreditBalanceRef.current = fetchCreditBalance;
   }, [fetchCreditBalance]);
+
+  useEffect(() => { creditBalanceRef.current = creditBalance; }, [creditBalance]);
+  useEffect(() => { userClipLimitsRef.current = userClipLimits; }, [userClipLimits]);
+
+  const refreshBilling = useCallback(async (): Promise<{ balance: number | null; hasActivePlan: boolean }> => {
+    await fetchCreditBalance();
+    await fetchUserLimitsRef.current();
+    return { balance: creditBalanceRef.current, hasActivePlan: Boolean(userClipLimitsRef.current.hasActivePlan) };
+  }, [fetchCreditBalance]);
+
+  // Return from embedded Whop checkout (off-site step): read status BEFORE treating as a sale.
+  // Credits/plans still come only from webhooks — here we just poll until they land (max ~30s).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('status');
+    if (!status) return;
+    let pending: { baselineBalance: number | null; baselineHasPlan: boolean; startedAt: number } | null = null;
+    try {
+      const raw = sessionStorage.getItem('pitchscribe_whop_pending');
+      if (raw) pending = JSON.parse(raw);
+    } catch {}
+    params.delete('status');
+    params.delete('payment');
+    const qs = params.toString();
+    window.history.replaceState({}, document.title, qs ? `?${qs}` : window.location.pathname);
+    if (status === 'failed' || status === 'canceled') {
+      try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+      setPaymentReturn('failed');
+      return;
+    }
+    if (status === 'succeeded' && pending) {
+      const startedAt = pending.startedAt || Date.now();
+      setPaymentReturn('processing');
+      const deadline = Math.max(Date.now() + 30000, startedAt + 30000);
+      const timer = setInterval(async () => {
+        const res = await refreshBilling();
+        const credited =
+          (res.balance !== null && pending!.baselineBalance !== null && res.balance > pending!.baselineBalance) ||
+          (res.hasActivePlan && !pending!.baselineHasPlan);
+        if (credited) {
+          clearInterval(timer);
+          trackEvent('checkout_completed', { tier: (pending as { tier?: string } | null)?.tier ?? 'unknown' });
+          setPaymentReturn('success');
+          try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          setPaymentReturn('timeout');
+          try { sessionStorage.removeItem('pitchscribe_whop_pending'); } catch {}
+        }
+      }, 3000);
+      return () => clearInterval(timer);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Load when user is signed in
   useEffect(() => {
@@ -3888,6 +4361,8 @@ export default function App() {
     } catch (_) {}
   }, [session?.user]);
 
+  useEffect(() => { fetchUserLimitsRef.current = fetchUserLimits; }, [fetchUserLimits]);
+
   useEffect(() => {
     fetchUserLimits();
   }, [fetchUserLimits]);
@@ -3905,7 +4380,7 @@ export default function App() {
       }
 
       if (window.location.pathname === '/pricing' || window.location.search.includes('pricing=1')) {
-        setIsPricingOpen(true);
+        openPricing('deep_link');
       }
     }
   }, [fetchUserLimits, fetchCreditBalance]);
@@ -3952,6 +4427,7 @@ export default function App() {
           localStorage.removeItem('mirelo_active_job_name');
           setActiveJobId(null);
           await applyCompletedTranscription(result, true, savedJobId);
+          void maybeShowFinishedCreditsPrompt();
         })
         .catch((err) => {
           setTranscribeProgress(null);
@@ -4109,6 +4585,7 @@ export default function App() {
       const maxLimit = userClipLimits.maxClipSeconds;
 
       if (duration > maxLimit) {
+        showCreditsPrompt({ kind: 'clip', durationSec: duration });
         setIsTrimmingActive(true);
         setTrimStartStr('0:00');
         // Ends slightly under the plan limit (e.g. 59.5s for a 60s limit)
@@ -4188,8 +4665,7 @@ export default function App() {
     const estimatedCredits = Math.ceil(selectedDuration * 2.0);
     if (creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
-      setTranscribeErrorCode('insufficient_credits');
-      setTranscribeError(`This needs about ${estimatedCredits} credits and you have ${creditBalance}.`);
+      showCreditsPrompt({ kind: 'out' });
       return;
     }
 
@@ -4263,7 +4739,7 @@ export default function App() {
       localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
       await applyCompletedTranscription(result, true, createdJobId);
-      fetchCreditBalance();
+      void maybeShowFinishedCreditsPrompt();
     } catch (err: any) {
       setTranscribeProgress(null);
       fetchCreditBalance();
@@ -4387,6 +4863,7 @@ export default function App() {
       localStorage.removeItem('mirelo_active_job_name');
       setActiveJobId(null);
       await applyCompletedTranscription(result, true, targetId);
+      void maybeShowFinishedCreditsPrompt();
     } catch (err: any) {
       setTranscribeProgress(null);
       const msg = err.message || 'Job recovery failed';
@@ -4534,7 +5011,7 @@ export default function App() {
   }
 
   const menuItems = [
-    { key: 'pricing', label: 'Pricing', icon: CreditCard, active: isPricingOpen, onSelect: () => setIsPricingOpen(true) },
+    { key: 'pricing', label: 'Pricing', icon: CreditCard, active: isPricingOpen, onSelect: () => openPricing('menu') },
     { key: 'plan', label: 'Manage plan', icon: Settings, active: false, onSelect: () => setIsManagePlanOpen(true) },
     { key: 'player', label: 'Digital Piano Studio', icon: Music, active: activeTab === 'player', onSelect: () => setActiveTab('player') },
     { key: 'transcriber', label: 'Audio Transcription', icon: FileAudio, active: activeTab === 'transcriber', onSelect: () => setActiveTab('transcriber') },
@@ -4549,7 +5026,31 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#09090b] text-[#ede8df] selection:bg-[#c5a059]/20 selection:text-[#f4f0e6]">
       
       {/* 1. MINIMAL TOP BAR */}
-      <header className="app-header sticky top-0 z-50 flex items-center justify-between px-3 sm:px-6 py-2.5 sm:py-3.5 bg-[#09090b]/95 backdrop-blur-md border-b border-white/[0.05] max-w-full overflow-hidden">
+      <header className="app-header sticky top-0 z-50 flex flex-col bg-[#09090b]/95 backdrop-blur-md border-b border-white/[0.05] max-w-full overflow-hidden">
+        {showPromoBar && (
+          <div className="relative w-full bg-[#c5a059] text-[#09090b] overflow-hidden">
+            <button
+              type="button"
+              onClick={openPromoCheckout}
+              aria-label={`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}
+              className="promo-marquee-host block w-full py-1.5 text-[11px] font-semibold tracking-wide cursor-pointer"
+            >
+              <span className="promo-marquee-track inline-flex whitespace-nowrap">
+                <span className="pr-12">{`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}</span>
+                <span aria-hidden="true" className="pr-12">{`Holiday sale: ${PROMO_PERCENT}% off until ${promoEndLabel()}. Tap to get the offer.`}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={dismissPromoBar}
+              aria-label="Dismiss promotion"
+              className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center w-7 h-7 rounded-full hover:bg-black/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        <div className="flex items-center justify-between w-full px-3 sm:px-6 py-2.5 sm:py-3.5">
         
         {/* Brand identity: Editorial high-contrast serif */}
         <button
@@ -4605,6 +5106,15 @@ export default function App() {
 
         {/* Right side actions & Menu */}
         <div className="flex items-center gap-2">
+          {session && creditBalance !== null && (
+            <button
+              type="button"
+              onClick={() => openPricing('header_pill')}
+              className="min-h-[36px] px-2.5 rounded-full border border-white/[0.08] bg-[#16161a] text-[11px] font-sans text-[#d8ba7f] hover:text-[#f5e3b3] hover:border-[#c5a059]/40 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {creditBalance.toLocaleString()} credits
+            </button>
+          )}
           {/* Hamburger / Menu toggle on the right */}
           <div className="relative">
             <button
@@ -4625,6 +5135,7 @@ export default function App() {
           accept=".mid,.midi"
           className="hidden"
         />
+        </div>
       </header>
 
       {isMenuOpen && (
@@ -5106,6 +5617,7 @@ export default function App() {
                           >
                             {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
                           </button>
+                          {playerViewMode === 'hands-score' && handsSettingsControl}
                         </div>
                       </div>
                     )}
@@ -5124,7 +5636,7 @@ export default function App() {
                       isHorizontal={isPlayerHorizontal || !isViewportPortrait}
                       isHandsMode={playerViewMode === 'hands-score'}
                       handsOverlay={
-                        playerViewMode === 'hands-score' ? (
+                        playerViewMode === 'hands-score' && handsVisible ? (
                           <PianoHandsOverlay
                             activeNotes={activeNotes}
                             keysLayoutMap={keysLayoutMap}
@@ -5577,6 +6089,7 @@ export default function App() {
                           {showNoteLabels ? 'Hide Labels' : 'Show Labels'}
                         </button>
                       )}
+                      {playerViewMode === 'hands-score' && isPlayerFullscreen && handsSettingsControl}
                       <button
                         type="button"
                         onClick={() => setIsMixerOpen(prev => !prev)}
@@ -6864,7 +7377,8 @@ export default function App() {
 
               {/* Credits Status & Action Row */}
               <div className="flex items-center justify-between gap-3 bg-[#111114] border border-white/[0.06] px-4 py-2.5 rounded-lg shadow-sm">
-                <div className="flex items-center gap-2 text-xs font-sans text-[#a8a398]">
+                <div className="flex flex-col gap-0.5 text-xs font-sans text-[#a8a398]">
+                  <div className="flex items-center gap-2">
                   <span className="text-[#787369]">Credits:</span>
                   {isCreditBalanceLoading || creditBalance === null ? (
                     <span className="inline-block w-16 h-4 bg-white/[0.06] rounded animate-pulse" />
@@ -6873,10 +7387,20 @@ export default function App() {
                       {creditBalance.toLocaleString()}
                     </span>
                   )}
+                  </div>
+                  {creditBalance === 1 && (
+                    <button
+                      type="button"
+                      onClick={() => openPricing('one_credit_left')}
+                      className="self-start text-[11px] text-[#d8ba7f] underline hover:text-[#f5e3b3] cursor-pointer"
+                    >
+                      1 credit left. Get more
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsPricingOpen(true)}
+                  onClick={() => openPricing('credits_row')}
                   className="min-h-[44px] px-3.5 py-2 bg-[#c5a059]/15 hover:bg-[#c5a059]/25 text-[#d8ba7f] hover:text-[#f5f2ec] border border-[#c5a059]/30 rounded-md text-xs font-sans font-medium transition-all cursor-pointer flex items-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-[#c5a059]" />
@@ -6884,6 +7408,32 @@ export default function App() {
                 </button>
               </div>
               
+              {showTabCreditsCard && creditBalance === 0 && (
+                <div className="relative rounded-xl border border-[#c5a059]/40 bg-[#171510] p-4 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    aria-label="Dismiss credits notice"
+                    onClick={() => setShowTabCreditsCard(false)}
+                    className="absolute right-2 top-2 w-8 h-8 flex items-center justify-center rounded-full text-[#858076] hover:text-[#f5f2ec] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                  <p className="text-sm font-sans font-semibold text-[#f5f2ec]">You're out of credits</p>
+                  <p className="text-[11px] text-[#a8a398] font-sans leading-relaxed">
+                    {billingPlans && billingPlans.length > 0
+                      ? `Keep transcribing songs from ${formatMoney(Math.min(...billingPlans.map(pl => promoRunning && !userClipLimits.hasActivePlan ? promoDiscountedPriceCents(pl.price_cents) : pl.price_cents)))}/month.`
+                      : 'Upgrade your plan to keep transcribing songs.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCreditsPrompt({ kind: 'out' })}
+                    className="self-start min-h-[44px] px-4 py-2 rounded-md bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-xs font-sans font-semibold cursor-pointer"
+                  >
+                    See plans
+                  </button>
+                </div>
+              )}
+
               {/* Drag and Drop Zone Container */}
               <div 
                 ref={dragDropRef}
@@ -7039,7 +7589,7 @@ export default function App() {
                                       Free accounts are limited to 1-minute uploads.{' '}
                                       <button
                                         type="button"
-                                        onClick={() => setIsPricingOpen(true)}
+                                        onClick={() => openPricing('transcriber_cta')}
                                         className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
                                       >
                                         Upgrade to transcribe longer tracks.
@@ -7130,6 +7680,7 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 mt-3 w-full sm:w-auto">
                       <button
                         onClick={() => {
+                          if (creditBalance === 0) { showCreditsPrompt({ kind: 'out' }); return; }
                           const fileInput = document.createElement('input');
                           fileInput.type = 'file';
                           fileInput.accept = 'audio/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.webm,.mp4,.mov,.m4v';
@@ -7140,7 +7691,7 @@ export default function App() {
                         className="w-full sm:w-auto px-5 py-2.5 text-xs font-sans font-medium rounded-md border border-white/[0.12] bg-[#141417] text-[#f5f2ec] hover:border-[#c5a059]/50 hover:bg-[#1a1a20] transition-all cursor-pointer min-h-[44px] flex items-center justify-center gap-2"
                       >
                         <Upload className="w-4 h-4 text-[#c5a059]" />
-                        <span>Select File</span>
+                        <span>{creditBalance === 0 ? 'Get credits' : 'Select File'}</span>
                       </button>
 
                       {isDebugMode && (
@@ -7231,7 +7782,7 @@ export default function App() {
                             Free accounts are limited to 1-minute uploads.{' '}
                             <button
                               type="button"
-                              onClick={() => setIsPricingOpen(true)}
+                              onClick={() => openPricing('transcriber_cta')}
                               className="text-[#c5a059] underline hover:text-[#d8ba7f] font-semibold cursor-pointer inline"
                             >
                               Upgrade to transcribe longer tracks.
@@ -7246,7 +7797,7 @@ export default function App() {
                         <div className="mt-2 flex items-center">
                           <button
                             type="button"
-                            onClick={() => setIsPricingOpen(true)}
+                            onClick={() => openPricing('transcriber_cta')}
                             className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
@@ -7260,7 +7811,7 @@ export default function App() {
                           {!userClipLimits.hasActivePlan && (
                             <button
                               type="button"
-                              onClick={() => setIsPricingOpen(true)}
+                              onClick={() => openPricing('transcriber_cta')}
                               className="min-h-[44px] px-4 py-2 bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] font-sans font-semibold text-xs rounded transition-all cursor-pointer flex items-center gap-1.5 shadow"
                             >
                               <Sparkles className="w-3.5 h-3.5" />
@@ -7862,6 +8413,14 @@ export default function App() {
             onClose={() => setIsPricingOpen(false)}
             onRefreshCredits={fetchCreditBalance}
             creditBalance={creditBalance}
+            hasActivePlan={Boolean(userClipLimits.hasActivePlan)}
+            currentTier={userClipLimits.tier}
+            cachedPlans={billingPlans}
+            onPlansLoaded={(plans) => setBillingPlans(plans)}
+            autoCheckoutTier={pendingCheckoutTier}
+            onConsumeAutoCheckout={() => setPendingCheckoutTier(null)}
+            onPollBilling={refreshBilling}
+            analyticsSource={pricingSource}
             onOpenManagePlan={() => {
               setIsPricingOpen(false);
               setIsManagePlanOpen(true);
@@ -7874,13 +8433,128 @@ export default function App() {
         </Suspense>
       )}
 
+      {creditsPrompt && (
+        <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center p-3" role="dialog" aria-modal="true" aria-labelledby="out-of-credits-title">
+          <button
+            type="button"
+            aria-hidden="true"
+            tabIndex={-1}
+            className="absolute inset-0 bg-black/70 cursor-default"
+            onClick={dismissCreditsPrompt}
+          />
+          <div className="relative w-full max-w-sm max-h-[88dvh] overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#141419] p-5 shadow-2xl">
+            {(() => {
+              const plans = billingPlans ?? [];
+              const effective = (pl: BillingPlanRow) =>
+                promoRunning && !(userClipLimits.hasActivePlan && userClipLimits.tier === pl.tier)
+                  ? promoDiscountedPriceCents(pl.price_cents)
+                  : pl.price_cents;
+              const cheapest = plans.length ? Math.min(...plans.map(effective)) : null;
+              const neededPlan = creditsPrompt.kind === 'clip' && creditsPrompt.durationSec
+                ? ([...plans].filter(pl => !pl.max_clip_seconds || pl.max_clip_seconds >= creditsPrompt.durationSec!).sort((a, b) => a.price_cents - b.price_cents)[0]
+                  ?? [...plans].sort((a, b) => (b.max_clip_seconds ?? 0) - (a.max_clip_seconds ?? 0))[0])
+                : undefined;
+              const benefitLine = cheapest !== null
+                ? `Keep transcribing songs from ${formatMoney(cheapest)}/month.`
+                : 'Keep transcribing songs.';
+              const title =
+                creditsPrompt.kind === 'clip' ? 'That song is longer than your current limit'
+                : creditsPrompt.kind === 'finished' ? "You've used your last credit"
+                : userClipLimits.hasActivePlan ? "You're out of credits"
+                : "You've used your free credits";
+              const subline =
+                creditsPrompt.kind === 'clip'
+                  ? neededPlan
+                    ? `${neededPlan.name} allows up to ${formatSecondsToMSS(neededPlan.max_clip_seconds || 0)} per song.`
+                    : 'Upgrade for longer songs.'
+                  : benefitLine;
+              return (
+                <>
+                  <h3 id="out-of-credits-title" className="font-editorial text-xl text-[#f5f2ec] mb-1.5">{title}</h3>
+                  <p className="text-sm text-[#a8a398] leading-relaxed mb-4">{subline}</p>
+                  {plans.length > 0 ? (
+                    <div className="flex flex-col gap-2">
+                      {plans.map(pl => (
+                        <CompactPlanCard
+                          key={pl.tier}
+                          plan={pl}
+                          promoActive={promoRunning}
+                          isOwned={Boolean(userClipLimits.hasActivePlan) && userClipLimits.tier === pl.tier}
+                          popular={pl.tier === 'plus' || pl.tier === neededPlan?.tier}
+                          onChoose={openCheckoutForTier}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#858076] font-sans py-2">Loading plans…</p>
+                  )}
+                  <div className="flex items-center justify-between mt-4">
+                    <button
+                      type="button"
+                      onClick={() => { setCreditsPrompt(null); openPricing('credits_modal'); }}
+                      className="min-h-[44px] px-3 text-xs font-sans text-[#d8ba7f] hover:text-[#f5e3b3] cursor-pointer"
+                    >
+                      See all plans
+                    </button>
+                    <button
+                      type="button"
+                      onClick={dismissCreditsPrompt}
+                      className="min-h-[44px] px-3 text-xs font-sans text-[#a8a398] hover:text-[#f5f2ec] cursor-pointer"
+                    >
+                      Maybe later
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {paymentReturn && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="absolute inset-0 bg-black/70" />
+          <div className="relative w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#141419] p-6 text-center shadow-2xl">
+            {paymentReturn === 'processing' && (
+              <>
+                <Loader2 className="w-8 h-8 mx-auto mb-3 animate-spin text-[#c5a059]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Processing your payment…</p>
+                <p className="text-[11px] text-[#858076]">Confirming with our payment provider.</p>
+              </>
+            )}
+            {paymentReturn === 'success' && (
+              <>
+                <CheckCircle2 className="w-8 h-8 mx-auto mb-3 text-[#6ee7b7]" />
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment complete — your credits are updated.</p>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full min-h-[44px] mt-3 rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {paymentReturn === 'timeout' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Payment received, your credits will appear shortly.</p>
+                <p className="text-[11px] text-[#858076] mb-4">This can take a few seconds while our payment provider confirms.</p>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Done</button>
+              </>
+            )}
+            {paymentReturn === 'failed' && (
+              <>
+                <p className="text-sm font-sans text-[#ede8df] mb-1">Your payment didn't go through.</p>
+                <p className="text-[11px] text-[#858076] mb-4">No charge was made. You can try again whenever you're ready.</p>
+                <button type="button" onClick={() => { setPaymentReturn(null); openPricing('payment_failure'); }} className="w-full min-h-[44px] rounded-lg bg-[#c5a059] hover:bg-[#d8ba7f] text-[#09090b] text-sm font-sans font-semibold cursor-pointer">Try again</button>
+                <button type="button" onClick={() => setPaymentReturn(null)} className="w-full mt-2 min-h-[40px] rounded-lg text-[#a8a398] hover:text-[#f5f2ec] text-xs font-sans cursor-pointer">Not now</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {isManagePlanOpen && (
         <ManagePlanErrorBoundary onClose={() => setIsManagePlanOpen(false)}>
           <Suspense fallback={null}>
             <ManagePlanScreen
               isOpen={isManagePlanOpen}
               onClose={() => setIsManagePlanOpen(false)}
-              onOpenPricing={() => setIsPricingOpen(true)}
+              onOpenPricing={() => openPricing('manage_plan')}
               creditBalance={creditBalance}
             />
           </Suspense>

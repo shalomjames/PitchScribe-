@@ -535,7 +535,7 @@ export function stepHandRig(
   const getEffectiveEnd = (idx: number): number => {
     const ev = evs[idx];
     const rawEnd = ev.t + ev.d;
-    if (ev.ns.length === 1 && idx + 1 < evs.length) {
+    if (idx + 1 < evs.length) {
       const nx = evs[idx + 1];
       let hasCross = false;
       for (let q = 0; q < nx.ns.length; q++) {
@@ -546,8 +546,10 @@ export function stepHandRig(
       }
       const isShift = Math.abs(nx.a - ev.a) >= 1.2;
       if (hasCross || isShift) {
-        const minHoldEnd = ev.t + Math.max(0.06, ev.d * 0.48);
-        return Math.min(rawEnd, Math.max(minHoldEnd, nx.t - 0.135));
+        const isSingle = ev.ns.length === 1;
+        const minHoldEnd = ev.t + Math.max(isSingle ? 0.045 : 0.09, ev.d * (isSingle ? 0.36 : 0.55));
+        const prepLead = isSingle ? 0.15 : 0.18;
+        return Math.min(rawEnd, Math.max(minHoldEnd, nx.t - prepLead));
       }
     }
     return rawEnd;
@@ -762,7 +764,7 @@ export function stepHandRig(
     hand.velZ = 0;
   } else {
     const omegaX = hasThumbTuckUpcoming
-      ? 25.0
+      ? 32.0
       : crossingPosture
         ? 21.0
         : activeCount === 0 && !upcomingImminent

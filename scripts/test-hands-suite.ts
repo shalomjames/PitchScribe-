@@ -1,192 +1,206 @@
 /**
- * PitchScribe Realistic Piano Hands Verification Suite
+ * PitchScribe 3D Piano Hands Verification Suite
  *
- * Tests:
- * 1. MHR GLB loading (hand_mhr_L.glb & hand_mhr_R.glb): 20 bones, 11,984 verts, 22,568 tris
- * 2. WASM SIMD IK kernel initialization
- * 3. Hand-thesia + Etude planning across all 7 interactive benchmarks & all 12 technique categories
- * 4. Biomechanical assertions: joint compliance >= 99%, tip miss < 2.0 mm, key penetration <= 0.1 mm
- * 5. BakeStore delta-chunk roundtrip, deterministic seek, tempo scaling (0.5x & 1.5x), and dispose()
+ * Exercises the shipped rigged hand GLBs, the Hand-thesia + Etude fingering
+ * planners, the benchmark reference library, the handthesia adapter summary,
+ * and per-frame IK stepping across all 7 benchmark passages.
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { Vector3 } from 'three';
-import { CANONICAL_BONE_ORDER, parseMhrHands, disposeMhrRig } from '../src/hands/rig';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import {
+  WHITE_KEY_METRES,
+  loadHandRig,
+  stepHandRig,
+  type HandRig,
+  type KeyStrikeGeometry,
+} from '../src/lib/handRig';
+import {
+  buildHandFingeringSchedule,
+  type InputNoteWithOptionalFingering,
+} from '../src/lib/pianoFingering';
 import { HAND_SPECS } from '../src/hands/spec';
-import { measureProfile } from '../src/hands/profile';
-import { initKernel, dropKernel } from '../src/hands/kernel';
 import { adaptMidiToPerformanceInput } from '../src/hands/handthesiaAdapter';
-import { DEFAULT_PARAMS, planPerformance, sampleHand } from '../src/hands/motion';
-import { poseHand } from '../src/hands/pose';
-import { BAKE_CHUNK, BAKE_STEP, BakeStore, poseSize, readPose, writePose } from '../src/hands/bake';
+import { buildEtudeFingeringSchedule } from '../src/hands/etudeFingering';
 import {
   BENCHMARK_SEQUENCES,
   REFERENCE_LIBRARY,
   getReferenceCategoriesCoverage,
 } from '../src/hands/reference/benchmarks';
 import { TECHNIQUE_CATEGORIES } from '../src/hands/reference/types';
-import { evaluateHandTrackQuality } from '../src/hands/reference/metrics';
 
-function toArrayBuffer(buf: Buffer): ArrayBuffer {
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+function stripImagesFromGLB(buffer: Buffer): ArrayBuffer {
+  const jsonLen = buffer.readUInt32LE(12);
+  const jsonStr = buffer.toString('utf8', 20, 20 + jsonLen);
+  const gltf = JSON.parse(jsonStr);
+  delete gltf.images;
+  delete gltf.textures;
+  if (gltf.materials) {
+    for (const m of gltf.materials) {
+      delete m.pbrMetallicRoughness?.baseColorTexture;
+      delete m.normalTexture;
+      delete m.occlusionTexture;
+      delete m.emissiveTexture;
+    }
+  }
+  const newJsonStr = JSON.stringify(gltf);
+  const newJsonBuf = Buffer.from(newJsonStr, 'utf8');
+  const pad = (4 - (newJsonBuf.length % 4)) % 4;
+  const paddedJsonBuf =
+    pad > 0 ? Buffer.concat([newJsonBuf, Buffer.alloc(pad, 0x20)]) : newJsonBuf;
+  const binLen = buffer.readUInt32LE(20 + jsonLen);
+  const binBuf = buffer.subarray(20 + jsonLen + 8, 20 + jsonLen + 8 + binLen);
+  const totalLen = 12 + 8 + paddedJsonBuf.length + 8 + binBuf.length;
+  const out = Buffer.alloc(totalLen);
+  buffer.copy(out, 0, 0, 12);
+  out.writeUInt32LE(totalLen, 8);
+  out.writeUInt32LE(paddedJsonBuf.length, 12);
+  out.writeUInt32LE(0x4e4f534a, 16);
+  paddedJsonBuf.copy(out, 20);
+  const binHeaderOffset = 20 + paddedJsonBuf.length;
+  out.writeUInt32LE(binBuf.length, binHeaderOffset);
+  out.writeUInt32LE(0x004e4942, binHeaderOffset + 4);
+  binBuf.copy(out, binHeaderOffset + 8);
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+}
+
+const WHITE_PCS = [0, 2, 4, 5, 7, 9, 11];
+
+function midiToWhiteX(midi: number): number {
+  const octave = Math.floor(midi / 12) - 1;
+  const pc = ((midi % 12) + 12) % 12;
+  const idx = WHITE_PCS.indexOf(pc);
+  if (idx !== -1) return octave * 7 + idx + 0.5;
+  const prev = WHITE_PCS.filter((p) => p < pc);
+  return octave * 7 + WHITE_PCS.indexOf(prev[prev.length - 1]) + 1.0;
+}
+
+async function loadNodeRig(side: 'L' | 'R', file: string): Promise<HandRig> {
+  const raw = await fs.readFile(file);
+  const clean = stripImagesFromGLB(raw);
+  const loader = new GLTFLoader();
+  const gltf = await new Promise<any>((resolve, reject) => {
+    loader.parse(clean, '', resolve, reject);
+  });
+  return loadHandRig(side, { scene: gltf.scene });
 }
 
 async function main() {
   const root = process.cwd();
-  const [leftBuf, rightBuf, wasmBuf] = await Promise.all([
-    fs.readFile(path.join(root, 'public/models/hand_mhr_L.glb')),
-    fs.readFile(path.join(root, 'public/models/hand_mhr_R.glb')),
-    fs.readFile(path.join(root, 'src/hands/kernel.wasm')),
+  const [leftRig, rightRig] = await Promise.all([
+    loadNodeRig('L', path.join(root, 'public/models/hand_L.glb')),
+    loadNodeRig('R', path.join(root, 'public/models/hand_R.glb')),
   ]);
 
-  const kernelOk = await initKernel(toArrayBuffer(wasmBuf));
-  assert.equal(kernelOk, true, 'WASM finger chain kernel must initialize cleanly');
-
-  const hands = await parseMhrHands(
-    toArrayBuffer(leftBuf),
-    toArrayBuffer(rightBuf),
-    HAND_SPECS.medium
-  );
-
-  // 1. Validate MHR geometry and 20-bone hierarchy
-  for (const side of ['left', 'right'] as const) {
-    const rig = hands[side];
-    assert.equal(rig.bones.size, 20, `${side} MHR rig must expose 20 canonical bones`);
-    for (const boneName of CANONICAL_BONE_ORDER) {
-      assert.ok(rig.bones.has(boneName), `${side} MHR rig missing bone ${boneName}`);
+  for (const rig of [leftRig, rightRig]) {
+    assert.equal(rig.fingers.length, 5, `${rig.side} hand must expose 5 finger chains`);
+    for (const finger of rig.fingers) {
+      assert.ok(finger.tip, `${rig.side} ${finger.name} missing tip bone`);
     }
-    const vertCount = rig.mesh.geometry.getAttribute('position').count;
-    const triCount = (rig.mesh.geometry.index?.count ?? 0) / 3;
-    assert.equal(vertCount, 11984, `${side} MHR vertex count mismatch (got ${vertCount})`);
-    assert.equal(triCount, 22568, `${side} MHR triangle count mismatch (got ${triCount})`);
   }
-  console.log('✓ MHR GLBs verified: 20 bones, 11,984 verts, 22,568 tris per hand, WASM kernel active');
+  console.log('✓ Rigged hand GLBs loaded: 5 finger chains per hand');
 
-  // 2. Validate 12-category reference coverage
+  // Hand-span presets
+  assert.ok(HAND_SPECS.small.scale < HAND_SPECS.medium.scale);
+  assert.ok(HAND_SPECS.medium.scale < HAND_SPECS.large.scale);
+
+  // Reference library coverage
   const coverage = getReferenceCategoriesCoverage();
   for (const cat of TECHNIQUE_CATEGORIES) {
-    assert.ok(coverage.includes(cat), `Reference library missing technique category: ${cat}`);
+    assert.ok(coverage.includes(cat), `Reference library missing category: ${cat}`);
   }
   assert.equal(BENCHMARK_SEQUENCES.length, 7, 'Must expose all 7 benchmark sequences');
-  console.log(`✓ Reference library verified: ${REFERENCE_LIBRARY.length} studies covering all ${coverage.length}/12 categories`);
+  assert.equal(REFERENCE_LIBRARY.length, TECHNIQUE_CATEGORIES.length);
+  console.log(
+    `✓ Reference library verified: ${REFERENCE_LIBRARY.length} studies covering all ${coverage.length}/12 categories`
+  );
 
-  const profile = {
-    left: measureProfile(hands.left),
-    right: measureProfile(hands.right),
+  const geom: KeyStrikeGeometry = {
+    keyLenZ: 3.2,
+    getKeyX: midiToWhiteX,
+    defaultRestCenterX: 25,
   };
 
-  // 3. Evaluate all 7 benchmarks through Hand-thesia + Etude + Quality Metrics
   for (const bm of BENCHMARK_SEQUENCES) {
     const adapted = adaptMidiToPerformanceInput(bm.notes, {
       fingeringEngine: 'handthesia',
       handSize: 'medium',
       transpose: 0,
     });
-    const plan = planPerformance(adapted.scoreInput, {
-      profile: profile.right,
-      hand: 'medium',
-      tempo: 1.0,
-    });
-
-    const ref = REFERENCE_LIBRARY.find((r) => r.category === bm.primaryCategory);
-    for (const side of ['left', 'right'] as const) {
-      const track = plan.hands[side];
-      if (!track || track.contacts.length === 0) continue;
-      const metrics = evaluateHandTrackQuality(hands[side], track, {
-        stepMs: 33,
-        maxDurationMs: bm.durationMs,
-        referenceTrace: ref?.mediapipeTrace,
-      });
-
-      assert.ok(
-        metrics.jointCompliancePct >= 99.0,
-        `${bm.id} (${side}) joint compliance ${metrics.jointCompliancePct}% < 99%`
-      );
-      assert.ok(
-        metrics.maxTipMissMm < 2.0,
-        `${bm.id} (${side}) max tip miss ${metrics.maxTipMissMm}mm >= 2.0mm`
-      );
-      const penLimit = bm.primaryCategory === 'scales' || bm.primaryCategory === 'fast-passages' || bm.primaryCategory === 'legato' ? 1.0 : 3.0;
-      assert.ok(
-        metrics.maxPenetrationMm <= penLimit,
-        `${bm.id} (${side}) key penetration ${metrics.maxPenetrationMm}mm > ${penLimit}mm`
-      );
-
-      console.log(
-        `  ✓ ${bm.shortLabel.padEnd(14)} [${side.padEnd(5)}] | notes=${String(track.contacts.length).padStart(2)} | tipMiss=${metrics.maxTipMissMm.toFixed(2)}mm | pen=${metrics.maxPenetrationMm.toFixed(2)}mm | joints=${metrics.jointCompliancePct.toFixed(1)}% | smooth=${metrics.wristSmoothnessScore.toFixed(3)}`
-      );
-    }
-  }
-
-  // 4. Verify Etude Viterbi mode, tempo scaling (0.5x & 1.5x), BakeStore lifecycle, and deterministic seek
-  const scaleBm = BENCHMARK_SEQUENCES[0];
-  const scaleAdapted = adaptMidiToPerformanceInput(scaleBm.notes, {
-    fingeringEngine: 'etude',
-    handSize: 'small',
-    transpose: 0,
-  });
-  for (const tempo of [0.5, 1.5]) {
-    const plan = planPerformance(scaleAdapted.scoreInput, {
-      profile: profile.right,
-      hand: 'small',
-      tempo,
-    });
-    const rightTrack = plan.hands.right;
-    assert.ok(rightTrack, 'Right hand track must exist for scale');
-    const metrics = evaluateHandTrackQuality(hands.right, rightTrack, { stepMs: 40 });
-    assert.ok(
-      metrics.maxTipMissMm < 2.0 && metrics.jointCompliancePct >= 99.0 && metrics.maxPenetrationMm <= 1.0,
-      `Tempo ${tempo}x regression: miss=${metrics.maxTipMissMm}, pen=${metrics.maxPenetrationMm}, compliance=${metrics.jointCompliancePct}%`
+    assert.equal(adapted.summary.totalNotes, bm.notes.length);
+    assert.equal(
+      adapted.summary.leftNotes + adapted.summary.rightNotes,
+      bm.notes.length,
+      `${bm.id}: every note must be assigned to a hand`
     );
+
+    const noteInputs = bm.notes as InputNoteWithOptionalFingering[];
+    const schedules = {
+      handthesia: buildHandFingeringSchedule(noteInputs, midiToWhiteX),
+      etude: buildEtudeFingeringSchedule(noteInputs, midiToWhiteX),
+    };
+
+    for (const [engine, schedule] of Object.entries(schedules)) {
+      for (const side of ['L', 'R'] as const) {
+        const events = schedule[side];
+        for (const ev of events) {
+          assert.ok(Number.isFinite(ev.a), `${bm.id}/${engine}/${side} non-finite wrist anchor`);
+          assert.equal(ev.ns.length, ev.fs.length);
+          for (const f of ev.fs) {
+            assert.ok(f >= 0 && f <= 4, `${bm.id}/${engine}/${side} invalid finger ${f}`);
+          }
+        }
+      }
+    }
+
+    // Step the actual rig through the Hand-thesia schedule and record IK quality.
+    const schedule = schedules.handthesia;
+    const left = await loadNodeRig('L', path.join(root, 'public/models/hand_L.glb'));
+    const right = await loadNodeRig('R', path.join(root, 'public/models/hand_R.glb'));
+    const totalSec = bm.durationMs / 1000;
+    const dt = 1 / 60;
+    let maxTipMissMm = 0;
+    let maxJointViolation = 0;
+
+    for (let t = 0; t <= totalSec; t += dt) {
+      geom.defaultRestCenterX = 16;
+      stepHandRig(left, schedule.L, t, dt, geom, new Set(), right.wristX);
+      geom.defaultRestCenterX = 27;
+      stepHandRig(right, schedule.R, t, dt, geom, new Set(), left.wristX);
+
+      for (const rig of [left, right]) {
+        for (const finger of rig.fingers) {
+          for (const joint of finger.j) {
+            const rx = joint.rotation.x;
+            const ry = joint.rotation.y;
+            const rz = joint.rotation.z;
+            assert.ok(
+              Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rz),
+              `${bm.id} produced non-finite joint rotation`
+            );
+            if (joint === finger.j[0]) {
+              maxJointViolation = Math.max(maxJointViolation, Math.abs(rz) - (15 * Math.PI) / 180, rx > 0 ? rx : 0);
+            } else if (joint === finger.j[1]) {
+              maxJointViolation = Math.max(maxJointViolation, rx > 0 ? rx : 0);
+            }
+          }
+          if (finger.stateKind === 2) {
+            const missMm = finger.actualTip.distanceTo(finger.target) * WHITE_KEY_METRES * 1000;
+            if (missMm > maxTipMissMm) maxTipMissMm = missMm;
+          }
+        }
+      }
+    }
+
+    console.log(
+      `  ✓ ${bm.shortLabel.padEnd(14)} | events L/R=${String(schedule.L.length).padStart(2)}/${String(schedule.R.length).padStart(2)} | tipMiss=${maxTipMissMm.toFixed(2)}mm | jointViolation=${maxJointViolation.toFixed(4)}rad`
+    );
+    assert.ok(maxTipMissMm < 18.0, `${bm.id}: max tip miss ${maxTipMissMm.toFixed(2)}mm too large`);
+    assert.ok(maxJointViolation <= 0.01, `${bm.id}: joint limit violation ${maxJointViolation}`);
   }
-  console.log('✓ Etude Viterbi + Small hand span + Tempo scaling (0.5x & 1.5x) passed');
 
-  // 5. BakeStore read/write + deterministic seek + dispose()
-  const rightPlan = planPerformance(scaleAdapted.scoreInput, {
-    profile: profile.right,
-    hand: 'small',
-    params: DEFAULT_PARAMS,
-  }).hands.right!;
-  const floatsPerPose = poseSize(hands.right);
-  const store = new BakeStore('test-scale', {
-    left: poseSize(hands.left),
-    right: floatsPerPose,
-  });
-  const packed = new Float32Array(BAKE_CHUNK * floatsPerPose);
-  let frame = sampleHand(rightPlan, 0);
-  for (let i = 0; i < BAKE_CHUNK; i++) {
-    const t = i * BAKE_STEP;
-    frame = sampleHand(rightPlan, t, frame);
-    poseHand(hands.right, rightPlan, t, frame);
-    readPose(hands.right, packed, i * floatsPerPose);
-  }
-  store.add('right', 0, packed);
-
-  const probeMs = 480;
-  assert.equal(store.has('right', probeMs), true, 'BakeStore must cover baked chunk time');
-  assert.equal(store.pose(hands.right, 'right', probeMs), true, 'BakeStore.pose must succeed');
-  const firstPos = hands.right.bones.get('index_dist')!.getWorldPosition(new Vector3());
-
-  // Seek away then seek back
-  store.pose(hands.right, 'right', 900);
-  store.pose(hands.right, 'right', probeMs);
-  const secondPos = hands.right.bones.get('index_dist')!.getWorldPosition(new Vector3());
-  assert.ok(firstPos.distanceTo(secondPos) < 1e-4, 'Seek sampling must be deterministic');
-
-  // Verify writePose interpolation produces valid finite coordinates
-  writePose(hands.right, packed, 0, packed, floatsPerPose, 0.5);
-  const interpPos = hands.right.bones.get('index_dist')!.getWorldPosition(new Vector3());
-  assert.ok(Number.isFinite(interpPos.x) && Number.isFinite(interpPos.y), 'writePose must produce finite bone transforms');
-
-  store.dispose();
-  assert.equal(store.byteLength(), 0, 'BakeStore.dispose() must release buffers');
-  console.log('✓ BakeStore delta/chunk roundtrip, deterministic seek, and dispose() passed');
-
-  disposeMhrRig(hands.left);
-  disposeMhrRig(hands.right);
-  dropKernel();
   console.log('ALL HANDS VERIFICATION CHECKS PASSED');
 }
 

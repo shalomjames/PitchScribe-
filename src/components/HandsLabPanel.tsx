@@ -193,7 +193,7 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
 
         {/* Diagnostics Bar */}
         {metrics && (
-          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-2 border-t border-white/[0.06] text-[11px] tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-8 gap-2 pt-2 border-t border-white/[0.06] text-[11px] tabular-nums">
             <div className="flex flex-col">
               <span className="text-[#787369] text-[10px] uppercase">Render Rate</span>
               <span className="text-[#f5f2ec] font-medium">{metrics.fps} fps</span>
@@ -201,7 +201,7 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
             <div className="flex flex-col">
               <span className="text-[#787369] text-[10px] uppercase">Worker Bake</span>
               <span className="text-[#f5f2ec] font-medium">
-                {metrics.bakeDone}/{metrics.bakeTotal || 0} chunks
+                {metrics.bakeDone}/{metrics.bakeTotal || 0} chunks{metrics.bakeWhole ? '' : ' (first look)'}
               </span>
             </div>
             <div className="flex flex-col">
@@ -229,9 +229,21 @@ export const HandsLabPanel: React.FC<HandsLabPanelProps> = ({
               </span>
             </div>
             <div className="flex flex-col">
-              <span className="text-[#787369] text-[10px] uppercase">Split L / R</span>
+              <span className="text-[#787369] text-[10px] uppercase">Notes L / R</span>
               <span className="text-[#f5f2ec] font-medium">
                 {metrics.summary.leftNotes} / {metrics.summary.rightNotes}
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[#787369] text-[10px] uppercase">Chords L / R</span>
+              <span className="text-[#f5f2ec] font-medium">
+                {metrics.summary.leftChords} / {metrics.summary.rightChords}
+              </span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-[#787369] text-[10px] uppercase">Trills / Span</span>
+              <span className="text-[#f5f2ec] font-medium">
+                {metrics.summary.trills} · {metrics.handSize}
               </span>
             </div>
           </div>

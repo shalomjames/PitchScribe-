@@ -20,6 +20,13 @@ import {
   getMireloMidiDebug,
   cleanJobId
 } from './server/mireloService.js';
+import {
+  submitDettatoJob,
+  getDettatoJobStatus,
+  getDettatoMidiBuffer,
+  getDettatoConfig,
+  isDettatoJobId,
+} from './server/dettatoService.js';
 import { NormalizedTranscription } from './src/types/transcription.js';
 import { requireUser, getSupabaseAdmin } from './server/auth.js';
 import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
@@ -64,6 +71,41 @@ function getR2Client(): S3Client | null {
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
     credentials: { accessKeyId, secretAccessKey },
   });
+}
+
+type TranscriptionProvider = 'mirelo' | 'dettato';
+
+function getDefaultTranscriptionProvider(): TranscriptionProvider {
+  return process.env.TRANSCRIPTION_PROVIDER?.trim().toLowerCase() === 'dettato' ? 'dettato' : 'mirelo';
+}
+
+/**
+ * Provider selection: per-request `x-transcription-provider` header is honoured
+ * ONLY when ALLOW_PROVIDER_OVERRIDE=true (staging testing). Otherwise the
+ * server-side TRANSCRIPTION_PROVIDER env decides (default: mirelo, so
+ * production behaviour is unchanged when this code ships).
+ */
+function resolveTranscriptionProvider(req: Request): TranscriptionProvider {
+  if (process.env.ALLOW_PROVIDER_OVERRIDE === 'true') {
+    const header = String(req.headers['x-transcription-provider'] || '').trim().toLowerCase();
+    if (header === 'dettato' || header === 'mirelo') return header;
+  }
+  return getDefaultTranscriptionProvider();
+}
+
+function getProviderMidiBuffer(jobId: string, providerJobId: string): Buffer | null {
+  if (isDettatoJobId(providerJobId) || isDettatoJobId(jobId)) {
+    return getDettatoMidiBuffer(providerJobId) || getDettatoMidiBuffer(jobId);
+  }
+  return getMireloMidiBuffer(jobId) || getMireloMidiBuffer(providerJobId);
+}
+
+async function refreshProviderJob(providerJobId: string): Promise<void> {
+  if (isDettatoJobId(providerJobId)) {
+    await getDettatoJobStatus(providerJobId);
+  } else {
+    await getMireloJobStatus(providerJobId);
+  }
 }
 
 async function persistAndRehostSheetMusicAssets(
@@ -215,12 +257,28 @@ const handleAudioUpload = (req: Request, res: Response, next: express.NextFuncti
 
 // 1. Config probe endpoint (NEVER reveals the API key to client)
 app.get('/api/transcribe/config', (_req: Request, res: Response) => {
+  const defaultProvider = getDefaultTranscriptionProvider();
+  const allowProviderOverride = process.env.ALLOW_PROVIDER_OVERRIDE === 'true';
+  if (defaultProvider === 'dettato') {
+    const dettatoConfig = getDettatoConfig();
+    res.json({
+      hasApiKey: dettatoConfig.hasCredentials,
+      provider: 'Dettato (Modal)',
+      baseUrl: dettatoConfig.endpointUrl,
+      model: 'Dettato',
+      defaultProvider,
+      allowProviderOverride,
+    });
+    return;
+  }
   const config = getMireloConfig();
   res.json({
     hasApiKey: Boolean(config.apiKey && config.apiKey.length > 5),
     provider: 'Mirelo Audio-to-MIDI Pro',
     baseUrl: config.baseUrl,
     model: 'Audio-to-MIDI Pro',
+    defaultProvider,
+    allowProviderOverride,
   });
 });
 
@@ -659,25 +717,28 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     audioDurationSeconds: seconds,
   });
 
-  // Background work: upload to Mirelo, submit job, attach Mirelo job ID, handle cached complete
+  // Background work: submit to the selected transcription provider, attach its job ID, handle cached complete
   const internalJobId = started.jobId;
   const audioBuffer = processedBuffer;
   const fileName = processedName;
   const audioMimeType = processedMime;
+  const transcriptionProvider = resolveTranscriptionProvider(req);
 
   (async () => {
     try {
-      const jobResult = await submitMireloJob(
-        audioBuffer,
-        fileName,
-        audioMimeType
-      );
+      const jobResult = transcriptionProvider === 'dettato'
+        ? await submitDettatoJob(audioBuffer, fileName, audioMimeType)
+        : await submitMireloJob(audioBuffer, fileName, audioMimeType);
 
+      // Provider job ID is stored in the existing mirelo_job_id column (no schema change);
+      // Dettato ids carry the `dettato_` prefix so later polling can route by provider.
       await attachMireloJob(internalJobId, jobResult.jobId);
 
-      // If jobResult.status === 'succeeded' (Mirelo returned a cached result)
+      // If jobResult.status === 'succeeded' (provider returned a cached/immediate result)
       if (jobResult.status === 'succeeded') {
-        const buffer = getMireloMidiBuffer(jobResult.jobId);
+        const buffer = transcriptionProvider === 'dettato'
+          ? getDettatoMidiBuffer(jobResult.jobId)
+          : getMireloMidiBuffer(jobResult.jobId);
         const row = await getOwnedJob(userId, jobResult.jobId);
         if (buffer && row) {
           try {
@@ -763,7 +824,9 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
   const mireloJobId = job.mirelo_job_id;
 
   try {
-    const statusResult = await getMireloJobStatus(mireloJobId, fileNameFallback);
+    const statusResult = isDettatoJobId(mireloJobId)
+      ? await getDettatoJobStatus(mireloJobId)
+      : await getMireloJobStatus(mireloJobId, fileNameFallback);
 
     if (statusResult.status === 'failed') {
       try {
@@ -785,7 +848,7 @@ app.get('/api/transcribe/status/:jobId', requireUser, async (req: Request, res: 
     }
 
     if (statusResult.status === 'succeeded' && job.status !== 'succeeded') {
-      const buffer = getMireloMidiBuffer(mireloJobId);
+      const buffer = getProviderMidiBuffer(jobId, mireloJobId);
       if (!buffer) {
         res.json({
           success: true,
@@ -998,12 +1061,12 @@ app.get('/api/transcribe/midi-file/:jobId', requireUser, async (req: Request, re
   }
 
   const mireloId = job.mirelo_job_id || jobId;
-  let buffer = getMireloMidiBuffer(jobId) || getMireloMidiBuffer(mireloId);
+  let buffer = getProviderMidiBuffer(jobId, mireloId);
 
   if (!buffer) {
     try {
-      await getMireloJobStatus(mireloId);
-      buffer = getMireloMidiBuffer(mireloId) || getMireloMidiBuffer(jobId);
+      await refreshProviderJob(mireloId);
+      buffer = getProviderMidiBuffer(jobId, mireloId);
     } catch (_) {}
   }
 
@@ -1030,7 +1093,7 @@ app.get('/api/transcribe/midi-file/:jobId', requireUser, async (req: Request, re
   }
 
   res.setHeader('Content-Type', 'audio/midi');
-  res.setHeader('Content-Disposition', `attachment; filename="mirelo-test.mid"`);
+  res.setHeader('Content-Disposition', `attachment; filename="${isDettatoJobId(mireloId) ? 'dettato-transcription.mid' : 'mirelo-test.mid'}"`);
   res.setHeader('Content-Length', buffer.length);
   res.send(buffer);
 });
@@ -1052,12 +1115,12 @@ app.get('/api/transcribe/download-midi', requireUser, async (req: Request, res: 
   }
 
   const mireloId = job.mirelo_job_id || jobId;
-  let buffer = getMireloMidiBuffer(jobId) || getMireloMidiBuffer(mireloId);
+  let buffer = getProviderMidiBuffer(jobId, mireloId);
 
   if (!buffer) {
     try {
-      await getMireloJobStatus(mireloId);
-      buffer = getMireloMidiBuffer(mireloId) || getMireloMidiBuffer(jobId);
+      await refreshProviderJob(mireloId);
+      buffer = getProviderMidiBuffer(jobId, mireloId);
     } catch (_) {}
   }
 
@@ -1084,7 +1147,7 @@ app.get('/api/transcribe/download-midi', requireUser, async (req: Request, res: 
   }
 
   res.setHeader('Content-Type', 'audio/midi');
-  res.setHeader('Content-Disposition', 'attachment; filename="mirelo-test.mid"');
+  res.setHeader('Content-Disposition', 'attachment; filename="' + (isDettatoJobId(mireloId) ? 'dettato-transcription.mid' : 'mirelo-test.mid') + '"');
   res.setHeader('Content-Length', buffer.length);
   res.send(buffer);
 });

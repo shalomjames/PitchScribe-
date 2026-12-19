@@ -1813,7 +1813,7 @@ export async function normalizeMireloResponse(
  * Harmonic analysis helper: infers fundamental chords from note clusters
  * when the API returns raw notes without an explicit chord array.
  */
-function inferChordsFromNotes(notes: NormalizedNote[]): NormalizedChord[] {
+export function inferChordsFromNotes(notes: NormalizedNote[]): NormalizedChord[] {
   if (notes.length === 0) return [];
   const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 

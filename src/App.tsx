@@ -802,6 +802,15 @@ export default function App() {
 
   // Mirelo Audio-to-MIDI Pro Server Transcription States
   const [serverConfig, setServerConfig] = useState<ServerConfigResponse | null>(null);
+  // Transcription engine selector (staging testing): honoured by the server
+  // only when ALLOW_PROVIDER_OVERRIDE=true; defaults to the server's provider.
+  const [transcriptionProvider, setTranscriptionProvider] = useState<'mirelo' | 'dettato'>(
+    () => (localStorage.getItem('ps_transcription_provider') === 'dettato' ? 'dettato' : 'mirelo')
+  );
+  const handleTranscriptionProviderChange = (provider: 'mirelo' | 'dettato') => {
+    setTranscriptionProvider(provider);
+    localStorage.setItem('ps_transcription_provider', provider);
+  };
   const [isCheckingConfig, setIsCheckingConfig] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [transcribeFile, setTranscribeFile] = useState<{ file: File; name: string; size: string; durationSec: number | null; audioUrl?: string; isVideo?: boolean } | null>(null);
@@ -4411,6 +4420,9 @@ export default function App() {
     checkMireloServerConfig()
       .then(cfg => {
         setServerConfig(cfg);
+        if (cfg.defaultProvider && !localStorage.getItem('ps_transcription_provider')) {
+          setTranscriptionProvider(cfg.defaultProvider === 'dettato' ? 'dettato' : 'mirelo');
+        }
         setIsCheckingConfig(false);
         if (cfg.hasApiKey) {
           addDiagnosticLog('success', 'Mirelo backend ready. MIRELO_API_KEY detected securely in server environment.');
@@ -4702,6 +4714,7 @@ export default function App() {
     const trimOptions = {
       ...(needsTrim ? { trimStart: trimStartSec, trimEnd: trimEndSec } : {}),
       signal: abortController.signal,
+      provider: transcriptionProvider,
     };
 
     if (isVideo) {
@@ -7635,6 +7648,27 @@ export default function App() {
                       </div>
                     )}
                     
+                    {serverConfig?.allowProviderOverride && (
+                      <div className="flex items-center justify-center gap-2 mt-3">
+                        <span className="text-[11px] text-[#a8a398] font-sans">Transcription engine:</span>
+                        {(['mirelo', 'dettato'] as const).map((providerOption) => (
+                          <button
+                            key={providerOption}
+                            type="button"
+                            onClick={() => handleTranscriptionProviderChange(providerOption)}
+                            disabled={isTranscribing || isProcessingTrim}
+                            className={`px-3 py-1.5 text-[11px] font-sans font-medium rounded-md border transition-colors min-h-[36px] cursor-pointer disabled:opacity-50 ${
+                              transcriptionProvider === providerOption
+                                ? 'bg-[#c5a059] text-[#09090b] border-[#c5a059]'
+                                : 'bg-[#141418] text-[#a8a398] border-white/[0.12] hover:border-[#c5a059]/50'
+                            }`}
+                          >
+                            {providerOption === 'mirelo' ? 'Mirelo' : 'Dettato (test)'}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     {(() => {
                       const startSec = parseMSSToSeconds(trimStartStr) ?? 0;
                       const rawEnd = parseMSSToSeconds(trimEndStr);

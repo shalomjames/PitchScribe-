@@ -59,7 +59,7 @@ export interface TranscriptionDebugInfo {
 
 export interface NormalizedTranscription {
   id: string;
-  source: 'mirelo' | 'sample';
+  source: 'mirelo' | 'dettato' | 'sample';
   title: string;
   durationMs: number;
   key?: string; // e.g. "C Major", "A Minor"
@@ -100,6 +100,10 @@ export interface ServerConfigResponse {
   provider: string;
   baseUrl: string;
   model: string;
+  /** Active default transcription provider ('mirelo' | 'dettato'). Optional for backward compat. */
+  defaultProvider?: string;
+  /** Whether clients may override the provider per-request (staging testing only). */
+  allowProviderOverride?: boolean;
 }
 
 /**

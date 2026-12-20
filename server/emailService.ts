@@ -52,7 +52,7 @@ async function sendPlainTextEmail(
   email: string,
   subject: string,
   text: string,
-  kind: 'welcome' | 'checkin'
+  kind: 'welcome' | 'checkin' | 'trial_reminder'
 ): Promise<SendEmailResult> {
   if (!isValidEmail(email)) {
     return { sent: false, skipped: true, reason: 'invalid_email' };
@@ -120,6 +120,28 @@ export async function sendWelcomeEmail(email: string): Promise<SendEmailResult> 
   ].join('\n');
 
   return sendPlainTextEmail(email, subject, text, 'welcome');
+}
+
+export async function sendTrialEndingEmail(
+  email: string,
+  params: { planName?: string | null; amountLabel: string; billingDateLabel: string }
+): Promise<SendEmailResult> {
+  const subject = 'Your PitchScribe free trial ends soon';
+  const text = [
+    'Hi there,',
+    '',
+    'Your 3-day PitchScribe free trial is ending soon.',
+    '',
+    `Your subscription${params.planName ? ` (${params.planName})` : ''} will automatically begin and your card will be charged ${params.amountLabel} on ${params.billingDateLabel}, unless you cancel before then.`,
+    '',
+    'To cancel before the first charge, open PitchScribe → menu → Manage plan, or cancel from your Whop account at https://whop.com before the billing date.',
+    '',
+    'Enjoying PitchScribe? No action needed — your subscription will simply continue.',
+    '',
+    '— The PitchScribe Team',
+  ].join('\n');
+
+  return sendPlainTextEmail(email, subject, text, 'trial_reminder');
 }
 
 export async function sendCheckinEmail(email: string): Promise<SendEmailResult> {

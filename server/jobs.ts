@@ -1,9 +1,12 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { parseBuffer } from 'music-metadata';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { getSupabaseAdmin } from './auth.js';
+import { getSupabaseAdmin, isLocalTestMode } from './auth.js';
 import { parseMIDIFile } from '../src/utils/midiParser.js';
 import { downloadMireloArtifactBuffer } from './mireloService.js';
+import { sendTrialEndingEmail } from './emailService.js';
 
 export const CREDITS_PER_SECOND = 2.0;
 export const MAX_SECONDS = 900;
@@ -16,7 +19,7 @@ export interface StartJobParams {
 
 export type StartJobResult =
   | { ok: true; jobId: string; cost: number }
-  | { ok: false; reason: 'insufficient_credits' };
+  | { ok: false; reason: 'insufficient_credits' | 'trial_exhausted' | 'trial_expired' };
 
 export interface TranscriptionJobRow {
   id: string;
@@ -31,6 +34,126 @@ export interface TranscriptionJobRow {
   error_message?: string | null;
   created_at: string;
   completed_at?: string | null;
+}
+
+/**
+ * LOCAL PREVIEW MODE store (see isLocalTestMode in auth.ts): in-memory job
+ * rows + MIDI buffers, with completed MIDIs also written to
+ * ./local-test-data/midi/. Never used in production; no external service.
+ */
+const localJobs = new Map<string, TranscriptionJobRow>();
+const localMidiBuffers = new Map<string, Buffer>();
+
+function localFailJobRow(jobId: string, message: string): void {
+  const row = localJobs.get(jobId);
+  if (row && ['created', 'uploading', 'processing'].includes(row.status)) {
+    row.status = 'failed';
+    row.error_message = (message || 'Transcription failed').slice(0, 200);
+    if (isLocalTrialTest()) {
+      const st = localTrialState();
+      if (st.reservations > 0) st.reservations--;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Free-trial entitlement (3 days / 7 successes / 60s max, card-backed via Whop)
+// Trial jobs use credits_reserved = 0 as their marker and never touch the
+// credit ledger. Paid accounts (status='active') keep the existing credit flow.
+// ---------------------------------------------------------------------------
+export const TRIAL_MAX_SUCCESSES = 7;
+export const TRIAL_MAX_SECONDS = 60;
+export const TRIAL_DURATION_MS = 72 * 3600 * 1000;
+
+export interface TrialStatus {
+  active: boolean;
+  expired: boolean;
+  endsAt: string | null;
+  successes: number;
+  reserved: number;
+  remaining: number;
+  tier: string | null;
+}
+
+const inactiveTrial: TrialStatus = { active: false, expired: false, endsAt: null, successes: 0, reserved: 0, remaining: 0, tier: null };
+
+function isLocalTrialTest(): boolean {
+  return isLocalTestMode() && process.env.LOCAL_TRIAL_TEST === 'true';
+}
+
+let _localTrialState: { startedAt: number; endsAt: number; successes: number; reservations: number } | null = null;
+function localTrialState() {
+  if (!_localTrialState) {
+    const now = Date.now();
+    _localTrialState = {
+      startedAt: now,
+      endsAt: process.env.LOCAL_TRIAL_EXPIRED === 'true' ? now - 1000 : now + TRIAL_DURATION_MS,
+      successes: 0,
+      reservations: 0,
+    };
+  }
+  return _localTrialState;
+}
+
+async function fetchBillingCustomerRow(supabase: SupabaseClient, userId: string): Promise<any | null> {
+  const ext = await supabase
+    .from('billing_customers')
+    .select('tier, status, whop_member_id, trial_started_at, trial_ends_at, trial_plan_tier, trial_success_count, trial_reserved_count, trial_reminder_sent_at')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!ext.error) return ext.data;
+  // Pre-migration fallback (trial columns absent): basic select
+  const basic = await supabase
+    .from('billing_customers')
+    .select('tier, status, whop_member_id')
+    .eq('user_id', userId)
+    .maybeSingle();
+  return basic.data ?? null;
+}
+
+export async function getTrialStatus(
+  userId: string,
+  customSupabase?: SupabaseClient | null
+): Promise<TrialStatus> {
+  if (isLocalTestMode()) {
+    if (!isLocalTrialTest()) return inactiveTrial;
+    const st = localTrialState();
+    const now = Date.now();
+    const expired = st.endsAt <= now;
+    return {
+      active: !expired,
+      expired,
+      endsAt: new Date(st.endsAt).toISOString(),
+      successes: st.successes,
+      reserved: st.reservations,
+      remaining: Math.max(0, TRIAL_MAX_SUCCESSES - st.successes - st.reservations),
+      tier: 'trial',
+    };
+  }
+
+  const supabase = customSupabase ?? getSupabaseAdmin();
+  if (!supabase) return inactiveTrial;
+
+  try {
+    const row = await fetchBillingCustomerRow(supabase, userId);
+    if (!row || String(row.status || '').toLowerCase() !== 'trialing') return inactiveTrial;
+    const endsAt = row.trial_ends_at ? new Date(row.trial_ends_at) : null;
+    const expired = !endsAt || isNaN(endsAt.getTime()) || endsAt.getTime() <= Date.now();
+    const successes = Number(row.trial_success_count || 0);
+    const reserved = Number(row.trial_reserved_count || 0);
+    return {
+      active: !expired,
+      expired,
+      endsAt: row.trial_ends_at || null,
+      successes,
+      reserved,
+      remaining: Math.max(0, TRIAL_MAX_SUCCESSES - successes - reserved),
+      tier: row.trial_plan_tier || row.tier || null,
+    };
+  } catch (err: any) {
+    console.warn('[Jobs:Trial] getTrialStatus failed:', err?.message);
+    return inactiveTrial;
+  }
 }
 
 /**
@@ -85,6 +208,12 @@ export async function getUserClipLimit(
   userId: string,
   customSupabase?: SupabaseClient | null
 ): Promise<UserClipLimit> {
+  if (isLocalTestMode()) {
+    if (isLocalTrialTest()) {
+      return { maxClipSeconds: TRIAL_MAX_SECONDS, tier: 'trial', hasActivePlan: false };
+    }
+    return { maxClipSeconds: MAX_SECONDS, tier: 'local-test', hasActivePlan: true };
+  }
   const freeLimit = 60; // 60 seconds (1 minute) for free accounts
   const freeTier = 'free';
   const supabase = customSupabase ?? getSupabaseAdmin();
@@ -95,19 +224,20 @@ export async function getUserClipLimit(
 
   try {
     // 1. Fetch customer subscription record from billing_customers
-    const { data: customer, error: custErr } = await supabase
-      .from('billing_customers')
-      .select('tier, status, whop_member_id')
-      .eq('user_id', userId)
-      .maybeSingle();
+    const customer = await fetchBillingCustomerRow(supabase, userId);
 
-    if (custErr) {
-      console.warn('[Server:getUserClipLimit] billing_customers query warning:', custErr.message);
+    // Trialing users get the trial entitlement (60s max), never paid-plan limits
+    if (customer && String(customer.status || '').toLowerCase() === 'trialing') {
+      const endsAt = customer.trial_ends_at ? new Date(customer.trial_ends_at).getTime() : 0;
+      if (endsAt > Date.now()) {
+        return { maxClipSeconds: TRIAL_MAX_SECONDS, tier: 'trial', hasActivePlan: false };
+      }
+      return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
     }
 
-    // Check if subscription status is active/valid
+    // Check if subscription status is active/valid (trialing handled above)
     const status = customer?.status ? customer.status.trim().toLowerCase() : '';
-    const isActive = status === 'active' || status === 'valid' || status === 'trialing';
+    const isActive = status === 'active' || status === 'valid';
 
     if (!customer || !isActive || !customer.tier || customer.tier.trim().toLowerCase() === 'free') {
       return { maxClipSeconds: freeLimit, tier: freeTier, hasActivePlan: false };
@@ -157,9 +287,76 @@ export async function startJob({
   sourceName,
   seconds,
 }: StartJobParams): Promise<StartJobResult> {
+  if (isLocalTestMode()) {
+    if (isLocalTrialTest()) {
+      const st = localTrialState();
+      if (st.endsAt <= Date.now()) return { ok: false, reason: 'trial_expired' };
+      if (st.successes + st.reservations >= TRIAL_MAX_SUCCESSES) return { ok: false, reason: 'trial_exhausted' };
+      st.reservations++;
+      const jobId = crypto.randomUUID();
+      localJobs.set(jobId, {
+        id: jobId,
+        user_id: userId,
+        source_name: (sourceName || 'Audio').slice(0, 200),
+        audio_seconds: Math.round(seconds * 100) / 100,
+        credits_reserved: 0,
+        status: 'uploading',
+        created_at: new Date().toISOString(),
+      });
+      return { ok: true, jobId, cost: 0 };
+    }
+    const jobId = crypto.randomUUID();
+    const cost = costForSeconds(seconds);
+    localJobs.set(jobId, {
+      id: jobId,
+      user_id: userId,
+      source_name: (sourceName || 'Audio').slice(0, 200),
+      audio_seconds: Math.round(seconds * 100) / 100,
+      credits_reserved: cost,
+      status: 'uploading',
+      created_at: new Date().toISOString(),
+    });
+    return { ok: true, jobId, cost };
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     throw new Error("Service is temporarily unavailable.");
+  }
+
+  // Trial entitlement path (no credits touched): reserve a slot atomically,
+  // then create the job with credits_reserved = 0 as its trial marker.
+  const trial = await getTrialStatus(userId, supabase);
+  if (trial.expired) {
+    return { ok: false, reason: 'trial_expired' };
+  }
+  if (trial.active) {
+    const { data: reserved, error: rpcError } = await supabase.rpc('reserve_trial_transcription', {
+      p_user_id: userId,
+    });
+    if (rpcError) {
+      console.error('[Jobs:Trial] reserve_trial_transcription failed:', rpcError.message);
+      throw new Error("Unable to start transcription job.");
+    }
+    if (!reserved) {
+      return { ok: false, reason: 'trial_exhausted' };
+    }
+    const { data: trialJob, error: trialInsertError } = await supabase
+      .from('transcription_jobs')
+      .insert({
+        user_id: userId,
+        source_name: (sourceName || 'Audio').slice(0, 200),
+        audio_seconds: Math.round(seconds * 100) / 100,
+        credits_reserved: 0,
+        status: 'uploading',
+      })
+      .select('id')
+      .single();
+    if (trialInsertError || !trialJob) {
+      try { await supabase.rpc('release_trial_reservation', { p_user_id: userId }); } catch (_) {}
+      throw new Error("Unable to start transcription job.");
+    }
+    return { ok: true, jobId: trialJob.id, cost: 0 };
   }
 
   const cost = costForSeconds(seconds);
@@ -217,6 +414,15 @@ export async function startJob({
  * Associates an upstream Mirelo job ID with the persistent job and marks status 'processing'.
  */
 export async function attachMireloJob(jobId: string, mireloJobId: string): Promise<void> {
+  if (isLocalTestMode()) {
+    const row = localJobs.get(jobId);
+    if (row) {
+      row.mirelo_job_id = mireloJobId;
+      row.status = 'processing';
+    }
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     throw new Error("Service is temporarily unavailable.");
@@ -240,6 +446,12 @@ export async function attachMireloJob(jobId: string, mireloJobId: string): Promi
  * Safe to call multiple times.
  */
 export async function failJob(jobId: string, userId: string, message: string): Promise<void> {
+  if (isLocalTestMode()) {
+    const row = localJobs.get(jobId);
+    if (row && row.user_id === userId) localFailJobRow(jobId, message);
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
 
@@ -248,7 +460,7 @@ export async function failJob(jobId: string, userId: string, message: string): P
   // (a) read the job's current status; if it is not created/uploading/processing, return;
   const { data: job, error: fetchError } = await supabase
     .from('transcription_jobs')
-    .select('status')
+    .select('status, credits_reserved')
     .eq('id', jobId)
     .maybeSingle();
 
@@ -261,15 +473,22 @@ export async function failJob(jobId: string, userId: string, message: string): P
     return;
   }
 
-  // (b) call rpc('refund_credits') and check { error }; if there is an error, log the job id and THROW, leaving the status unchanged so the sweeper retries;
-  const { error: rpcError } = await supabase.rpc('refund_credits', {
-    p_user_id: userId,
-    p_job_id: jobId,
-  });
+  // Trial jobs (credits_reserved = 0) never held credits: release the trial
+  // reservation instead of refunding, after the status update below succeeds
+  // in marking the job failed. (A failed transcription must not consume trial.)
+  const isTrialJob = Number((job as any).credits_reserved || 0) === 0;
 
-  if (rpcError) {
-    console.error(`[Jobs:Refund] Failed to refund credits for job ${jobId}`);
-    throw new Error("Unable to refund credits.");
+  if (!isTrialJob) {
+    // (b) call rpc('refund_credits') and check { error }; if there is an error, log the job id and THROW, leaving the status unchanged so the sweeper retries;
+    const { error: rpcError } = await supabase.rpc('refund_credits', {
+      p_user_id: userId,
+      p_job_id: jobId,
+    });
+
+    if (rpcError) {
+      console.error(`[Jobs:Refund] Failed to refund credits for job ${jobId}`);
+      throw new Error("Unable to refund credits.");
+    }
   }
 
   // (c) only then update status to 'failed' with the guard on the previous statuses.
@@ -284,6 +503,11 @@ export async function failJob(jobId: string, userId: string, message: string): P
 
   if (updateError) {
     console.error(`[Jobs:Status] Failed to update status to failed for job ${jobId}`);
+  } else if (isTrialJob) {
+    const { error: relError } = await supabase.rpc('release_trial_reservation', { p_user_id: userId });
+    if (relError) {
+      console.warn(`[Jobs:Trial] release_trial_reservation failed for job ${jobId}:`, relError.message);
+    }
   }
 }
 
@@ -294,6 +518,15 @@ export async function getOwnedJob(
   userId: string,
   identifier: string
 ): Promise<TranscriptionJobRow | null> {
+  if (isLocalTestMode()) {
+    if (!identifier) return null;
+    for (const row of localJobs.values()) {
+      if (row.user_id !== userId) continue;
+      if (row.id === identifier || row.mirelo_job_id === identifier) return row;
+    }
+    return null;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase || !identifier) return null;
 
@@ -332,6 +565,45 @@ export async function completeJob(
   midiBuffer: Buffer
 ): Promise<void> {
   if (job.status === 'succeeded') {
+    return;
+  }
+
+  if (isLocalTestMode()) {
+    const row = localJobs.get(job.id) ?? job;
+    if (row.status === 'succeeded') return;
+
+    const localArrayBuffer = midiBuffer.buffer.slice(
+      midiBuffer.byteOffset,
+      midiBuffer.byteOffset + midiBuffer.byteLength
+    ) as ArrayBuffer;
+
+    let parsed: any;
+    try {
+      parsed = parseMIDIFile(localArrayBuffer, job.source_name || 'Transcription');
+    } catch (_err) {
+      localFailJobRow(job.id, 'We were unable to process the notes in this audio.');
+      return;
+    }
+
+    if (!parsed.notes || parsed.notes.length === 0) {
+      localFailJobRow(job.id, 'No notes could be found in this audio.');
+      return;
+    }
+
+    const midiDir = path.join(process.cwd(), 'local-test-data', 'midi');
+    await fs.promises.mkdir(midiDir, { recursive: true });
+    await fs.promises.writeFile(path.join(midiDir, `${job.id}.mid`), midiBuffer);
+    localMidiBuffers.set(job.id, midiBuffer);
+
+    row.status = 'succeeded';
+    row.note_count = parsed.notes.length;
+    row.tempo_bpm = parsed.bpm ? Math.round(parsed.bpm) : null;
+    row.completed_at = new Date().toISOString();
+    if (isLocalTrialTest() && Number(row.credits_reserved || 0) === 0) {
+      const st = localTrialState();
+      st.successes++;
+      if (st.reservations > 0) st.reservations--;
+    }
     return;
   }
 
@@ -416,14 +688,116 @@ export async function completeJob(
   }
 
   const creditsToFinalize = updatedRows[0].credits_reserved ?? job.credits_reserved;
-  const { error: finalizeError } = await supabase.rpc('finalize_job_credits', {
-    p_user_id: job.user_id,
-    p_job_id: job.id,
-    p_final: creditsToFinalize,
-  });
+  if (Number(creditsToFinalize || 0) > 0) {
+    const { error: finalizeError } = await supabase.rpc('finalize_job_credits', {
+      p_user_id: job.user_id,
+      p_job_id: job.id,
+      p_final: creditsToFinalize,
+    });
 
-  if (finalizeError) {
-    console.error(`[Jobs:Credits] finalize_job_credits failed for job ${job.id}`);
+    if (finalizeError) {
+      console.error(`[Jobs:Credits] finalize_job_credits failed for job ${job.id}`);
+    }
+  } else {
+    // Trial job: count exactly one successful transcription (idempotent via
+    // the succeeded-status guard above + reservation floor in the RPC).
+    const { error: trialError } = await supabase.rpc('complete_trial_transcription', {
+      p_user_id: job.user_id,
+    });
+    if (trialError) {
+      console.warn(`[Jobs:Trial] complete_trial_transcription failed for job ${job.id}:`, trialError.message);
+    }
+  }
+}
+
+/**
+ * Sends the ~24h-before-trial-end reminder email exactly once per trial.
+ * Idempotency: atomically claims the row by setting trial_reminder_sent_at
+ * (conditional update), sends, and releases the claim only if sending failed
+ * (so the next sweep retries). No-op in local mode / without Supabase.
+ */
+export async function sendTrialReminders(): Promise<void> {
+  if (isLocalTestMode()) return;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return;
+
+  const now = new Date();
+  const windowEnd = new Date(now.getTime() + 24 * 3600 * 1000 + 10 * 60 * 1000); // sweep runs every 10 min
+
+  const { data: rows, error } = await supabase
+    .from('billing_customers')
+    .select('user_id, tier, trial_plan_tier, trial_ends_at')
+    .eq('status', 'trialing')
+    .is('trial_reminder_sent_at', null)
+    .gt('trial_ends_at', now.toISOString())
+    .lte('trial_ends_at', windowEnd.toISOString());
+
+  if (error) {
+    if (!/trial_ends_at|trial_reminder/i.test(error.message || '')) {
+      console.warn('[Jobs:TrialReminder] query failed:', error.message);
+    }
+    return;
+  }
+  if (!rows || rows.length === 0) return;
+
+  for (const row of rows as any[]) {
+    // Claim atomically: only the sweep that flips null -> timestamp sends.
+    const { data: claimed, error: claimError } = await supabase
+      .from('billing_customers')
+      .update({ trial_reminder_sent_at: now.toISOString() })
+      .eq('user_id', row.user_id)
+      .is('trial_reminder_sent_at', null)
+      .select('user_id');
+
+    if (claimError || !claimed || claimed.length === 0) continue;
+
+    try {
+      const { data: userData } = await supabase.auth.admin.getUserById(row.user_id);
+      const email = userData?.user?.email;
+      if (!email) continue;
+
+      const planTier = row.trial_plan_tier || row.tier || null;
+      let amountLabel = 'your plan price';
+      let planName: string | null = planTier;
+      if (planTier) {
+        const { data: plan } = await supabase
+          .from('billing_plans')
+          .select('name, price_cents')
+          .ilike('tier', planTier)
+          .maybeSingle();
+        if (plan) {
+          planName = (plan as any).name || planTier;
+          if (typeof (plan as any).price_cents === 'number') {
+            amountLabel = `$${((plan as any).price_cents / 100).toFixed(2)}/month`;
+          }
+        }
+      }
+
+      const billingDateLabel = new Date(row.trial_ends_at).toLocaleDateString(undefined, {
+        month: 'long', day: 'numeric', year: 'numeric',
+      });
+
+      const res = await sendTrialEndingEmail(email, { planName, amountLabel, billingDateLabel });
+      if (!res.sent && !res.skipped) {
+        // Send failed: release claim so a later sweep retries.
+        await supabase
+          .from('billing_customers')
+          .update({ trial_reminder_sent_at: null })
+          .eq('user_id', row.user_id);
+        console.warn(`[Jobs:TrialReminder] send failed for user ${row.user_id}:`, res.error || res.reason);
+      } else {
+        console.log(`[Jobs:TrialReminder] reminder sent/claimed for user ${row.user_id} (skipped=${!!res.skipped})`);
+      }
+    } catch (err: any) {
+      console.warn(`[Jobs:TrialReminder] failed for user ${row.user_id}:`, err?.message);
+      try {
+        await supabase
+          .from('billing_customers')
+          .update({ trial_reminder_sent_at: null })
+          .eq('user_id', row.user_id);
+      } catch (_) {}
+    }
   }
 }
 
@@ -431,6 +805,8 @@ export async function completeJob(
  * Finds jobs in created/uploading/processing older than 30 minutes and fails + refunds each.
  */
 export async function sweepStaleJobs(): Promise<void> {
+  if (isLocalTestMode()) return;
+
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
 

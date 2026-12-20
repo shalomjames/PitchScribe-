@@ -38,6 +38,12 @@ export interface SubmitAudioOptions {
   trimEnd?: number;
   onStatusMessage?: (message: string) => void;
   signal?: AbortSignal;
+  /**
+   * Transcription provider override ('mirelo' | 'dettato').
+   * Sent as the `x-transcription-provider` header; the server honours it
+   * only when ALLOW_PROVIDER_OVERRIDE=true (staging). No credentials involved.
+   */
+  provider?: 'mirelo' | 'dettato';
 }
 
 /**
@@ -144,7 +150,10 @@ export async function submitAudioToMirelo(
       trimStart: typeof options?.trimStart === 'number' && options.trimStart >= 0 ? options.trimStart : undefined,
       trimEnd: typeof options?.trimEnd === 'number' && options.trimEnd > 0 ? options.trimEnd : undefined,
     });
-    submitHeaders = { 'Content-Type': 'application/json' };
+    submitHeaders = {
+      'Content-Type': 'application/json',
+      ...(options?.provider ? { 'x-transcription-provider': options.provider } : {}),
+    };
   } else {
     // -------------------------------------------------------------
     // Small files (<= 20MB): Send file directly to server via multipart/form-data
@@ -161,7 +170,8 @@ export async function submitAudioToMirelo(
     }
 
     submitBody = formData;
-    submitHeaders = undefined; // Browser automatically populates multipart/form-data boundary
+    // Browser automatically populates multipart/form-data boundary (no explicit Content-Type)
+    submitHeaders = options?.provider ? { 'x-transcription-provider': options.provider } : undefined;
   }
 
   const maxSubmitAttempts = 5;
@@ -194,6 +204,12 @@ export async function submitAudioToMirelo(
       }
 
       if (!res.ok || !data.success) {
+        if (res.status === 402 && (data?.code === 'trial_exhausted' || data?.code === 'trial_expired')) {
+          // Trial used up / expired: route into the existing upgrade prompt flow.
+          const err: any = new Error(data.error || "You've used your free trial transcriptions. Upgrade to keep transcribing.");
+          err.code = 'insufficient_credits';
+          throw err;
+        }
         if (res.status === 402 && data?.code === 'insufficient_credits') {
           const err: any = new Error(data.error || "You don't have enough credits for this song.");
           err.code = 'insufficient_credits';

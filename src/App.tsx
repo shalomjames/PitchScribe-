@@ -90,7 +90,7 @@ import {
 } from './utils/audioWavGenerator';
 import { createMIDIFileBuffer } from './utils/midiEncoder';
 import type { Session } from '@supabase/supabase-js';
-import { supabase } from './lib/supabase';
+import { supabase, isLocalTestMode } from './lib/supabase';
 import type { LegalDocSlug } from './components/LegalScreen';
 import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
@@ -705,10 +705,29 @@ export default function App() {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
 
   // Authentication State
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSession] = useState<Session | null>(() =>
+    isLocalTestMode
+      ? ({
+          access_token: 'local-test-token',
+          token_type: 'bearer',
+          user: {
+            id: 'local-test-user',
+            email: 'local@test.invalid',
+            created_at: '2020-01-01T00:00:00.000Z',
+            user_metadata: {},
+            app_metadata: {},
+            aud: 'authenticated',
+          },
+        } as unknown as Session)
+      : null
+  );
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   useEffect(() => {
+    if (isLocalTestMode) {
+      setIsAuthLoading(false);
+      return;
+    }
     let isMounted = true;
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (isMounted) {
@@ -802,6 +821,15 @@ export default function App() {
 
   // Mirelo Audio-to-MIDI Pro Server Transcription States
   const [serverConfig, setServerConfig] = useState<ServerConfigResponse | null>(null);
+  // Transcription engine selector (staging testing): honoured by the server
+  // only when ALLOW_PROVIDER_OVERRIDE=true; defaults to the server's provider.
+  const [transcriptionProvider, setTranscriptionProvider] = useState<'mirelo' | 'dettato'>(
+    () => (localStorage.getItem('ps_transcription_provider') === 'dettato' ? 'dettato' : 'mirelo')
+  );
+  const handleTranscriptionProviderChange = (provider: 'mirelo' | 'dettato') => {
+    setTranscriptionProvider(provider);
+    localStorage.setItem('ps_transcription_provider', provider);
+  };
   const [isCheckingConfig, setIsCheckingConfig] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [transcribeFile, setTranscribeFile] = useState<{ file: File; name: string; size: string; durationSec: number | null; audioUrl?: string; isVideo?: boolean } | null>(null);
@@ -832,11 +860,12 @@ export default function App() {
   const [transcribeNotice, setTranscribeNotice] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const transcribeAbortControllerRef = useRef<AbortController | null>(null);
-  const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean }>({
+  const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean; trialRemaining?: number | null; trialEndsAt?: string | null }>({
     maxClipSeconds: 60,
     tier: 'free',
     hasActivePlan: false,
   });
+  const [limitsResolved, setLimitsResolved] = useState(false);
   const [isTrimmingActive, setIsTrimmingActive] = useState(false);
   const [trimStartStr, setTrimStartStr] = useState('0:00');
   const [trimEndStr, setTrimEndStr] = useState('1:00');
@@ -912,6 +941,7 @@ export default function App() {
     songs.length === 0 &&
     libraryItems.length === 0 &&
     !isPricingOpen &&
+    !userClipLimits.hasActivePlan &&
     session.user.user_metadata?.onboarding_done !== true &&
     (typeof window !== 'undefined' && localStorage.getItem(`aura_onboarding_done_${session.user.id}`) !== '1')
   );
@@ -4261,6 +4291,13 @@ export default function App() {
   const fetchCreditBalanceRef = useRef<() => Promise<number | null> | void>(() => {});
 
   const fetchCreditBalance = useCallback(async (): Promise<number | null> => {
+    if (isLocalTestMode) {
+      // No credit ledger in local preview mode: null balance = "not gated"
+      // (the transcribe handler only blocks on a non-null insufficient balance).
+      setCreditBalance(null);
+      setIsCreditBalanceLoading(false);
+      return null;
+    }
     if (!session?.user?.id) {
       setCreditBalance(null);
       setIsCreditBalanceLoading(false);
@@ -4368,10 +4405,14 @@ export default function App() {
             maxClipSeconds: data.maxClipSeconds,
             tier: data.tier || (hasActivePlan ? 'starter' : 'free'),
             hasActivePlan,
+            trialRemaining: typeof data.trial?.remaining === 'number' ? data.trial.remaining : null,
+            trialEndsAt: data.trial?.endsAt || null,
           });
         }
       }
-    } catch (_) {}
+    } catch (_) {} finally {
+      setLimitsResolved(true);
+    }
   }, [session?.user]);
 
   useEffect(() => { fetchUserLimitsRef.current = fetchUserLimits; }, [fetchUserLimits]);
@@ -4411,6 +4452,9 @@ export default function App() {
     checkMireloServerConfig()
       .then(cfg => {
         setServerConfig(cfg);
+        if (cfg.defaultProvider && !localStorage.getItem('ps_transcription_provider')) {
+          setTranscriptionProvider(cfg.defaultProvider === 'dettato' ? 'dettato' : 'mirelo');
+        }
         setIsCheckingConfig(false);
         if (cfg.hasApiKey) {
           addDiagnosticLog('success', 'Mirelo backend ready. MIRELO_API_KEY detected securely in server environment.');
@@ -4702,6 +4746,7 @@ export default function App() {
     const trimOptions = {
       ...(needsTrim ? { trimStart: trimStartSec, trimEnd: trimEndSec } : {}),
       signal: abortController.signal,
+      provider: transcriptionProvider,
     };
 
     if (isVideo) {
@@ -5020,6 +5065,18 @@ export default function App() {
           />
         )}
       </Suspense>
+    );
+  }
+
+  // Hold the loading screen until library + plan/trial status have resolved,
+  // so newly registered users never see the homepage flash before onboarding,
+  // and returning/paid users go straight to the homepage afterwards.
+  // (Skipped in local preview mode, where there is no account library.)
+  if (!isLocalTestMode && (!hasLoadedLibrary || !limitsResolved)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#09090b]">
+        <div className="w-6 h-6 border-2 border-[#c5a059] border-t-transparent rounded-full animate-spin" />
+      </div>
     );
   }
 
@@ -7635,6 +7692,27 @@ export default function App() {
                       </div>
                     )}
                     
+                    {serverConfig?.allowProviderOverride && (
+                      <div className="flex items-center justify-center gap-2 mt-3">
+                        <span className="text-[11px] text-[#a8a398] font-sans">Transcription engine:</span>
+                        {(['mirelo', 'dettato'] as const).map((providerOption) => (
+                          <button
+                            key={providerOption}
+                            type="button"
+                            onClick={() => handleTranscriptionProviderChange(providerOption)}
+                            disabled={isTranscribing || isProcessingTrim}
+                            className={`px-3 py-1.5 text-[11px] font-sans font-medium rounded-md border transition-colors min-h-[36px] cursor-pointer disabled:opacity-50 ${
+                              transcriptionProvider === providerOption
+                                ? 'bg-[#c5a059] text-[#09090b] border-[#c5a059]'
+                                : 'bg-[#141418] text-[#a8a398] border-white/[0.12] hover:border-[#c5a059]/50'
+                            }`}
+                          >
+                            {providerOption === 'mirelo' ? 'Mirelo' : 'Dettato (test)'}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     {(() => {
                       const startSec = parseMSSToSeconds(trimStartStr) ?? 0;
                       const rawEnd = parseMSSToSeconds(trimEndStr);
@@ -8590,6 +8668,15 @@ export default function App() {
             isOpen={showOnboarding}
             onClose={() => setOnboardingDismissed(true)}
             user={session?.user}
+            onStartTrial={() => {
+              setOnboardingDismissed(true);
+              openPricing('onboarding_trial');
+            }}
+            trialPriceLabel={
+              billingPlans && billingPlans.length > 0
+                ? `$${(Math.min(...billingPlans.map((pl) => pl.price_cents)) / 100).toFixed(2)}/month`
+                : undefined
+            }
           />
         </Suspense>
       )}

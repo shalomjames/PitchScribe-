@@ -1,4 +1,4 @@
-import { supabase } from './supabase';
+import { supabase, isLocalTestMode } from './supabase';
 import { apiUrl, API_URL } from '../config';
 
 export { API_URL, apiUrl };
@@ -9,12 +9,14 @@ export async function authFetch(
 ): Promise<Response> {
   const { data: { session } } = await supabase.auth.getSession();
 
-  if (!session || !session.access_token) {
+  const headers = new Headers(init?.headers);
+  if (session?.access_token) {
+    headers.set('Authorization', `Bearer ${session.access_token}`);
+  } else if (!isLocalTestMode) {
+    // Local preview mode: backend accepts unauthenticated local-test requests
+    // (server-side LOCAL_TEST_MODE, dev only). Production always requires a token.
     throw new Error('Please log in again.');
   }
-
-  const headers = new Headers(init?.headers);
-  headers.set('Authorization', `Bearer ${session.access_token}`);
 
   const resolvedInput = typeof input === 'string' ? apiUrl(input) : input;
 

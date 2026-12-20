@@ -321,13 +321,18 @@ serve(async (req: Request) => {
       (action.startsWith("membership") && (data.status === "valid" || membershipStatusRaw === "valid")) ||
       action === "order.completed";
 
+    const hasTrialWindow = !!(
+      data.trial_ends_at || data.trial_end || data.membership?.trial_ends_at || data.membership?.trial_end
+    );
     const isTrialStart =
-      membershipStatusRaw === "trialing" ||
-      membershipStatusRaw.includes("trial") ||
-      data.trialing === true ||
-      data.is_trial === true ||
-      metadata.trial === true ||
-      metadata.is_trial === true;
+      !["active", "valid"].includes(membershipStatusRaw) &&
+      (membershipStatusRaw === "trialing" ||
+        membershipStatusRaw.includes("trial") ||
+        data.trialing === true ||
+        data.is_trial === true ||
+        metadata.trial === true ||
+        metadata.is_trial === true ||
+        hasTrialWindow);
 
     if (isValidOrPaymentSuccess) {
       if (!userId) {

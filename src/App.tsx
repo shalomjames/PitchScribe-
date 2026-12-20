@@ -120,7 +120,7 @@ const AuthScreen = React.lazy(() => import('./components/AuthScreen').then(m => 
 const ResetPasswordScreen = React.lazy(() => import('./components/ResetPasswordScreen').then(m => ({ default: m.ResetPasswordScreen })));
 const LandingPage = React.lazy(() => import('./components/LandingPage'));
 const PricingScreen = React.lazy(() => import('./components/PricingScreen').then(m => ({ default: m.PricingScreen })));
-const OnboardingFlow = React.lazy(() => import('./components/OnboardingFlow').then(m => ({ default: m.OnboardingFlow })));
+import { OnboardingFlow } from './components/OnboardingFlow';
 const ManagePlanScreen = React.lazy(() => import('./components/ManagePlanScreen').then(m => ({ default: m.ManagePlanScreen })));
 const LegalScreen = React.lazy(() => import('./components/LegalScreen').then(m => ({ default: m.LegalScreen })));
 
@@ -865,7 +865,11 @@ export default function App() {
     tier: 'free',
     hasActivePlan: false,
   });
-  const [limitsResolved, setLimitsResolved] = useState(false);
+  const [limitsResolvedUserId, setLimitsResolvedUserId] = useState<string | null>(null);
+  // Active card-backed trial (server-set tier from /api/me/limits): transcription
+  // is authorized by the trial entitlement, NOT by the paid credit balance
+  // (which is legitimately 0 for trial users). All credit gates skip trial users.
+  const isTrialUser = userClipLimits.tier === 'trial';
   const [isTrimmingActive, setIsTrimmingActive] = useState(false);
   const [trimStartStr, setTrimStartStr] = useState('0:00');
   const [trimEndStr, setTrimEndStr] = useState('1:00');
@@ -880,7 +884,7 @@ export default function App() {
   // "Your MIDIs" Library State
   const [libraryItems, setLibraryItems] = useState<LibraryMidiItem[]>([]);
   const [isLibraryLoading, setIsLibraryLoading] = useState(false);
-  const [hasLoadedLibrary, setHasLoadedLibrary] = useState(false);
+  const [loadedLibraryUserId, setLoadedLibraryUserId] = useState<string | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [workingJobId, setWorkingJobId] = useState<string | null>(null);
   const [workingAction, setWorkingAction] = useState<'open' | 'download' | 'delete' | null>(null);
@@ -933,7 +937,7 @@ export default function App() {
   const showOnboarding = Boolean(
     session?.user &&
     !onboardingDismissed &&
-    hasLoadedLibrary &&
+    loadedLibraryUserId === session.user.id &&
     !isLibraryLoading &&
     !isTranscribing &&
     !transcribeProgress &&
@@ -1349,7 +1353,7 @@ export default function App() {
 
   const maybeShowFinishedCreditsPrompt = useCallback(async () => {
     const bal = await fetchCreditBalanceRef.current();
-    if (bal === 0 && canAutoShowCreditsPrompt('finished')) {
+    if (!isTrialUser && bal === 0 && canAutoShowCreditsPrompt('finished')) {
       setTimeout(() => {
         if (canAutoShowCreditsPrompt('finished')) {
           markCreditsPromptShown('finished');
@@ -1357,7 +1361,7 @@ export default function App() {
         }
       }, 2000);
     }
-  }, []);
+  }, [isTrialUser]);
 
   useEffect(() => {
     if (creditsPrompt) void ensureBillingPlans();
@@ -1365,6 +1369,7 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab !== 'transcriber' || isCreditBalanceLoading) return;
+    if (isTrialUser) return;
     if (creditBalance === 0 && canAutoShowCreditsPrompt('tab')) {
       markCreditsPromptShown('tab');
       setShowTabCreditsCard(true);
@@ -3633,7 +3638,7 @@ export default function App() {
     e.stopPropagation();
     setDragActive(false);
 
-    if (creditBalance === 0) {
+    if (!isTrialUser && creditBalance === 0) {
       showCreditsPrompt({ kind: 'out' });
       return;
     }
@@ -3880,7 +3885,7 @@ export default function App() {
     if (!session?.user?.id) {
       setLibraryItems([]);
       setIsLibraryLoading(false);
-      setHasLoadedLibrary(false);
+      setLoadedLibraryUserId(null);
       setOnboardingDismissed(false);
       setLibraryError(null);
       return;
@@ -4022,7 +4027,7 @@ export default function App() {
       setLibraryError("We couldn't load your MIDIs.");
     } finally {
       setIsLibraryLoading(false);
-      setHasLoadedLibrary(true);
+      setLoadedLibraryUserId(session.user.id);
     }
   }, [session?.user?.id]);
 
@@ -4411,7 +4416,7 @@ export default function App() {
         }
       }
     } catch (_) {} finally {
-      setLimitsResolved(true);
+      setLimitsResolvedUserId(session?.user?.id ?? null);
     }
   }, [session?.user]);
 
@@ -4719,8 +4724,10 @@ export default function App() {
     }
 
     // Credits check first before any decoding, trimming, or server calls
+    // (trial users are authorized by their trial entitlement, not credits —
+    // the server reserves/counts trial slots atomically in startJob/completeJob)
     const estimatedCredits = Math.ceil(selectedDuration * 2.0);
-    if (creditBalance !== null && estimatedCredits > creditBalance) {
+    if (!isTrialUser && creditBalance !== null && estimatedCredits > creditBalance) {
       setTranscribeProgress(null);
       showCreditsPrompt({ kind: 'out' });
       return;
@@ -5072,7 +5079,7 @@ export default function App() {
   // so newly registered users never see the homepage flash before onboarding,
   // and returning/paid users go straight to the homepage afterwards.
   // (Skipped in local preview mode, where there is no account library.)
-  if (!isLocalTestMode && (!hasLoadedLibrary || !limitsResolved)) {
+  if (!isLocalTestMode && (loadedLibraryUserId !== session.user.id || limitsResolvedUserId !== session.user.id)) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#09090b]">
         <div className="w-6 h-6 border-2 border-[#c5a059] border-t-transparent rounded-full animate-spin" />
@@ -5182,7 +5189,7 @@ export default function App() {
               onClick={() => openPricing('header_pill')}
               className="min-h-[36px] px-2.5 rounded-full border border-white/[0.08] bg-[#16161a] text-[11px] font-sans text-[#d8ba7f] hover:text-[#f5e3b3] hover:border-[#c5a059]/40 transition-colors cursor-pointer whitespace-nowrap"
             >
-              {creditBalance.toLocaleString()} credits
+              {isTrialUser ? `${userClipLimits.trialRemaining ?? 7} trial left` : `${creditBalance.toLocaleString()} credits`}
             </button>
           )}
           {/* Hamburger / Menu toggle on the right */}
@@ -5222,7 +5229,11 @@ export default function App() {
                 <p className="text-[10px] uppercase tracking-wider text-[#686359]">Signed in as</p>
                 <p className="text-sm text-[#f5f2ec] truncate">{session?.user?.email ?? ''}</p>
                 <p className="mt-1 text-xs text-[#c5a059]">
-                  {isCreditBalanceLoading || creditBalance === null ? 'Loading credits...' : `${creditBalance.toLocaleString()} credits`}
+                  {isTrialUser
+                    ? `${userClipLimits.trialRemaining ?? 7} of 7 trial transcriptions remaining`
+                    : isCreditBalanceLoading || creditBalance === null
+                      ? 'Loading credits...'
+                      : `${creditBalance.toLocaleString()} credits`}
                 </p>
               </div>
               <button onClick={() => setIsMenuOpen(false)} aria-label="Close menu" className="shrink-0 w-11 h-11 flex items-center justify-center rounded-md border border-white/[0.08] text-[#c9c4b9] hover:text-[#f5f2ec] cursor-pointer">
@@ -7487,7 +7498,7 @@ export default function App() {
                 </button>
               </div>
               
-              {showTabCreditsCard && creditBalance === 0 && (
+              {showTabCreditsCard && !isTrialUser && creditBalance === 0 && (
                 <div className="relative rounded-xl border border-[#c5a059]/40 bg-[#171510] p-4 flex flex-col gap-2">
                   <button
                     type="button"
@@ -7654,11 +7665,13 @@ export default function App() {
                               <div className="flex items-center justify-between text-[11px] text-[#a8a398]">
                                 <span>Estimated credits:</span>
                                 <span className="font-mono text-[#c5a059] font-medium">
-                                  {Math.ceil(selectedLen * 2.0)} credits
+                                  {isTrialUser ? 'Included in trial' : `${Math.ceil(selectedLen * 2.0)} credits`}
                                 </span>
                               </div>
-                              <div className={`text-[11px] text-right font-mono ${creditBalance !== null && Math.ceil(selectedLen * 2.0) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
-                                You have {creditBalance !== null ? creditBalance.toLocaleString() : 0} credits
+                              <div className={`text-[11px] text-right font-mono ${!isTrialUser && creditBalance !== null && Math.ceil(selectedLen * 2.0) > creditBalance ? 'text-[#e06c75] font-medium' : 'text-[#787369]'}`}>
+                                {isTrialUser
+                                  ? `Trial: ${userClipLimits.trialRemaining ?? 7} of 7 trial transcriptions remaining`
+                                  : `You have ${creditBalance !== null ? creditBalance.toLocaleString() : 0} credits`}
                               </div>
 
                               {isOver && (
@@ -7780,7 +7793,7 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 mt-3 w-full sm:w-auto">
                       <button
                         onClick={() => {
-                          if (creditBalance === 0) { showCreditsPrompt({ kind: 'out' }); return; }
+                          if (!isTrialUser && creditBalance === 0) { showCreditsPrompt({ kind: 'out' }); return; }
                           const fileInput = document.createElement('input');
                           fileInput.type = 'file';
                           fileInput.accept = 'audio/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.webm,.mp4,.mov,.m4v';
@@ -7791,7 +7804,7 @@ export default function App() {
                         className="w-full sm:w-auto px-5 py-2.5 text-xs font-sans font-medium rounded-md border border-white/[0.12] bg-[#141417] text-[#f5f2ec] hover:border-[#c5a059]/50 hover:bg-[#1a1a20] transition-all cursor-pointer min-h-[44px] flex items-center justify-center gap-2"
                       >
                         <Upload className="w-4 h-4 text-[#c5a059]" />
-                        <span>{creditBalance === 0 ? 'Get credits' : 'Select File'}</span>
+                        <span>{!isTrialUser && creditBalance === 0 ? 'Get credits' : 'Select File'}</span>
                       </button>
 
                       {isDebugMode && (

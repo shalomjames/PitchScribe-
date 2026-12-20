@@ -148,6 +148,22 @@ async function main() {
   const creditsAfterPay = db.credit_ledger.filter((r: any) => r.user_id === 'user-2' && r.delta === 1000).length;
   check('payment.succeeded awards credits once', creditsAfterPay === 1, { creditsAfterPay });
 
+  // 7b) Trial detection via nested membership status + trial_ends_at on membership.activated
+  const r7 = await processWhopWebhook(
+    {
+      action: 'membership.activated',
+      data: {
+        member_id: 'mem_33',
+        membership: { status: 'trialing', trial_ends_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString() },
+        metadata: { user_id: 'user-3333333', tier: 'plus' },
+      },
+    },
+    client, 'evt-trial-3'
+  );
+  const row7 = db.billing_customers.find((r: any) => r.user_id === 'user-3333333');
+  check('nested trialing status detected as trial', r7.body.status === 'trialing' && row7?.status === 'trialing', r7.body);
+  check('no credits for nested-status trial', db.credit_ledger.filter((r: any) => r.user_id === 'user-3333333').length === 0);
+
   // 8) Signature verification (Standard Webhooks / Whop scheme)
   // Fake test vector secret only (not a real credential).
   const secret = 'ws_testsecret0123456789abcdef0123';

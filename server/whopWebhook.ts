@@ -288,13 +288,18 @@ export async function processWhopWebhook(
 
   // Card-backed free trial activation: membership starts in `trialing` state
   // (Whop variant trial_period_days configured in Whop; $0 charged today).
+  const hasTrialWindow = !!(
+    data.trial_ends_at || data.trial_end || data.membership?.trial_ends_at || data.membership?.trial_end
+  );
   const isTrialStart =
-    membershipStatusRaw === 'trialing' ||
-    membershipStatusRaw.includes('trial') ||
-    data.trialing === true ||
-    data.is_trial === true ||
-    metadata.trial === true ||
-    metadata.is_trial === true;
+    !['active', 'valid'].includes(membershipStatusRaw) &&
+    (membershipStatusRaw === 'trialing' ||
+      membershipStatusRaw.includes('trial') ||
+      data.trialing === true ||
+      data.is_trial === true ||
+      metadata.trial === true ||
+      metadata.is_trial === true ||
+      hasTrialWindow);
 
   if (isValidOrPaymentSuccess) {
     if (!userId) {

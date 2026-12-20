@@ -204,6 +204,12 @@ export async function submitAudioToMirelo(
       }
 
       if (!res.ok || !data.success) {
+        if (res.status === 402 && (data?.code === 'trial_exhausted' || data?.code === 'trial_expired')) {
+          // Trial used up / expired: route into the existing upgrade prompt flow.
+          const err: any = new Error(data.error || "You've used your free trial transcriptions. Upgrade to keep transcribing.");
+          err.code = 'insufficient_credits';
+          throw err;
+        }
         if (res.status === 402 && data?.code === 'insufficient_credits') {
           const err: any = new Error(data.error || "You don't have enough credits for this song.");
           err.code = 'insufficient_credits';

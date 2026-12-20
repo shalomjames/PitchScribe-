@@ -860,11 +860,12 @@ export default function App() {
   const [transcribeNotice, setTranscribeNotice] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const transcribeAbortControllerRef = useRef<AbortController | null>(null);
-  const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean }>({
+  const [userClipLimits, setUserClipLimits] = useState<{ maxClipSeconds: number; tier: string; hasActivePlan?: boolean; trialRemaining?: number | null; trialEndsAt?: string | null }>({
     maxClipSeconds: 60,
     tier: 'free',
     hasActivePlan: false,
   });
+  const [limitsResolved, setLimitsResolved] = useState(false);
   const [isTrimmingActive, setIsTrimmingActive] = useState(false);
   const [trimStartStr, setTrimStartStr] = useState('0:00');
   const [trimEndStr, setTrimEndStr] = useState('1:00');
@@ -940,6 +941,7 @@ export default function App() {
     songs.length === 0 &&
     libraryItems.length === 0 &&
     !isPricingOpen &&
+    !userClipLimits.hasActivePlan &&
     session.user.user_metadata?.onboarding_done !== true &&
     (typeof window !== 'undefined' && localStorage.getItem(`aura_onboarding_done_${session.user.id}`) !== '1')
   );
@@ -4403,10 +4405,14 @@ export default function App() {
             maxClipSeconds: data.maxClipSeconds,
             tier: data.tier || (hasActivePlan ? 'starter' : 'free'),
             hasActivePlan,
+            trialRemaining: typeof data.trial?.remaining === 'number' ? data.trial.remaining : null,
+            trialEndsAt: data.trial?.endsAt || null,
           });
         }
       }
-    } catch (_) {}
+    } catch (_) {} finally {
+      setLimitsResolved(true);
+    }
   }, [session?.user]);
 
   useEffect(() => { fetchUserLimitsRef.current = fetchUserLimits; }, [fetchUserLimits]);
@@ -5059,6 +5065,18 @@ export default function App() {
           />
         )}
       </Suspense>
+    );
+  }
+
+  // Hold the loading screen until library + plan/trial status have resolved,
+  // so newly registered users never see the homepage flash before onboarding,
+  // and returning/paid users go straight to the homepage afterwards.
+  // (Skipped in local preview mode, where there is no account library.)
+  if (!isLocalTestMode && (!hasLoadedLibrary || !limitsResolved)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#09090b]">
+        <div className="w-6 h-6 border-2 border-[#c5a059] border-t-transparent rounded-full animate-spin" />
+      </div>
     );
   }
 
@@ -8650,6 +8668,15 @@ export default function App() {
             isOpen={showOnboarding}
             onClose={() => setOnboardingDismissed(true)}
             user={session?.user}
+            onStartTrial={() => {
+              setOnboardingDismissed(true);
+              openPricing('onboarding_trial');
+            }}
+            trialPriceLabel={
+              billingPlans && billingPlans.length > 0
+                ? `$${(Math.min(...billingPlans.map((pl) => pl.price_cents)) / 100).toFixed(2)}/month`
+                : undefined
+            }
           />
         </Suspense>
       )}

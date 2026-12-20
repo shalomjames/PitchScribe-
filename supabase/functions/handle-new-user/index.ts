@@ -8,8 +8,9 @@ const corsHeaders = {
 
 /**
  * Supabase Edge Function: handle-new-user
- * Listens for auth.users insert events or webhooks and automatically inserts a row
- * into public.credit_ledger with delta: 200 and reason: 'signup_trial'.
+ * Formerly granted 200 signup_trial credits. As of 2026-12-20 new users get
+ * the 3-day Whop trial entitlement instead; this handler is now a no-op
+ * acknowledgement (existing balances untouched). Kept for webhook compatibility.
  */
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
@@ -45,50 +46,12 @@ serve(async (req: Request) => {
       });
     }
 
-    console.log(`[handle-new-user] Processing signup trial credits for user: ${userId}`);
-
-    // Check if user already has a signup_trial ledger entry (idempotency check using count to avoid maybeSingle multi-row errors)
-    const { count, error: checkError } = await supabase
-      .from("credit_ledger")
-      .select("id", { count: "exact", head: true })
-      .eq("user_id", userId)
-      .eq("reason", "signup_trial");
-
-    if (checkError) {
-      console.error("[handle-new-user] Error checking existing ledger:", checkError.message);
-      return new Response(JSON.stringify({ error: checkError.message }), {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    if ((count ?? 0) > 0) {
-      console.log(`[handle-new-user] User ${userId} already has signup_trial credits (${count}). Skipping.`);
-      return new Response(JSON.stringify({ success: true, message: "Already credited" }), {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // Insert 200 credits into credit_ledger
-    const { error: insertError } = await supabase
-      .from("credit_ledger")
-      .insert({
-        user_id: userId,
-        delta: 200,
-        reason: "signup_trial",
-      });
-
-    if (insertError) {
-      console.error("[handle-new-user] Error inserting credit_ledger row:", insertError.message);
-      return new Response(JSON.stringify({ error: insertError.message }), {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    console.log(`[handle-new-user] Successfully credited 200 signup_trial credits to user ${userId}`);
-    return new Response(JSON.stringify({ success: true, credited: 200, userId }), {
+    // 2026-12-20: signup credit grant retired. New users receive the
+    // card-backed 3-day Whop trial entitlement instead (activated by the
+    // whop-webhook function on membership trial start). Existing balances
+    // in credit_ledger are intentionally untouched.
+    console.log(`[handle-new-user] New user ${userId}: no signup credits (trial entitlement model)`);
+    return new Response(JSON.stringify({ success: true, credited: 0, reason: "trial_entitlement", userId }), {
       status: 200,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

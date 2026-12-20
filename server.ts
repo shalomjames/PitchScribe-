@@ -40,6 +40,8 @@ import {
   completeJob,
   getOwnedJob,
   sweepStaleJobs,
+  getTrialStatus,
+  sendTrialReminders,
   getUserClipLimit,
   formatLimitDuration,
   rehostAndPersistSheetMusicAssets,
@@ -347,6 +349,7 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
 
   try {
     const limits = await getUserClipLimit(userId);
+    const trial = await getTrialStatus(userId).catch(() => null);
     res.json({
       success: true,
       maxClipSeconds: limits.maxClipSeconds,
@@ -354,6 +357,15 @@ app.get('/api/me/limits', requireUser, async (_req: Request, res: Response) => {
       tier: limits.tier,
       hasActivePlan: limits.hasActivePlan,
       has_active_plan: limits.hasActivePlan,
+      trial: trial
+        ? {
+            active: trial.active,
+            expired: trial.expired,
+            endsAt: trial.endsAt,
+            successes: trial.successes,
+            remaining: trial.remaining,
+          }
+        : null,
     });
   } catch (err: any) {
     console.error('[Server:Limits] Error loading user limits:', err?.message);
@@ -603,9 +615,11 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     const CLIP_TOLERANCE_SECONDS = 1.0;
     if (seconds > userLimits.maxClipSeconds + CLIP_TOLERANCE_SECONDS) {
       const formattedLimit = formatLimitDuration(userLimits.maxClipSeconds);
-      const errorMsg = !userLimits.hasActivePlan
-        ? 'Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.'
-        : `Your plan allows up to ${formattedLimit}. Trim your audio to continue.`;
+      const errorMsg = userLimits.tier === 'trial'
+        ? 'Trial transcriptions are limited to 60 seconds per song. Trim your audio to continue.'
+        : !userLimits.hasActivePlan
+          ? 'Free accounts are limited to 1-minute uploads. Upgrade to transcribe longer tracks.'
+          : `Your plan allows up to ${formattedLimit}. Trim your audio to continue.`;
       res.status(413).json({
         success: false,
         code: 'clip_too_long',
@@ -637,8 +651,24 @@ app.post('/api/transcribe/submit', requireUser, handleAudioUpload, async (req: R
     return;
   }
 
-  // 3. Verify sufficient credits
+  // 3. Verify sufficient credits / trial allowance
   if (!started.ok) {
+    if (started.reason === 'trial_exhausted') {
+      res.status(402).json({
+        success: false,
+        code: 'trial_exhausted',
+        error: "You've used all 7 of your free trial transcriptions. Upgrade to keep transcribing.",
+      });
+      return;
+    }
+    if (started.reason === 'trial_expired') {
+      res.status(402).json({
+        success: false,
+        code: 'trial_expired',
+        error: 'Your 3-day free trial has ended. Upgrade to keep transcribing.',
+      });
+      return;
+    }
     res.status(402).json({
       success: false,
       code: "insufficient_credits",
@@ -1817,17 +1847,27 @@ async function startServer() {
   app.listen(port, '0.0.0.0', () => {
     console.log(`Server running on ${port}`);
 
-    // Initial sweep for stale jobs
+    // Initial sweep for stale jobs + trial-ending reminders
     (async () => {
       try {
         await sweepStaleJobs();
       } catch (err: any) {
         console.error('[Server:Sweep] Initial sweep error:', err?.message);
       }
+      try {
+        await sendTrialReminders();
+      } catch (err: any) {
+        console.error('[Server:TrialReminder] Initial sweep error:', err?.message);
+      }
     })();
 
     // Sweep every 10 minutes
     const sweepInterval = setInterval(async () => {
+      try {
+        await sendTrialReminders();
+      } catch (err: any) {
+        console.error('[Server:TrialReminder] Sweep error:', err?.message);
+      }
       try {
         await sweepStaleJobs();
       } catch (err: any) {

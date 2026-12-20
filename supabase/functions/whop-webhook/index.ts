@@ -209,15 +209,60 @@ serve(async (req: Request) => {
       console.log(`[whop-webhook] Using user_id ${userId} from checkout metadata`);
     }
 
+    // --- Idempotency: duplicate deliveries must not re-apply state changes ---
+    const membershipStatusRaw = String(data.status || data.membership?.status || body.status || "").toLowerCase();
+    const dedupKey =
+      req.headers.get("webhook-id") ||
+      body.id ||
+      `${action}:${whopMemberId || email || ""}:${data.id || data.membership_id || data.membership?.id || data.payment?.id || ""}`;
+    if (dedupKey && dedupKey !== ":") {
+      try {
+        const { error: dedupError } = await supabase.from("whop_webhook_events").insert({
+          event_key: String(dedupKey).slice(0, 300),
+          user_id: userId,
+          action,
+        });
+        if (dedupError && (dedupError.code === "23505" || /duplicate|unique/i.test(dedupError.message || ""))) {
+          console.log(`[whop-webhook] Duplicate event ignored: ${dedupKey}`);
+          return new Response(JSON.stringify({ success: true, duplicate: true, action }), {
+            status: 200,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        if (dedupError) console.warn("[whop-webhook] dedup insert skipped:", dedupError.message);
+      } catch (dedupErr: any) {
+        console.warn("[whop-webhook] dedup check failed (continuing):", dedupErr?.message);
+      }
+    }
+
+    // Trial-ending-soon notices are informational; the app server's reminder
+    // sweep (jobs.sendTrialReminders) owns the actual email send.
+    if (action.includes("trial") && (action.includes("ending") || action.includes("will_end") || action.includes("ending_soon"))) {
+      return new Response(JSON.stringify({ success: true, action, trial_ending_soon: true }), {
+        status: 200,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     // Handle successful purchase / membership validation events
     const isValidOrPaymentSuccess =
       action === "membership.went_valid" ||
       action === "membership_went_valid" ||
+      action === "membership.activated" ||
+      action === "membership_activated" ||
       action === "payment.succeeded" ||
       action === "payment_succeeded" ||
       action === "membership.valid" ||
-      (action.startsWith("membership") && data.status === "valid") ||
+      (action.startsWith("membership") && (data.status === "valid" || membershipStatusRaw === "valid")) ||
       action === "order.completed";
+
+    const isTrialStart =
+      membershipStatusRaw === "trialing" ||
+      membershipStatusRaw.includes("trial") ||
+      data.trialing === true ||
+      data.is_trial === true ||
+      metadata.trial === true ||
+      metadata.is_trial === true;
 
     if (isValidOrPaymentSuccess) {
       if (!userId) {
@@ -239,6 +284,59 @@ serve(async (req: Request) => {
       }
 
       const tier = await resolveTier(supabase, rawTier, planId);
+
+      // Trial activation: entitlement only — no paid tier activation, no credits.
+      if (isTrialStart) {
+        const { data: existing } = await supabase
+          .from("billing_customers")
+          .select("status, trial_started_at, trial_ends_at")
+          .eq("user_id", userId)
+          .maybeSingle();
+        const alreadyTrialing =
+          existing &&
+          String(existing.status || "").toLowerCase() === "trialing" &&
+          existing.trial_ends_at;
+        const nowIso = new Date().toISOString();
+        const trialPayload: Record<string, any> = {
+          user_id: userId,
+          whop_member_id: whopMemberId || null,
+          tier,
+          status: "trialing",
+          trial_started_at: alreadyTrialing ? existing.trial_started_at : nowIso,
+          trial_ends_at: alreadyTrialing
+            ? existing.trial_ends_at
+            : new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+          trial_plan_tier: tier,
+        };
+        if (!alreadyTrialing) {
+          trialPayload.trial_success_count = 0;
+          trialPayload.trial_reserved_count = 0;
+          trialPayload.trial_reminder_sent_at = null;
+        }
+        const { error: trialErr } = await supabase
+          .from("billing_customers")
+          .upsert(trialPayload, { onConflict: "user_id" });
+        if (trialErr) {
+          console.error("[whop-webhook] Trial upsert failed:", trialErr.message);
+          const { error: fbErr } = await supabase
+            .from("billing_customers")
+            .upsert(
+              { user_id: userId, whop_member_id: whopMemberId || null, tier, status: "trialing" },
+              { onConflict: "user_id" }
+            );
+          if (fbErr) {
+            return new Response(JSON.stringify({ success: false, error: "Failed to record trial" }), {
+              status: 500,
+              headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+        }
+        console.log(`[whop-webhook] Trial activated for user ${userId} (tier=${tier}, ends=${trialPayload.trial_ends_at})`);
+        return new Response(
+          JSON.stringify({ success: true, action, userId, tier, whopMemberId, status: "trialing", trialEndsAt: trialPayload.trial_ends_at }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
 
       console.log(
         `[whop-webhook] Upserting billing_customers for user_id=${userId}, whop_member_id=${whopMemberId}, tier=${tier}, status=active`

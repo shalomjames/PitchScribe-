@@ -97,7 +97,8 @@ async function resolveTier(
  */
 export async function processWhopWebhook(
   body: any,
-  customSupabase?: SupabaseClient | null
+  customSupabase?: SupabaseClient | null,
+  eventKeyHint?: string | null
 ): Promise<{ status: number; body: any }> {
   const supabase = customSupabase ?? getSupabaseAdmin();
   if (!supabase) {
@@ -193,15 +194,65 @@ export async function processWhopWebhook(
     console.log(`[Whop:Webhook] Using user_id ${userId} from checkout metadata`);
   }
 
+  // --- Idempotency: duplicate deliveries must not re-apply state changes ---
+  // (e.g. re-awarding monthly credits or re-initializing a trial window).
+  const membershipStatusRaw = String(
+    data.status || data.membership?.status || payload.status || ''
+  ).toLowerCase();
+  const dedupKey =
+    eventKeyHint ||
+    payload.id ||
+    `${action}:${whopMemberId || email || ''}:${data.id || data.membership_id || data.membership?.id || data.payment?.id || ''}`;
+  if (dedupKey && dedupKey !== ':') {
+    try {
+      const { error: dedupError } = await supabase.from('whop_webhook_events').insert({
+        event_key: String(dedupKey).slice(0, 300),
+        user_id: userId,
+        action,
+      });
+      if (dedupError) {
+        if ((dedupError as any).code === '23505' || /duplicate|unique/i.test(dedupError.message || '')) {
+          console.log(`[Whop:Webhook] Duplicate event ignored: ${dedupKey}`);
+          return { status: 200, body: { success: true, duplicate: true, action } };
+        }
+        // Table missing (pre-migration) or transient: log and continue without dedup.
+        console.warn('[Whop:Webhook] dedup insert skipped:', dedupError.message);
+      }
+    } catch (dedupErr: any) {
+      console.warn('[Whop:Webhook] dedup check failed (continuing):', dedupErr?.message);
+    }
+  }
+
+  // Trial-ending-soon notifications are informational here: the periodic
+  // reminder sweep (jobs.sendTrialReminders) owns the actual email send.
+  const isTrialEndingSoon =
+    action.includes('trial') && (action.includes('ending') || action.includes('will_end') || action.includes('ending_soon'));
+  if (isTrialEndingSoon) {
+    console.log(`[Whop:Webhook] Trial ending soon notice for user ${userId || 'unknown'} (reminder sweep will email ~24h before end)`);
+    return { status: 200, body: { success: true, action, trial_ending_soon: true } };
+  }
+
   // Handle successful purchase / membership validation events
   const isValidOrPaymentSuccess =
     action === 'membership.went_valid' ||
     action === 'membership_went_valid' ||
+    action === 'membership.activated' ||
+    action === 'membership_activated' ||
     action === 'payment.succeeded' ||
     action === 'payment_succeeded' ||
     action === 'membership.valid' ||
-    (action.startsWith('membership') && data.status === 'valid') ||
+    (action.startsWith('membership') && (data.status === 'valid' || membershipStatusRaw === 'valid')) ||
     action === 'order.completed';
+
+  // Card-backed free trial activation: membership starts in `trialing` state
+  // (Whop variant trial_period_days configured in Whop; $0 charged today).
+  const isTrialStart =
+    membershipStatusRaw === 'trialing' ||
+    membershipStatusRaw.includes('trial') ||
+    data.trialing === true ||
+    data.is_trial === true ||
+    metadata.trial === true ||
+    metadata.is_trial === true;
 
   if (isValidOrPaymentSuccess) {
     if (!userId) {
@@ -220,6 +271,73 @@ export async function processWhopWebhook(
     }
 
     const tier = await resolveTier(supabase, rawTier, planId);
+
+    // Trial activation: entitlement only — no paid tier, no monthly credits.
+    // Whop auto-converts the membership to paid at trial end; the conversion
+    // arrives as a normal payment.succeeded/membership valid event (handled
+    // by the paid path below, which flips status to 'active').
+    if (isTrialStart) {
+      const { data: existing } = await supabase
+        .from('billing_customers')
+        .select('status, trial_started_at, trial_ends_at')
+        .eq('user_id', userId)
+        .maybeSingle();
+      const alreadyTrialing =
+        existing &&
+        String((existing as any).status || '').toLowerCase() === 'trialing' &&
+        (existing as any).trial_ends_at;
+
+      const nowIso = new Date().toISOString();
+      const trialPayload: Record<string, any> = {
+        user_id: userId,
+        whop_member_id: whopMemberId || null,
+        tier,
+        status: 'trialing',
+        trial_started_at: alreadyTrialing ? (existing as any).trial_started_at : nowIso,
+        trial_ends_at: alreadyTrialing
+          ? (existing as any).trial_ends_at
+          : new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+        trial_plan_tier: tier,
+      };
+      if (!alreadyTrialing) {
+        trialPayload.trial_success_count = 0;
+        trialPayload.trial_reserved_count = 0;
+        trialPayload.trial_reminder_sent_at = null;
+      }
+
+      const { error: trialUpsertError } = await supabase
+        .from('billing_customers')
+        .upsert(trialPayload, { onConflict: 'user_id' });
+
+      if (trialUpsertError) {
+        console.error('[Whop:Webhook] Trial upsert failed:', trialUpsertError.message);
+        // Pre-migration fallback: at minimum record trialing status/tier.
+        const { error: fbError } = await supabase
+          .from('billing_customers')
+          .upsert(
+            { user_id: userId, whop_member_id: whopMemberId || null, tier, status: 'trialing' },
+            { onConflict: 'user_id' }
+          );
+        if (fbError) {
+          console.error('[Whop:Webhook] Trial fallback upsert failed:', fbError.message);
+          return { status: 500, body: { success: false, error: 'Failed to record trial' } };
+        }
+      }
+
+      console.log(`[Whop:Webhook] Trial activated for user ${userId} (tier=${tier}, ends=${trialPayload.trial_ends_at})`);
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          userId,
+          tier,
+          whopMemberId,
+          status: 'trialing',
+          trialEndsAt: trialPayload.trial_ends_at,
+        },
+      };
+    }
 
     console.log(
       `[Whop:Webhook] Upserting billing_customers for user_id=${userId}, whop_member_id=${whopMemberId}, tier=${tier}, status=active`
@@ -366,6 +484,8 @@ export async function processWhopWebhook(
  * - membership.went_invalid / membership.deleted
  */
 export async function handleWhopWebhook(req: Request, res: Response): Promise<void> {
-  const result = await processWhopWebhook(req.body);
+  const eventKey =
+    (req.headers['webhook-id'] as string) || (req.headers['x-webhook-id'] as string) || null;
+  const result = await processWhopWebhook(req.body, undefined, eventKey);
   res.status(result.status).json(result.body);
 }

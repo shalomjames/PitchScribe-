@@ -96,6 +96,48 @@ async function resolveTier(
   return "plus";
 }
 
+/**
+ * Whop webhook signature verification (Standard Webhooks spec).
+ * Signature = base64(HMAC-SHA256(key=UTF8(whole ws_ secret incl. prefix),
+ *   `${webhook-id}.${webhook-timestamp}.${rawBody}`)), header `v1,<sig>`.
+ * Timestamps skewed >5 minutes are rejected.
+ */
+async function verifyWhopSignature(
+  rawBody: string,
+  webhookId: string | null,
+  webhookTimestamp: string | null,
+  webhookSignature: string | null,
+  secret: string
+): Promise<boolean> {
+  if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature || !secret) return false;
+  const ts = Number(webhookTimestamp);
+  if (!Number.isFinite(ts)) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - ts) > 300) return false;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`${webhookId}.${webhookTimestamp}.${rawBody}`)
+  );
+  const expected = btoa(String.fromCharCode(...new Uint8Array(mac)));
+
+  for (const cand of webhookSignature.split(/\s+/).filter(Boolean)) {
+    const sig = cand.startsWith("v1,") ? cand.slice(3) : cand;
+    if (sig.length !== expected.length) continue;
+    let diff = 0;
+    for (let i = 0; i < sig.length; i++) diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
+    if (diff === 0) return true;
+  }
+  return false;
+}
+
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -117,7 +159,30 @@ serve(async (req: Request) => {
     }
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
-    const body = await req.json().catch(() => ({}));
+
+    const rawBody = await req.text().catch(() => "");
+    const webhookSecret = Deno.env.get("WHOP_WEBHOOK_SECRET") ?? "";
+    if (webhookSecret) {
+      const valid = await verifyWhopSignature(
+        rawBody,
+        req.headers.get("webhook-id"),
+        req.headers.get("webhook-timestamp"),
+        req.headers.get("webhook-signature"),
+        webhookSecret
+      );
+      if (!valid) {
+        console.warn("[whop-webhook] Rejected request with invalid/missing signature.");
+        return new Response(JSON.stringify({ success: false, error: "Invalid webhook signature" }), {
+          status: 401,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+    } else {
+      console.warn("[whop-webhook] WHOP_WEBHOOK_SECRET not set; accepting unverified webhook (set it in production).");
+    }
+
+    let body: any = {};
+    try { body = JSON.parse(rawBody); } catch { body = {}; }
 
     const actionRaw = body.action || body.event || body.type || body.topic || "";
     const action = typeof actionRaw === "string" ? actionRaw.toLowerCase().trim() : "";
@@ -382,8 +447,13 @@ serve(async (req: Request) => {
         console.log(`[whop-webhook] Successfully upserted billing_customers row for user ${userId} (tier: ${tier})`);
       }
 
-      // Award monthly plan credits into credit_ledger if plan has monthly_credits configured
+      // Award monthly plan credits ONLY on a real payment event (avoid double-award
+      // when Whop sends both membership-activated and payment.succeeded per charge).
       try {
+        const isPaymentEvent = action === "payment.succeeded" || action === "payment_succeeded";
+        if (!isPaymentEvent) {
+          console.log(`[whop-webhook] Membership valid (no payment event); monthly credits wait for payment.succeeded.`);
+        } else {
         const { data: planInfo } = await supabase
           .from("billing_plans")
           .select("monthly_credits")
@@ -397,6 +467,7 @@ serve(async (req: Request) => {
             reason: "subscription_payment",
           });
           console.log(`[whop-webhook] Awarded ${planInfo.monthly_credits} credits to user ${userId}`);
+        }
         }
       } catch (ledgerErr: any) {
         console.warn("[whop-webhook] Note on credit ledger grant:", ledgerErr?.message);

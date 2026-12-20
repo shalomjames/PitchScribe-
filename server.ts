@@ -214,8 +214,15 @@ app.use(compression({ threshold: 1024 }));
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
-// Body parsers
-app.use(express.json({ limit: '60mb' }));
+// Body parsers (capture raw body for Whop webhook signature verification)
+app.use(express.json({
+  limit: '60mb',
+  verify: (req: Request, _res: Response, buf: Buffer) => {
+    if (req.url && req.url.includes('whop')) {
+      (req as any).rawBody = buf.toString('utf8');
+    }
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: '60mb' }));
 
 // Multer disk storage for audio/video uploads (hard limit of 100MB for all file uploads)

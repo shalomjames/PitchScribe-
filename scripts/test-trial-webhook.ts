@@ -3,7 +3,8 @@
  * Verifies: trial activation (no credits), duplicate-event dedup, paid
  * conversion (credits once), cancellation. Run: npx tsx scripts/test-trial-webhook.ts
  */
-import { processWhopWebhook } from '../server/whopWebhook.js';
+import crypto from 'crypto';
+import { processWhopWebhook, verifyWhopSignature } from '../server/whopWebhook.js';
 
 // ---- Minimal stateful Supabase stub (only the surface whopWebhook uses) ----
 class Builder {
@@ -136,6 +137,29 @@ async function main() {
   await processWhopWebhook({ action: 'membership.cancelled', data: { ...base2 } }, client, 'evt-cancel-2');
   const row6 = db.billing_customers.find((r: any) => r.user_id === 'user-2');
   check('cancel during trial -> canceled', row6?.status === 'canceled', row6);
+
+  // 7) Non-trial went_valid alone must NOT award credits (payment-only award)
+  const base3 = { member_id: 'mem_3', user: { email: 'second@example.com' }, metadata: { user_id: 'user-2', tier: 'plus' } };
+  const creditsBefore = db.credit_ledger.filter((r: any) => r.user_id === 'user-2').length;
+  await processWhopWebhook({ action: 'membership.went_valid', data: { ...base3, status: 'valid' } }, client, 'evt-valid-3');
+  const creditsAfterValid = db.credit_ledger.filter((r: any) => r.user_id === 'user-2').length;
+  check('went_valid alone awards no credits', creditsAfterValid === creditsBefore, { creditsBefore, creditsAfterValid });
+  await processWhopWebhook({ action: 'payment.succeeded', data: { ...base3, status: 'valid', payment: { id: 'pay_3' } } }, client, 'evt-pay-3');
+  const creditsAfterPay = db.credit_ledger.filter((r: any) => r.user_id === 'user-2' && r.delta === 1000).length;
+  check('payment.succeeded awards credits once', creditsAfterPay === 1, { creditsAfterPay });
+
+  // 8) Signature verification (Standard Webhooks / Whop scheme)
+  // Fake test vector secret only (not a real credential).
+  const secret = 'ws_testsecret0123456789abcdef0123';
+  const rawBody = JSON.stringify({ id: 'msg_test', type: 'payment.succeeded', data: {} });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = 'v1,' + crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(`msg_test.${ts}.${rawBody}`, 'utf8').digest('base64');
+  check('valid signature accepted', verifyWhopSignature({ rawBody, webhookId: 'msg_test', webhookTimestamp: ts, webhookSignature: sig, secret }) === true);
+  check('tampered body rejected', verifyWhopSignature({ rawBody: rawBody + ' ', webhookId: 'msg_test', webhookTimestamp: ts, webhookSignature: sig, secret }) === false);
+  const oldTs = String(Math.floor(Date.now() / 1000) - 3600);
+  const oldSig = 'v1,' + crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(`msg_test.${oldTs}.${rawBody}`, 'utf8').digest('base64');
+  check('stale timestamp rejected', verifyWhopSignature({ rawBody, webhookId: 'msg_test', webhookTimestamp: oldTs, webhookSignature: oldSig, secret }) === false);
+  check('wrong secret rejected', verifyWhopSignature({ rawBody, webhookId: 'msg_test', webhookTimestamp: ts, webhookSignature: sig, secret: 'ws_wrongsecret' }) === false);
 
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures ? 1 : 0);

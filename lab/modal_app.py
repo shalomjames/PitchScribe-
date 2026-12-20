@@ -240,7 +240,7 @@ def transcribe_l4(audio_bytes: bytes, filename: str) -> tuple[dict, bytes]:
     cpu=8.0,
     memory=32768,
     timeout=1800,
-    scaledown_window=int(os.environ.get("SCALEDOWN_WINDOW", "60")),
+    scaledown_window=int(os.environ.get("SCALEDOWN_WINDOW", "10")),
     volumes={"/cache": vol},
 )
 @modal.fastapi_endpoint(method="POST", requires_proxy_auth=True)

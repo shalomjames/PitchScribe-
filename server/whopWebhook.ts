@@ -1,6 +1,48 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { getSupabaseAdmin } from './auth.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
+
+/**
+ * Whop webhook signature verification (Standard Webhooks spec).
+ * Signature = base64(HMAC-SHA256(key=UTF8(WHOP_WEBHOOK_SECRET incl. `ws_` prefix),
+ *   `${webhook-id}.${webhook-timestamp}.${rawBody}`)), sent as `v1,<sig>`
+ * (the header may carry multiple space-separated signatures; any match passes).
+ * Timestamps skewed >5 minutes are rejected (replay protection).
+ * Returns true when valid. If WHOP_WEBHOOK_SECRET is unset, callers skip
+ * verification (logged) so local/preview setups keep working — production
+ * MUST set WHOP_WEBHOOK_SECRET (see deployment checklist).
+ */
+export function verifyWhopSignature(opts: {
+  rawBody: string;
+  webhookId?: string | null;
+  webhookTimestamp?: string | null;
+  webhookSignature?: string | null;
+  secret: string;
+  toleranceSeconds?: number;
+  nowSeconds?: number;
+}): boolean {
+  const { rawBody, webhookId, webhookTimestamp, webhookSignature, secret } = opts;
+  if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature || !secret) return false;
+
+  const ts = Number(webhookTimestamp);
+  if (!Number.isFinite(ts)) return false;
+  const tolerance = opts.toleranceSeconds ?? 300;
+  const now = opts.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(now - ts) > tolerance) return false;
+
+  const signedContent = `${webhookId}.${webhookTimestamp}.${rawBody}`;
+  const expected = crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(signedContent, 'utf8').digest('base64');
+
+  const candidates = String(webhookSignature).split(/\s+/).filter(Boolean);
+  for (const cand of candidates) {
+    const sig = cand.startsWith('v1,') ? cand.slice(3) : cand;
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}
 
 /**
  * Finds a Supabase user ID by their Whop member ID in billing_customers.
@@ -399,8 +441,15 @@ export async function processWhopWebhook(
       console.log(`[Whop:Webhook] Successfully upserted billing_customers row for user ${userId} (tier: ${tier})`);
     }
 
-    // Award monthly plan credits into credit_ledger if plan has monthly_credits configured
+    // Award monthly plan credits ONLY on a real payment event. Previously both
+    // membership.went_valid and payment.succeeded awarded credits, double-awarding
+    // on every purchase/renewal where Whop sends both events. Trial activations
+    // never reach this branch (handled above) and never award credits.
     try {
+      const isPaymentEvent = action === 'payment.succeeded' || action === 'payment_succeeded';
+      if (!isPaymentEvent) {
+        console.log(`[Whop:Webhook] Membership valid (no payment event); monthly credits wait for payment.succeeded.`);
+      } else {
       const { data: planInfo } = await supabase
         .from('billing_plans')
         .select('monthly_credits')
@@ -414,6 +463,7 @@ export async function processWhopWebhook(
           reason: 'subscription_payment',
         });
         console.log(`[Whop:Webhook] Awarded ${planInfo.monthly_credits} credits to user ${userId}`);
+      }
       }
     } catch (ledgerErr: any) {
       console.warn('[Whop:Webhook] Note on credit ledger grant:', ledgerErr?.message);
@@ -484,6 +534,25 @@ export async function processWhopWebhook(
  * - membership.went_invalid / membership.deleted
  */
 export async function handleWhopWebhook(req: Request, res: Response): Promise<void> {
+  const secret = process.env.WHOP_WEBHOOK_SECRET?.trim();
+  if (secret) {
+    const rawBody = (req as any).rawBody as string | undefined;
+    const valid = verifyWhopSignature({
+      rawBody: rawBody || '',
+      webhookId: req.headers['webhook-id'] as string,
+      webhookTimestamp: req.headers['webhook-timestamp'] as string,
+      webhookSignature: req.headers['webhook-signature'] as string,
+      secret,
+    });
+    if (!valid) {
+      console.warn('[Whop:Webhook] Rejected request with invalid/missing signature.');
+      res.status(401).json({ success: false, error: 'Invalid webhook signature' });
+      return;
+    }
+  } else {
+    console.warn('[Whop:Webhook] WHOP_WEBHOOK_SECRET is not set; accepting unverified webhook (set it in production).');
+  }
+
   const eventKey =
     (req.headers['webhook-id'] as string) || (req.headers['x-webhook-id'] as string) || null;
   const result = await processWhopWebhook(req.body, undefined, eventKey);

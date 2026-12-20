@@ -90,7 +90,7 @@ import {
 } from './utils/audioWavGenerator';
 import { createMIDIFileBuffer } from './utils/midiEncoder';
 import type { Session } from '@supabase/supabase-js';
-import { supabase } from './lib/supabase';
+import { supabase, isLocalTestMode } from './lib/supabase';
 import type { LegalDocSlug } from './components/LegalScreen';
 import { authFetch } from './lib/authFetch';
 import { apiUrl } from './config';
@@ -705,10 +705,29 @@ export default function App() {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
 
   // Authentication State
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSession] = useState<Session | null>(() =>
+    isLocalTestMode
+      ? ({
+          access_token: 'local-test-token',
+          token_type: 'bearer',
+          user: {
+            id: 'local-test-user',
+            email: 'local@test.invalid',
+            created_at: '2020-01-01T00:00:00.000Z',
+            user_metadata: {},
+            app_metadata: {},
+            aud: 'authenticated',
+          },
+        } as unknown as Session)
+      : null
+  );
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   useEffect(() => {
+    if (isLocalTestMode) {
+      setIsAuthLoading(false);
+      return;
+    }
     let isMounted = true;
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (isMounted) {
@@ -4270,6 +4289,13 @@ export default function App() {
   const fetchCreditBalanceRef = useRef<() => Promise<number | null> | void>(() => {});
 
   const fetchCreditBalance = useCallback(async (): Promise<number | null> => {
+    if (isLocalTestMode) {
+      // No credit ledger in local preview mode: null balance = "not gated"
+      // (the transcribe handler only blocks on a non-null insufficient balance).
+      setCreditBalance(null);
+      setIsCreditBalanceLoading(false);
+      return null;
+    }
     if (!session?.user?.id) {
       setCreditBalance(null);
       setIsCreditBalanceLoading(false);

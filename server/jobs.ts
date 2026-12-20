@@ -1,7 +1,9 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { parseBuffer } from 'music-metadata';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { getSupabaseAdmin } from './auth.js';
+import { getSupabaseAdmin, isLocalTestMode } from './auth.js';
 import { parseMIDIFile } from '../src/utils/midiParser.js';
 import { downloadMireloArtifactBuffer } from './mireloService.js';
 
@@ -31,6 +33,22 @@ export interface TranscriptionJobRow {
   error_message?: string | null;
   created_at: string;
   completed_at?: string | null;
+}
+
+/**
+ * LOCAL PREVIEW MODE store (see isLocalTestMode in auth.ts): in-memory job
+ * rows + MIDI buffers, with completed MIDIs also written to
+ * ./local-test-data/midi/. Never used in production; no external service.
+ */
+const localJobs = new Map<string, TranscriptionJobRow>();
+const localMidiBuffers = new Map<string, Buffer>();
+
+function localFailJobRow(jobId: string, message: string): void {
+  const row = localJobs.get(jobId);
+  if (row && ['created', 'uploading', 'processing'].includes(row.status)) {
+    row.status = 'failed';
+    row.error_message = (message || 'Transcription failed').slice(0, 200);
+  }
 }
 
 /**
@@ -85,6 +103,9 @@ export async function getUserClipLimit(
   userId: string,
   customSupabase?: SupabaseClient | null
 ): Promise<UserClipLimit> {
+  if (isLocalTestMode()) {
+    return { maxClipSeconds: MAX_SECONDS, tier: 'local-test', hasActivePlan: true };
+  }
   const freeLimit = 60; // 60 seconds (1 minute) for free accounts
   const freeTier = 'free';
   const supabase = customSupabase ?? getSupabaseAdmin();
@@ -157,6 +178,21 @@ export async function startJob({
   sourceName,
   seconds,
 }: StartJobParams): Promise<StartJobResult> {
+  if (isLocalTestMode()) {
+    const jobId = crypto.randomUUID();
+    const cost = costForSeconds(seconds);
+    localJobs.set(jobId, {
+      id: jobId,
+      user_id: userId,
+      source_name: (sourceName || 'Audio').slice(0, 200),
+      audio_seconds: Math.round(seconds * 100) / 100,
+      credits_reserved: cost,
+      status: 'uploading',
+      created_at: new Date().toISOString(),
+    });
+    return { ok: true, jobId, cost };
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     throw new Error("Service is temporarily unavailable.");
@@ -217,6 +253,15 @@ export async function startJob({
  * Associates an upstream Mirelo job ID with the persistent job and marks status 'processing'.
  */
 export async function attachMireloJob(jobId: string, mireloJobId: string): Promise<void> {
+  if (isLocalTestMode()) {
+    const row = localJobs.get(jobId);
+    if (row) {
+      row.mirelo_job_id = mireloJobId;
+      row.status = 'processing';
+    }
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     throw new Error("Service is temporarily unavailable.");
@@ -240,6 +285,12 @@ export async function attachMireloJob(jobId: string, mireloJobId: string): Promi
  * Safe to call multiple times.
  */
 export async function failJob(jobId: string, userId: string, message: string): Promise<void> {
+  if (isLocalTestMode()) {
+    const row = localJobs.get(jobId);
+    if (row && row.user_id === userId) localFailJobRow(jobId, message);
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
 
@@ -294,6 +345,15 @@ export async function getOwnedJob(
   userId: string,
   identifier: string
 ): Promise<TranscriptionJobRow | null> {
+  if (isLocalTestMode()) {
+    if (!identifier) return null;
+    for (const row of localJobs.values()) {
+      if (row.user_id !== userId) continue;
+      if (row.id === identifier || row.mirelo_job_id === identifier) return row;
+    }
+    return null;
+  }
+
   const supabase = getSupabaseAdmin();
   if (!supabase || !identifier) return null;
 
@@ -332,6 +392,40 @@ export async function completeJob(
   midiBuffer: Buffer
 ): Promise<void> {
   if (job.status === 'succeeded') {
+    return;
+  }
+
+  if (isLocalTestMode()) {
+    const row = localJobs.get(job.id) ?? job;
+    if (row.status === 'succeeded') return;
+
+    const localArrayBuffer = midiBuffer.buffer.slice(
+      midiBuffer.byteOffset,
+      midiBuffer.byteOffset + midiBuffer.byteLength
+    ) as ArrayBuffer;
+
+    let parsed: any;
+    try {
+      parsed = parseMIDIFile(localArrayBuffer, job.source_name || 'Transcription');
+    } catch (_err) {
+      localFailJobRow(job.id, 'We were unable to process the notes in this audio.');
+      return;
+    }
+
+    if (!parsed.notes || parsed.notes.length === 0) {
+      localFailJobRow(job.id, 'No notes could be found in this audio.');
+      return;
+    }
+
+    const midiDir = path.join(process.cwd(), 'local-test-data', 'midi');
+    await fs.promises.mkdir(midiDir, { recursive: true });
+    await fs.promises.writeFile(path.join(midiDir, `${job.id}.mid`), midiBuffer);
+    localMidiBuffers.set(job.id, midiBuffer);
+
+    row.status = 'succeeded';
+    row.note_count = parsed.notes.length;
+    row.tempo_bpm = parsed.bpm ? Math.round(parsed.bpm) : null;
+    row.completed_at = new Date().toISOString();
     return;
   }
 
@@ -431,6 +525,8 @@ export async function completeJob(
  * Finds jobs in created/uploading/processing older than 30 minutes and fails + refunds each.
  */
 export async function sweepStaleJobs(): Promise<void> {
+  if (isLocalTestMode()) return;
+
   const supabase = getSupabaseAdmin();
   if (!supabase) return;
 

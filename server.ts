@@ -202,7 +202,7 @@ const corsOptions: CorsOptions = {
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   credentials: true,
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-secret'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-secret', 'x-transcription-provider'],
 };
 
 // Enable gzip compression for JS, WASM, CSS, JSON responses

@@ -45,7 +45,11 @@ modal workspace proxy-tokens create --name pitchscribe-dettato-local-preview --j
 modal workspace proxy-tokens allow <TOKEN_ID> main
 
 # 2) Build + run (this branch) with local test mode + Dettato provider
-VITE_LOCAL_TEST_MODE=true npm run build
+# IMPORTANT: blank out VITE_API_URL / VITE_SUPABASE_* — the committed
+# .env.production would otherwise bake the PRODUCTION backend/Supabase URLs
+# into the preview bundle and the phone would call production cross-origin.
+VITE_LOCAL_TEST_MODE=true VITE_API_URL= VITE_SUPABASE_URL= \
+VITE_SUPABASE_ANON_KEY= VITE_SUPABASE_PUBLISHABLE_KEY= npm run build
 LOCAL_TEST_MODE=true LOCAL_TEST_ALLOW_PRODUCTION_STATIC=true \
 VITE_LOCAL_TEST_MODE=true NODE_ENV=production \
 TRANSCRIPTION_PROVIDER=dettato ALLOW_PROVIDER_OVERRIDE=true \

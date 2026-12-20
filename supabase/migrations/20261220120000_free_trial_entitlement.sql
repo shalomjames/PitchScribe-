@@ -12,6 +12,21 @@
 -- Apply BEFORE deploying the accompanying server code.
 
 -- ---------------------------------------------------------------------------
+-- 0. Widen billing_customers_status_check (live DB only allows active/inactive;
+--    code writes 'trialing' and 'canceled' — verified exhaustively across
+--    server + edge functions: those are the only two new values ever written.
+--    Existing rows (active/inactive) remain valid under the widened check.
+--    NOTE: this section alone is safe to apply at any time; sections 1-4
+--    (esp. the signup-credit trigger retirement in §4) should be applied in
+--    the deploy window, once the server code and Whop trial are ready.)
+-- ---------------------------------------------------------------------------
+ALTER TABLE public.billing_customers
+  DROP CONSTRAINT IF EXISTS billing_customers_status_check;
+ALTER TABLE public.billing_customers
+  ADD CONSTRAINT billing_customers_status_check
+  CHECK (status IN ('active','inactive','trialing','canceled'));
+
+-- ---------------------------------------------------------------------------
 -- 1. Trial entitlement columns on billing_customers
 -- ---------------------------------------------------------------------------
 ALTER TABLE public.billing_customers
